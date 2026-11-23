@@ -56,6 +56,19 @@ def git(root: Path, *args: str, optional: bool = False, input_bytes: Optional[by
     return result.stdout
 
 
+def run_isolated(root: Path, *args: str, input_bytes: Optional[bytes] = None) -> Tuple[int, bytes, bytes]:
+    """git with no system or global config (GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null), hooks and
+    fsmonitor off: (exit code, stdout, stderr). Nothing in the user's config can change the outcome."""
+    env = dict(git_env(), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+    try:
+        result = subprocess.run(["git", *_FORCED, "-C", str(root), *args], env=env, input=input_bytes,
+                                stdin=None if input_bytes is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    except OSError as exc:
+        raise AgentReadyError("git is required") from exc
+    return result.returncode, result.stdout, result.stderr
+
+
 def text(root: Path, *args: str, optional: bool = False) -> Optional[str]:
     output = git(root, *args, optional=optional)
     return None if output is None else output.decode("utf-8", "surrogateescape").strip()

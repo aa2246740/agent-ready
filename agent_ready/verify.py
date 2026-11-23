@@ -730,9 +730,14 @@ def _current_side_problems(receipt: dict, by_id: Dict[str, dict]) -> List[str]:
 def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = None) -> List[str]:
     """Re-read everything an injection receipt relies on; [] when it still holds.
 
-    blocked, not-blocked and the tool's not-applicable all re-read both runs (setup and judge logs), both
-    cleanups and the verdict re-derived from the logs (r6 rulings 9, 10); a reused current-suite receipt
-    is re-read in full (r6 ruling 12). Manual not-applicable re-reads its `file#section` evidence.
+    Every conclusion is re-derived from the evidence and every field that states it must agree (r11):
+    * blocked / not-blocked: the current-version evidence (a reused verify receipt re-read in full, or the
+      targeted run's logs and cleanup), the pre-fix run's setup and judge logs, its cleanup and diff evidence,
+      the verdict re-derived from those logs; no construction outcome, `na_kind` or patch log may be set;
+    * the tool's not-applicable (only ever a patch conflict, r10): the current-version evidence, and the
+      tool's own `<receipt>-prefix.apply.log` (hash checked) re-classified as a patch that does not match;
+      `outcome`, `na_kind`, `construction.outcome` and the log the construction names must all agree;
+    * manual not-applicable: `by`, the reason and the `file#section` evidence, unchanged.
     """
     by_id = by_id or {}
     outcome = receipt.get("outcome")
@@ -750,12 +755,19 @@ def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = N
         return []
     problems = _current_side_problems(receipt, by_id)
     construction = receipt.get("construction") or {}
-    if outcome == "not-applicable":  # the tool's only not-applicable: a patch conflict (r10)
-        if construction.get("outcome") != "not-applicable":
-            problems.append("工具只在补丁冲突时判不适用，这张收据不是补丁冲突")
-        elif not _log_ok(receipt.get("na_evidence")):
-            problems.append("补丁冲突的日志不见了或哈希不对")
+    evidence = receipt.get("na_evidence") or {}
+    if outcome == "not-applicable":  # the tool's only not-applicable: a patch conflict, re-derived from its log
+        if construction.get("outcome") != "not-applicable" or construction.get("evidence_log") != evidence:
+            problems.append("收据里表示结论的字段对不上（outcome、na_kind、construction.outcome、补丁日志）")
+        elif Path(evidence.get("log") or "").name != f"{receipt.get('id')}-prefix.apply.log":
+            problems.append("不适用的依据不是工具为这张收据写的补丁日志")
+        else:
+            problem = apply_log_problem(evidence)
+            if problem:
+                problems.append(problem)
         return problems
+    if construction.get("outcome") is not None or receipt.get("na_kind") is not None or evidence:
+        problems.append("收据里表示结论的字段对不上：拦住或没拦住的收据不该带构造结论、不适用类别或补丁日志")
     prefix = receipt.get("prefix") or {}
     if not prefix.get("run"):
         problems.append("缺修复前产品的运行记录")
@@ -852,15 +864,45 @@ def injection_summary(root: Path, profile: Profile, cid: str, events: List[dict]
     }
 
 
-def _apply_patch(repo: Path, patch: bytes, reverse: bool) -> Optional[str]:
-    """None when applied, else the reason it did not apply."""
+APPLY_ARGS = ("-c", "apply.whitespace=nowarn", "apply", "--binary", "--whitespace=nowarn")
+# What git 2.54 prints when a patch does not match the files (r11, measured on real git; REPORT §1):
+#   error: patch failed: <file>:<line>
+#   error: <file>: patch does not apply
+_PATCH_FAILED = re.compile(r"^error: patch failed: .+:\d+$")
+_NOT_APPLY = re.compile(r"^error: .+: patch does not apply$")
+
+
+def apply_failure_kind(exit_code: Optional[int], stderr: str) -> str:
+    """"conflict" only when git says the patch does not match the files: exit 1, every error line is one of the
+    two mismatch lines, and `patch does not apply` is among them. Anything else (whitespace checks, config,
+    permissions, a missing file, a corrupt or empty patch) is "other"."""
+    errors = [line for line in stderr.splitlines() if line.startswith(("error:", "fatal:"))]
+    if exit_code == 1 and errors and any(_NOT_APPLY.match(line) for line in errors) \
+            and all(_PATCH_FAILED.match(line) or _NOT_APPLY.match(line) for line in errors):
+        return "conflict"
+    return "other"
+
+
+def _apply_patch(repo: Path, patch: bytes, reverse: bool) -> Optional[dict]:
+    """None when applied, else {command, exit_code, stderr}; git runs with isolated config (r11)."""
+    args = list(APPLY_ARGS) + (["-R"] if reverse else []) + ["-"]
     if not patch.strip():
-        return "补丁是空的"
-    args = ["apply", "--binary"] + (["-R"] if reverse else []) + ["-"]
+        return {"command": args, "exit_code": None, "stderr": "补丁是空的"}
+    code, _, stderr = gitio.run_isolated(repo, *args, input_bytes=patch)
+    return None if code == 0 else {"command": args, "exit_code": code, "stderr": stderr.decode("utf-8", "replace")}
+
+
+def apply_log_problem(entry: Optional[dict]) -> Optional[str]:
+    """Re-derive "patch conflict" from the tool's own apply log (its JSON header line); None when it holds."""
+    data = _log_bytes(entry)
+    if data is None:
+        return "补丁冲突的日志不见了或哈希不对"
     try:
-        gitio.git(repo, *args, input_bytes=patch)
-    except AgentReadyError as exc:
-        return str(exc)
+        header = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return "补丁日志不是工具写的格式"
+    if not isinstance(header, dict) or apply_failure_kind(header.get("exit_code"), str(header.get("stderr") or "")) != "conflict":
+        return "按补丁日志重新判定，git 报的不是补丁对不上"
     return None
 
 
@@ -917,10 +959,17 @@ def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect:
     failure = _apply_patch(copy.repo, patch, reverse=reverse)
     if failure is not None:
         log = receipts_dir(root) / f"{log_stem}.apply.log"
-        data = f"git apply {'-R ' if reverse else ''}failed: {failure}\n\n".encode("utf-8") + patch
+        data = json.dumps(failure, ensure_ascii=False).encode("utf-8") + b"\n" + patch
         write_file(root, log, data, mode="atomic")
-        construction.update({"outcome": "not-applicable", "reason": "补丁冲突：修复前的产品代码应用不到现行版本上",
-                             "evidence_log": {"log": str(log), "log_sha256": hashlib.sha256(data).hexdigest()}})
+        evidence = {"log": str(log), "log_sha256": hashlib.sha256(data).hexdigest()}
+        last = (failure["stderr"].strip().splitlines() or ["—"])[-1]
+        if apply_failure_kind(failure["exit_code"], failure["stderr"]) == "conflict":
+            construction.update({"outcome": "not-applicable", "evidence_log": evidence,
+                                 "reason": f"补丁冲突：修复前的产品代码应用不到现行版本上（git：{last}）"})
+        else:  # r11: only a patch that does not match is the tool's not-applicable
+            construction.update({"outcome": "pending", "evidence_log": evidence, "how": MANUAL_NA,
+                                 "reason": f"撤回修复的补丁时 git 失败了，但不是补丁对不上（exit {failure['exit_code']}：{last}），"
+                                           "工具不自动认定接口变化"})
         return construction
     stat = gitio.text(copy.repo, "diff", "--stat", "HEAD", "--", *paths) or ""
     construction["diff_stat"] = stat
@@ -1129,10 +1178,13 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
         environment = _ENVIRONMENT.search(setup_text + run_text)
         if setup.get("timed_out"):
             return {"outcome": "pending", "reason": "修复前的产品 setup 超时", "how": "调大 judge.timeout_s 后重做"}
-        if not current_setup_ok or environment:
-            return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品 setup 失败（{environment.group(0) if environment else '现行版本也没过 setup'}）",
+        if not current_setup_ok:
+            return {"outcome": "pending", "reason": "环境或输入问题：现行版本在同一环境也没过 setup",
                     "how": "补齐输入、依赖或权限后重做"}
-        return _manual(" setup_cmd 阶段", {}, case)
+        verdict = _manual(" setup_cmd 阶段", {}, case)
+        if environment:  # r11: the manual way forward stays; an environment hint is added, never instead
+            verdict["how"] += f"。另外日志里有像环境问题的字样（{environment.group(0)}），也可能是缺输入、依赖或权限，先补齐再重做"
+        return verdict
     if not run:
         return {"outcome": "pending", "reason": "缺修复前产品的运行记录", "how": "重做注入"}
     problem = _targeted_problem(result, case)
@@ -1187,7 +1239,8 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
                     "na_evidence": construction.get("evidence_log")})
         return out
     if construction.get("outcome") == "pending":
-        return pending(construction["reason"], "更正这条缺陷的 fix，或让修复提交只含能判清的产品和测试路径")
+        return pending(construction["reason"],
+                       construction.get("how") or "更正这条缺陷的 fix，或让修复提交只含能判清的产品和测试路径")
     current_setup_ok = _current_setup_ok(current, receipts)
     out["current_setup_ok"] = current_setup_ok
     verdict = prefix_verdict(ran.get("setup"), ran.get("run"), ran.get("result") or {}, case, current_setup_ok,
