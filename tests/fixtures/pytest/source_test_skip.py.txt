@@ -1,0 +1,11 @@
+import pytest
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_double(n):
+    assert n * 2 == n + n
+
+
+@pytest.mark.skip(reason="needs the device")
+def test_device():
+    assert False

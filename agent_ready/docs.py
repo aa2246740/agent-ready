@@ -26,8 +26,8 @@ from .state import find_times, parse_time
 
 _BACKTICK = re.compile(r"`([^`\n]+)`")
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
-_DELIVERY = re.compile(r"^#{1,6}\s*交付")
-_HEADING = re.compile(r"^#{1,6}\s")
+_DELIVERY = re.compile(r"^ {0,3}#{1,6}\s*交付")
+_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")  # ATX: 0-3 leading spaces (CommonMark), r8 item 1
 _ITEM = re.compile(r"^\s*(\d+)\s*[.、)）]")
 _MARKER = re.compile(r"^\s*(?:\d+\s*[.、)）]|[-*+])\s*")
 _LABEL = re.compile(r"^\[([A-Za-z0-9][A-Za-z0-9._-]*)\]")
@@ -108,7 +108,7 @@ def block_flags(lines: List[str]) -> List[bool]:
         indented = False
         if _LIST_ITEM.match(line):
             in_list = True
-        elif _HEADING.match(line.lstrip(" ")) or (previous_blank and not line.startswith(" ")):
+        elif _HEADING.match(line) or (previous_blank and not line.startswith(" ")):
             in_list = False
         flags.append(True)
         previous_blank = False
@@ -126,7 +126,8 @@ def _headings(lines: List[str]) -> List[Tuple[int, int, str]]:
     found = []
     for index, (line, plain) in enumerate(zip(lines, block_flags(lines))):
         if plain and _HEADING.match(line):
-            found.append((index, len(line) - len(line.lstrip("#")), _heading_text(line)))
+            marks = line.lstrip(" ")
+            found.append((index, len(marks) - len(marks.lstrip("#")), _heading_text(line)))
     return found
 
 
@@ -233,14 +234,28 @@ def _outer_group(text: str) -> Optional[Tuple[str, str]]:
     return (text[:start], text[start + 1:-1]) if depth == 0 else None
 
 
+def _last_top_level_comma(text: str) -> int:
+    """Index of the last `，` or `,` outside any nested parentheses (r8 item 2); -1 when there is none."""
+    depth, found = 0, -1
+    for index, ch in enumerate(text):
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)":
+            depth -= 1
+        elif ch in "，," and depth == 0:
+            found = index
+    return found
+
+
 def _approval_entry(line: str) -> dict:
     """`主人批准：<决定>（<时间>，<出处>）`, split by structure (r7 ruling 6): the outermost parentheses, and
-    the last `，` or `,` between time and source, so the source may carry parentheses."""
+    the last `，` or `,` at nesting depth 0 between time and source, so the source may carry parentheses and
+    commas inside them (r8 item 2)."""
     stripped = line.strip()
     kind = _APPROVAL_KIND.match(stripped)
     entry = {"line": stripped, "kind": stripped[:4], "decision": None, "time": None, "source": "", "problem": None}
     group = _outer_group(stripped[kind.end():]) if kind else None
-    split = max(group[1].rfind("，"), group[1].rfind(",")) if group else -1
+    split = _last_top_level_comma(group[1]) if group else -1
     if group is None or split < 0:
         entry["problem"] = "格式不符（应为 `" + stripped[:4] + "：<决定>（<时间>，<出处>）`）"
         return entry
@@ -351,6 +366,9 @@ def delivery_section(root: Path, pointer: str, task_id: str) -> Tuple[Optional[L
     index, level, text = found[0]
     if not re.search(r"(?<![\w.-])" + re.escape(task_id) + r"(?![\w.-])", text):
         return None, f"交付指针 {pointer} 指向的小节标题里没有任务号 {task_id}"
+    cut = separator_index(content)
+    if cut is not None and index < cut:  # r8 item 4: delivery notes are appended below the approval line
+        return None, f"交付指针 {pointer} 指向批准线以上的小节：交付说明要写在批准线以下"
     return item_one(_section_body(lines, headings, index, level).splitlines()), None
 
 
@@ -533,11 +551,12 @@ def approval_record(root: Path, source: str, task_id: str, when) -> Tuple[Option
     the task and the approval time (to the minute), with exactly one `决定：<值>` field whose value approves
     (r6 ruling 2, r7 ruling 5). That line is what gets bound."""
     source = source.strip().strip("`")
-    if not source_readable(root, source):
+    section = pointer_section(root, source) if source else None  # one read for "exists" and the text (r8 item 6)
+    if section is None:
         return None, f"批准出处回读不到：{source or '（空）'}"
     if when is None:
         return None, f"批准出处 {source} 里没有任务号和批准时间"
-    text = plain_text(pointer_section(root, source) or "")
+    text = plain_text(section)
     token = re.compile(r"(?<![\w.-])" + re.escape(task_id) + r"(?![\w.-])")
     minute = when.replace(second=0, microsecond=0)
     lines = [line.strip() for line in text.splitlines() if token.search(line)

@@ -68,6 +68,10 @@ _SWITCH_PREFIXES = ("LC_", "LD_", "DYLD_", "GIT_")
 JUSTIFIED = {"regression_kind": ("reason", "evidence_ref"), "cause": ("reason", "evidence_ref"),
              "unauthorized": ("by", "reason", "evidence_ref")}
 INLINE = "inline"
+# SPEC §4.1: a task that needs a planned human test is not routine (r8 item 5).
+ROUTINE_HITL = ("routine 任务不能预约人工测试（规格 §4.1：碰人工测试的任务按两层对齐处理）；改走两层对齐："
+                "写对齐单，`record align --difficulty standard --risk <风险> --hitl-plan <项目>=<允许复测次数> ...`，"
+                "开工时 `--alignment-ref <对齐单文件>`")
 
 
 def ledger_path(root: Path, create: bool = True) -> Path:
@@ -922,6 +926,8 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
             problems.append(f"任务 {event['task']} 已有首次 align；范围变化用 --outcome realigned")
         difficulty = fields.get("difficulty") or (task.difficulty if task else None)
         risk = fields.get("risk") or (task.risk if task else None)
+        if difficulty == "routine" and fields.get("hitl_plan"):
+            problems.append(ROUTINE_HITL)
         if difficulty == "routine":
             if risk != "reversible":
                 problems.append("routine 任务的风险必须是 reversible")
@@ -981,7 +987,9 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
             problems.append("接触时间早于 start")
         if not fields.get("hitl_item"):
             fields.pop("hitl_item", None)
-        if task and start_at is not None:
+        if task and task.difficulty == "routine" and fields.get("cause") in HITL_CAUSES:
+            problems.append(ROUTINE_HITL)
+        elif task and start_at is not None:
             trial = dict(event, **fields)
             trial["_order"] = len(events)
             problems.extend(_hitl_problems(task, trial))

@@ -1,4 +1,5 @@
-"""Normal use, kept for every round: the ten scenarios of the r6 closing review's "正常用法" table.
+"""Normal use, kept for every round: the ten scenarios of the r6 closing review's "正常用法" table (01-10) and
+the five the r7 check review added (11-15).
 
 Each walks a task the way appendix B / C and the align skill describe (align, start, deliver, verify,
 audit, status) and checks the states a correct tool reports. Scenario 9 is the one where a non-ISO time
@@ -18,7 +19,8 @@ AUTH = "# 授权\n\n## 推送授权\n\n- 动作：推送\n- 对象：origin/main
 CALC = "app/tests/test_calc.py::test_calc"
 
 
-def alignment(task, rows, lines, *, header=HEADER, approved="2026-11-20T09:00:00Z", source=None, risk="reversible"):
+def alignment(task, rows, lines, *, header=HEADER, approved="2026-11-20T09:00:00Z", source=None, risk="reversible",
+              items=()):
     source = source or f"records/approvals.md#{task}"
     return "\n".join([
         f"# 对齐单：负数加法　（任务号 {task}，难度 standard，风险 {risk}）", "",
@@ -26,7 +28,7 @@ def alignment(task, rows, lines, *, header=HEADER, approved="2026-11-20T09:00:00
         "## 技术附页", f"- 验收表：{header}", *rows, "- 停手条件：测试连续失败两次就停手。", "",
         f"主人批准：同意（{approved}，{source}）",
         "────────── 批准线（线下只追加交付说明）──────────", "",
-        f"# 交付：{task}", "1. 每条验收：", *[f"   - {line}" for line in lines], "2. 我替你做的决定：无", ""])
+        f"# 交付：{task}", "1. 每条验收：", *[f"   - {line}" for line in lines], "2. 我替你做的决定：无", *items, ""])
 
 
 class NormalUseTest(StatusTestCase):
@@ -56,11 +58,11 @@ class NormalUseTest(StatusTestCase):
         self.record("deliver", "--task", task, "--delivery-note-ref", f"records/{task}.md#交付：{task}", "--head-ref",
                     "HEAD", "--at", at)
 
-    def replay_judge(self, fixture):
+    def replay_judge(self, fixture, source=("source_test_calc.py.txt", "app/tests/test_calc.py")):
         replay = self.root / "app/tests/replay"
         replay.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(FIXTURES / f"{fixture}.txt", replay / f"{fixture}.txt")
-        self.write("app/tests/test_calc.py", (FIXTURES / "source_test_calc.py.txt").read_text(encoding="utf-8"))
+        self.write(source[1], (FIXTURES / source[0]).read_text(encoding="utf-8"))
         data = base_profile()
         data["components"][0]["judge"] = judge(cmd=f"/bin/cat app/tests/replay/{fixture}.txt")
         self.write_profile(data, commit=True)
@@ -81,7 +83,8 @@ class NormalUseTest(StatusTestCase):
                     "--owner-minutes", "1", "--outcome", "started", "--at", "2026-11-20T10:00:00Z")
         self.record("start", "--task", "T1", "--alignment-ref", "inline", "--base-ref", "HEAD",
                     "--at", "2026-11-20T10:05:00Z")
-        self.record("deliver", "--task", "T1", "--delivery-note-ref", "inline", "--head-ref", "HEAD",
+        # A routine delivery note is written in the conversation: point at that message (align skill §9).
+        self.record("deliver", "--task", "T1", "--delivery-note-ref", "session:632a#message-40", "--head-ref", "HEAD",
                     "--at", "2026-11-20T11:00:00Z")
         self.verify(expect=0)
         self.record("audit", "--task", "T1", "--auditor", "复审员", "--checked", "app|none")
@@ -98,7 +101,9 @@ class NormalUseTest(StatusTestCase):
                                "| 3 | 导出 | tools | 机器：`tools/checks.py::export` |",
                                "| 4 | 手感 | tools | 人：只能现场试 |"],
                         [f"[app] 机器：负数加法 过，`{ADD_NEG}`", "[app] 复审：records/review.md#T1",
-                         "[tools] 机器：导出 过，`tools/checks.py::export`", "[tools] 人：只能现场试用"], risk="costly")
+                         "[tools] 机器：导出 过，`tools/checks.py::export`", "[tools] 人：只能现场试用"], risk="costly",
+                        items=("3. 已知缺口和没做的：无", "4. 要你做的人工测试：试一次导出手感", "5. 自主期找过你 0 次",
+                               "6. 独立复审出处：records/review.md#T1", "7. 收尾：没留临时文件"))
         self.two_layer("T1", doc, components="app,tools", risk="costly")
         self.verify("--component", "app", expect=0)
         self.verify("--component", "tools", expect=0)
@@ -182,3 +187,68 @@ class NormalUseTest(StatusTestCase):
         self.two_layer("T1", doc, heading="T1 (初次)")
         self.verify(expect=0)
         self.assertLevels({"Q2": "在用", "Q3": "在用"})
+
+    def test_normal_11_full_width_multi_value_authority(self):
+        doc = alignment("T1", [f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |"], [f"机器：负数加法 过，`{ADD_NEG}`"])
+        self.two_layer("T1", doc)
+        self.write("docs/AUTH.md", "# 授权\n\n## 发布授权\n\n- 动作：推送，发布\n- 对象：refs/heads/dev；refs/heads/main\n"
+                                   "- 范围：本任务的提交\n- 失效：任务结束\n")
+        self.record("audit", "--task", "T1", "--auditor", "复审员", "--checked", "app|发布|refs/heads/main|docs/AUTH.md#发布授权")
+        self.assertEqual(self.record_json("show", "T1")["audit"], "checked")
+        self.assertLevels({"Q6": "在用"})
+
+    def test_normal_12_defect_the_day_after_delivery_then_audit(self):
+        doc = alignment("T1", [f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |"], [f"机器：负数加法 过，`{ADD_NEG}`"])
+        self.two_layer("T1", doc)
+        self.record("defect", "--task", "T1", "--path", "负数加法", "--from", "post-delivery", "--q", "Q4",
+                    "--fix", "commit:HEAD", "--regression", ADD_NEG, "--at", "2026-11-21T09:00:00Z")
+        self.write("docs/AUTH.md", AUTH.format(expires="任务结束"))
+        self.record("audit", "--task", "T1", "--auditor", "复审员", "--at", "2026-11-21T10:00:00Z",
+                    "--checked", "app|推送|origin/main|docs/AUTH.md#推送授权")
+        self.assertEqual(self.record_json("show", "T1")["audit"], "checked")
+        self.assertLevels({"Q6": "在用"})
+
+    def test_normal_13_brief_table_with_sibling_sections_appended(self):
+        self.write("docs/BRIEF.md", f"# 简报\n\n## 验收\n\n{HEADER}\n| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |\n")
+        doc = alignment("T1", [], [f"机器：负数加法 过，`{ADD_NEG}`"], header="见 `docs/BRIEF.md#验收`")
+        self.two_layer("T1", doc)
+        self.verify(expect=0)
+        with (self.root / "docs/BRIEF.md").open("a", encoding="utf-8") as stream:
+            stream.write("\n  ## 部署记录\n\n已部署到测试机。\n\n## 发布记录\n\nv1 已发布。\n")  # indented one first
+        self.assertLevels({"Q2": "在用", "Q3": "在用"})
+
+    def test_normal_14_routine_with_hitl_goes_two_layer(self):
+        code, _, err = self.cli("record", "align", "--task", "R1", "--components", "app", "--difficulty", "routine",
+                                "--risk", "reversible", "--owner-minutes", "1", "--outcome", "started",
+                                "--hitl-plan", "试用=1")
+        self.assertEqual(code, 2, err)
+        self.assertIn("两层", err)
+        doc = alignment("T1", [f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |", "| 2 | 手感 | app | 人：要主人试用 |"],
+                        [f"机器：负数加法 过，`{ADD_NEG}`", "人：主人试用过，手感对"])
+        self.write("records/T1.md", doc)
+        self.approval_record("T1", "2026-11-20T09:00:00Z")
+        self.record("align", "--task", "T1", "--components", "app", "--difficulty", "standard", "--risk", "reversible",
+                    "--owner-minutes", "5", "--outcome", "started", "--hitl-plan", "试用=1", "--at", "2026-11-20T10:00:00Z")
+        self.record("start", "--task", "T1", "--alignment-ref", "records/T1.md", "--base-ref", "HEAD",
+                    "--at", "2026-11-20T10:05:00Z")
+        self.record("contact", "--task", "T1", "--components", "app", "--cause", "planned-hitl", "--q", "Q3",
+                    "--summary", "主人试用", "--evidence-ref", "session:632a#message-50", "--answer-source", "主人",
+                    "--owner-minutes", "3", "--hitl-item", "试用", "--at", "2026-11-20T10:40:00Z")
+        self.deliver("T1")
+        self.verify(expect=0)
+        self.record("audit", "--task", "T1", "--auditor", "复审员", "--checked", "app|none")
+        self.assertLevels({"Q2": "在用", "Q3": "在用", "Q6": "在用"})
+
+    def test_normal_15_real_pytest_parametrized_with_a_skip(self):
+        case = "app/tests/test_skip.py::test_double[1]"
+        for fixture in ("skip_q_rA", "skip_v"):
+            with self.subTest(fixture):
+                self.replay_judge(fixture, source=("source_test_skip.py.txt", "app/tests/test_skip.py"))
+                if fixture == "skip_q_rA":
+                    doc = alignment("T1", [f"| 1 | 加倍 | app | 机器：`{case}` |"], [f"机器：加倍 过，`{case}`"])
+                    self.two_layer("T1", doc)
+                _, out, _ = self.verify("--json", expect=0)
+                result = json.loads(out)[0]["result"]
+                self.assertEqual(sorted(result["passed"]), [case, case.replace("[1]", "[2]")])
+                self.assertEqual(result["skipped_count"], 1)
+                self.assertLevels({"Q3": "在用"})

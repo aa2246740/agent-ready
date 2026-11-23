@@ -79,3 +79,15 @@ Added in impl r7, with `COLUMNS=80`, from `source_test_calc.py.txt` (saved as
 
 The project directory was replaced by `/tmp/proj` and the interpreter path
 was removed from the `-v` platform line; nothing else was edited.
+
+Added in impl r8, with `COLUMNS=80`:
+
+| file | source (saved under `app/tests/`) | options | exit |
+| --- | --- | --- | --- |
+| `newer_pass_rA.txt` | `source_test_newer.py.txt`, `app/calc.py` defines `newer` | `-rA app/tests/test_newer.py::test_newer` | 0 |
+| `newer_fixture_import_rA.txt` | same, `app/calc.py` without `newer` (the fixture's `from app.calc import newer` fails) | same | 1 |
+| `skip_q_rA.txt` | `source_test_skip.py.txt` (two parametrized cases and one skip) | `-q -rA app/tests/test_skip.py` | 0 |
+| `skip_v.txt` | same | `-v app/tests/test_skip.py` | 0 |
+
+The project directory was replaced by `/tmp/proj` and the interpreter path
+was removed from the `-v` platform line; nothing else was edited.

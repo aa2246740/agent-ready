@@ -1,0 +1,11 @@
+import pytest
+
+
+@pytest.fixture
+def newer_api():
+    from app.calc import newer
+    return newer
+
+
+def test_newer(newer_api):
+    assert newer_api(1) == 2

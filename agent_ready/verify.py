@@ -1084,6 +1084,7 @@ def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_roo
 
 
 _CANNOT_IMPORT = re.compile(r"ImportError: cannot import name")
+_ERROR_TYPE = re.compile(r"\b([A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt))\b")
 _NO_MODULE = re.compile(r"No module named")
 _ENVIRONMENT = re.compile(r"No such file or directory|not found|找不到|缺少|Permission denied|权限|EACCES|ENOENT|"
                           r"command not found|No module named|Could not resolve|Connection refused|network", re.I)
@@ -1146,9 +1147,19 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
         return {"outcome": "pending", "reason": "修复前产品的定向运行不能用来判定：" + "；".join(contradictions),
                 "how": "让裁判的结果、退出码和收集一致（pytest 只认退出码 0 和 1）后重做注入"}
     failure = result.get("failed", {}).get(case)
-    if failure and failure["kind"] == "error":  # fixture or setup error: not an interface change (r7 ruling 12)
-        return {"outcome": "pending", "reason": "修复前的产品上这条用例在 fixture 或 setup 阶段出错，不算接口不兼容，判不了",
-                "how": "核对错误；确是接口变化的，按 `ImportError: cannot import name` 或补丁冲突判"}
+    if failure and failure["kind"] == "error":
+        # The target case's own error (collection, setup or fixture) naming a missing name is an interface
+        # change (r8 item 3); any other fixture or setup error stays pending, with the way forward.
+        if _CANNOT_IMPORT.search(failure["message"]) or _CANNOT_IMPORT.search(log_text):
+            return {"outcome": "not-applicable", "stage": "run",
+                    "reason": "修复前的产品上这条用例在 fixture 或 setup 阶段导入不到现行代码要的名字，"
+                              "现行版本同一条用例通过（接口不兼容）"}
+        kind = _ERROR_TYPE.search(failure["message"]) or _ERROR_TYPE.search(log_text)
+        return {"outcome": "pending",
+                "reason": f"修复前的产品在 fixture 或 setup 阶段出错（错误类型 {kind.group(1) if kind else '未知'}），"
+                          "工具判断不了是不是接口变化",
+                "how": "可以用 `verify --inject <缺陷事件号> --not-applicable <原因> --evidence <文件#小节> --by <谁>` "
+                       "手工标注，或者换一条缺陷样本"}
     if failure and _CANNOT_IMPORT.search(failure["message"]):
         return {"outcome": "not-applicable", "stage": "run",
                 "reason": "修复前的产品导入不到现行测试要的名字，现行版本能收集并通过（接口不兼容）"}

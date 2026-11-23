@@ -1,0 +1,11 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collecting ... collected 3 items
+
+app/tests/test_skip.py::test_double[1] PASSED                            [ 33%]
+app/tests/test_skip.py::test_double[2] PASSED                            [ 66%]
+app/tests/test_skip.py::test_device SKIPPED (needs the device)           [100%]
+
+========================= 2 passed, 1 skipped in 0.01s =========================

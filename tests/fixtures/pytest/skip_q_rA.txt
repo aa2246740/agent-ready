@@ -1,0 +1,7 @@
+..s                                                                      [100%]
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED app/tests/test_skip.py::test_double[1]
+PASSED app/tests/test_skip.py::test_double[2]
+SKIPPED [1] app/tests/test_skip.py:9: needs the device
+2 passed, 1 skipped in 0.01s
