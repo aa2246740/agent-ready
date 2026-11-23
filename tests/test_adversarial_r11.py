@@ -151,7 +151,8 @@ class R11ReReadTest(R11Base):
         older, newer = self.two_samples()
         pending = self.inject(newer)
         log = Path(pending["prefix"]["run"]["log"]).with_name(f"{pending['id']}-prefix.apply.log")
-        data = json.dumps({"command": list(verify.APPLY_ARGS), "exit_code": 128, "stderr": WHITESPACE}).encode() + b"\n"
+        command = ["-c", "apply.whitespace=nowarn", "apply", "--binary", "--whitespace=nowarn", "-R", "-"]
+        data = json.dumps({"command": command, "exit_code": 128, "stderr": WHITESPACE}).encode() + b"\n"
         log.write_bytes(data)
         forged = {"log": str(log), "log_sha256": hashlib.sha256(data).hexdigest()}
 
