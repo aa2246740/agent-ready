@@ -24,3 +24,12 @@ short test summary and fake `PASSED` lines; one test hits `DID NOT RAISE`):
 | --- | --- | --- |
 | `s_rA_fake.txt` | `-s -rA -q` | 1 |
 | `rA_fake_captured.txt` | `-rA -q` | 1 |
+
+Added in impl r5, from `source_test_nested.py.txt` (parameters with nested
+brackets, ` - ` after an inner `]`, `::`, a skip and one failure):
+
+| file | options | exit |
+| --- | --- | --- |
+| `nested_q_rA.txt` | `-q -rA` | 1 |
+| `nested_rA.txt` | `-rA` | 1 |
+| `nested_v.txt` | `-v` | 1 |
