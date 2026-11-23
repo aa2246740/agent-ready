@@ -326,10 +326,11 @@ def evidence_checker(root: Path):
 
 
 def approved_sha256(root: Path, alignment_ref: str) -> Optional[str]:
-    """sha256 of the alignment record above its approval line (what the owner approved; r5 ruling 6)."""
-    from .docs import approved_part, read_pointer
+    """sha256 of what the owner approved: the alignment record above its approval line, plus any
+    acceptance-table section it points to (r5 ruling 6; root ruling on r6 §7.2)."""
+    from .docs import approved_digest, read_pointer
     content = read_pointer(root, alignment_ref)
-    return hashlib.sha256(approved_part(content).encode("utf-8")).hexdigest() if content is not None else None
+    return approved_digest(root, content) if content is not None else None
 
 
 def evidence_sha256(root: Path, ref: str) -> Optional[str]:
@@ -337,9 +338,10 @@ def evidence_sha256(root: Path, ref: str) -> Optional[str]:
     return pointer_digest(root, ref)
 
 
-def approval_bindings(root: Path, alignment_ref: str, supplement: Optional[int] = None) -> dict:
-    """What a start (first approval) or the n-th realign (supplement index) binds (r6 rulings 3, 6)."""
-    from .docs import approvals, line_sha256, pointer_digest, read_pointer
+def approval_bindings(root: Path, alignment_ref: str, task_id: str, supplement: Optional[int] = None) -> dict:
+    """What a start (first approval) or the n-th realign (supplement index) binds (r6 rulings 3, 6): the
+    approval line, and only the matched record line in its source (root ruling on r6 §7.5)."""
+    from .docs import approval_record, approvals, line_sha256, read_pointer
     content = read_pointer(root, alignment_ref)
     if content is None:
         return {}
@@ -349,9 +351,9 @@ def approval_bindings(root: Path, alignment_ref: str, supplement: Optional[int] 
     if entry is None:
         return {}
     bound = {("approval_line_sha256" if supplement is None else "supplement_sha256"): line_sha256(entry["line"])}
-    digest = pointer_digest(root, entry["source"]) if entry["source"] else None
-    if digest:
-        bound["approval_source_sha256"] = digest
+    record_line = approval_record(root, entry["source"], task_id, entry["time"])[0] if entry["source"] else None
+    if record_line:
+        bound["approval_source_sha256"] = line_sha256(record_line)
     if supplement is not None:
         bound["_entry"] = entry
     return bound
@@ -935,7 +937,7 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
                 fields["approved_sha256"] = digest  # binds the revised body this re-approval covers
             # The n-th realign goes with the n-th `补充批准：` line (r6 ruling 3).
             number = sum(1 for a in task.by_type["align"] if a.get("outcome") == "realigned")
-            bound = approval_bindings(root, task.alignment_ref, number)
+            bound = approval_bindings(root, task.alignment_ref, task.id, number)
             entry = bound.pop("_entry", None)
             fields.update(bound)
             if entry is not None:
@@ -968,7 +970,7 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
             digest = approved_sha256(root, fields["alignment_ref"])
             if digest:
                 fields["approved_sha256"] = digest  # binds the body that was approved before work started
-            fields.update(approval_bindings(root, fields["alignment_ref"]))  # the first approval line and source
+            fields.update(approval_bindings(root, fields["alignment_ref"], event["task"]))  # first approval and record
     elif etype == "contact":
         if not task:
             problems.append(f"任务 {event['task']} 还没有任何事件；先记 align")

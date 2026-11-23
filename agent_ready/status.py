@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 from . import entropy as entropy_mod
 from . import gitio
 from . import authority as authority_mod
-from .docs import (acceptance_table, approval_record_problem, approvals, approved_part, cites_any, delivery_item_one,
+from .docs import (acceptance_table, approval_record, approvals, approved_digest, cites_any, delivery_item_one,
                    item_is_empty, judge_lines, line_sha256, pointer_digest, pointer_exists, pointer_section,
                    read_pointer, same_pointer, source_readable)
 from .ledger import (apply_corrections, downgrades, evidence_checker, fold, ledger_issues, ledger_path, read_events,
@@ -252,7 +252,7 @@ class Evaluation:
                 q.notes.append(problem)
                 ok = False
             bound = self.approved_binding(task)
-            current = hashlib.sha256(approved_part(content).encode("utf-8")).hexdigest()
+            current = approved_digest(self.root, content)
             if bound is None:
                 q.notes.append(f"任务 {task.id} 没有记下批准时的对齐单正文哈希")
                 ok = False
@@ -283,7 +283,7 @@ class Evaluation:
         elif first["problem"]:
             problems.append(f"{label} 的批准行{first['problem']}")
         else:
-            record = approval_record_problem(self.root, first["source"], task.id, first["time"])
+            record_line, record = approval_record(self.root, first["source"], task.id, first["time"])
             if record:
                 problems.append(f"{label}：{record}")
             elif start_at is None or not first["time"] < start_at:
@@ -291,8 +291,8 @@ class Evaluation:
             if start.get("approval_line_sha256") != line_sha256(first["line"]):
                 problems.append(f"{label} 的首次批准行和开工时记下的不一样（按批准后改过对齐单正文处理）："
                                 "原行保持不动，重新对齐时在它下面另起 `补充批准：` 行")
-            elif start.get("approval_source_sha256") != pointer_digest(self.root, first["source"]):
-                problems.append(f"{label} 的批准出处 {first['source']} 那一小节在开工后变了（或开工时回读不到）")
+            elif not record and start.get("approval_source_sha256") != line_sha256(record_line or ""):
+                problems.append(f"{label} 的批准出处 {first['source']} 里那一行批准记录在开工后变了（或开工时回读不到）")
         problems.extend(self.realign_problems(task, found, first))
         return problems
 
@@ -331,13 +331,13 @@ class Evaluation:
             problems.append(f"{label} 记的补充批准出处 {event['approval_ref']} 和对齐单里的 {ref} 不一致")
         if event.get("approved_at") and parse_time(event["approved_at"]) != approved:
             problems.append(f"{label} 记的补充批准时间和对齐单里的不一致")
-        if event.get("supplement_sha256") != line_sha256(entry["line"]):
-            problems.append(f"{label} 的补充批准行和记重新对齐时的不一样（记的时候还没写，或之后改过）")
-        elif event.get("approval_source_sha256") != pointer_digest(self.root, ref):
-            problems.append(f"{label} 的补充批准出处 {ref} 那一小节在记重新对齐后变了")
         reused = any(same_pointer(ref, earlier) for earlier in used)
         used.append(ref)
-        record = None if reused else approval_record_problem(self.root, ref, task.id, approved)
+        record_line, record = (None, None) if reused else approval_record(self.root, ref, task.id, approved)
+        if event.get("supplement_sha256") != line_sha256(entry["line"]):
+            problems.append(f"{label} 的补充批准行和记重新对齐时的不一样（记的时候还没写，或之后改过）")
+        elif not reused and not record and event.get("approval_source_sha256") != line_sha256(record_line or ""):
+            problems.append(f"{label} 的补充批准出处 {ref} 里那一行批准记录在记重新对齐后变了")
         if reused:
             problems.append(f"{label} 的补充批准出处和本任务以前的批准是同一个 `文件#小节`")
         elif record:
@@ -439,7 +439,7 @@ class Evaluation:
                     else:
                         self.human_judgments.setdefault(cid, []).append({"task": task.id, "reason": entry["reason"]})
             alignment = read_pointer(self.root, task.alignment_ref or "") or ""
-            table = acceptance_table(alignment, components)
+            table = acceptance_table(alignment, components, self.root)
             for problem in table["problems"]:
                 self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 的对齐单：{problem}",
                                              "how": "按附录 B：表头 `| # | 条目 | 组件 | 判法 |`，判法写 `机器：`用例名``、"
@@ -454,8 +454,9 @@ class Evaluation:
                     continue
                 if row["component"] != cid:
                     continue
-                if row["kind"] == "review" and not source_readable(self.root, row["source"]):
-                    q.notes.append(f"任务 {task.id} 验收表里复审条目的出处回读不到：{row['source']}")
+                # The review record is named in delivery item 1, not in the table (root ruling on r6 §7.1).
+                if row["kind"] == "review" and not any(e["kind"] == "review" for e in mine):
+                    q.notes.append(f"任务 {task.id} 验收表里有复审条目，交付说明第 1 项没有 `[{cid}] 复审：<出处>` 行")
                     ok = False
                 if row["kind"] != "machine":
                     continue

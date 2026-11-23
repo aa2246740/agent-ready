@@ -291,18 +291,21 @@ def judge_cell(text: str) -> dict:
     return {"kind": None, "names": [], "source": "", "reason": ""}
 
 
-def acceptance_table(content: str, components: List[str]) -> dict:
-    """The acceptance table above the separator (r6 ruling 4): {rows, problems}.
+_TABLE_POINTER = re.compile(r"^\s*(?:[-*+]\s*)?(?:验收表|acceptance(?: table)?)\s*[:：]\s*(?:见|see)\s*`([^`]+)`\s*$",
+                            re.I)
 
-    Rows: {component (None = not a registered one), kind, names, source, reason, cell}. Only a header whose
-    cells are #, 条目, 组件, 判法 (or #, item, component, method) starts a table; nothing else is a header.
-    """
-    rows: List[dict] = []
-    problems: List[str] = []
+
+def acceptance_pointers(content: str) -> List[str]:
+    """`- 验收表：见 `文件#小节`` lines above the separator: the table lives in a brief (appendix B)."""
+    return [match.group(1).strip() for _, line, plain in plain_lines(approved_part(content))
+            if plain and (match := _TABLE_POINTER.match(line))]
+
+
+def _parse_tables(text: str, components: List[str], rows: List[dict], problems: List[str]) -> Tuple[int, int]:
+    """Strict tables in `text` (r6 ruling 4): appends rows and problems, returns (tables, loose table lines)."""
     in_table = False
     tables = loose = 0
-    body = approved_part(content)
-    for _, line, plain in plain_lines(body):
+    for _, line, plain in plain_lines(text):
         if not plain:
             in_table = False
             continue
@@ -323,15 +326,49 @@ def acceptance_table(content: str, components: List[str]) -> dict:
         if len(cells) != 4:
             problems.append(f"验收表有一行不是 4 列：{line.strip()}")
             continue
-        parsed = judge_cell(cells[3])
+        cell = cells[3].strip()
+        # A bare `复审` is the appendix B wording: the review has not happened yet at alignment time, its
+        # record is named in delivery item 1 (root ruling on r6 §7.1).
+        parsed = {"kind": "review", "names": [], "source": "", "reason": ""} if cell.lower() in ("复审", "review") \
+            else judge_cell(cell)
         owner = cells[2] if cells[2] in components else None
-        if parsed["kind"] is None or (parsed["kind"] != "machine" and not parsed["reason"]):
-            problems.append(f"验收表判法格式不符：{cells[3] or '（空）'}（只认 `机器：用例名`、`复审：出处`、`人：理由`）")
+        if parsed["kind"] is None or (parsed["kind"] == "human" and not parsed["reason"]):
+            problems.append(f"验收表判法格式不符：{cell or '（空）'}（只认 `机器：用例名`、`复审`、`人：理由`）")
             continue
-        rows.append(dict(parsed, component=owner, cell=cells[3]))
+        rows.append(dict(parsed, component=owner, cell=cell))
+    return tables, loose
+
+
+def acceptance_table(content: str, components: List[str], root: Optional[Path] = None) -> dict:
+    """The acceptance table above the separator, or in the section it points to (r6 ruling 4): {rows, problems}.
+
+    Rows: {component (None = not a registered one), kind, names, source, reason, cell}. Only a header whose
+    cells are #, 条目, 组件, 判法 (or #, item, component, method) starts a table; nothing else is a header. A
+    `- 验收表：见 `文件#小节`` line makes that section part of the table text, parsed by the same rules.
+    """
+    rows: List[dict] = []
+    problems: List[str] = []
+    tables, loose = _parse_tables(approved_part(content), components, rows, problems)
+    for pointer in acceptance_pointers(content):
+        section = pointer_section(root, pointer) if root is not None else None
+        if section is None:
+            problems.append(f"验收表指针回读不到：{pointer}")
+            continue
+        found, stray = _parse_tables(section, components, rows, problems)
+        tables, loose = tables + found, loose + stray
     if not tables:
         problems.append("验收表格式不符：没有 `| # | 条目 | 组件 | 判法 |` 表头" if loose else "对齐单没有验收表")
     return {"rows": rows, "problems": problems}
+
+
+def approved_digest(root: Path, content: str) -> str:
+    """sha256 of what the owner approved: the body above the separator plus every acceptance-table section it
+    points to (root ruling on r6 §7.2); without pointers it is the body's hash alone."""
+    material = approved_part(content)
+    for pointer in acceptance_pointers(content):
+        section = pointer_section(root, pointer)
+        material += "\n\0" + pointer + "\n" + (section.strip() if section is not None else "\0missing")
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def judge_lines(lines: List[str], components: List[str]) -> List[dict]:
@@ -383,12 +420,12 @@ def pointer_digest(root: Path, pointer: str) -> Optional[str]:
 _DECISION_FIELD = re.compile(r"(?:决定|decision)[ \t]*[:：][ \t]*([^，,；;。（）()\n]*)", re.I)
 
 
-def approval_record_problem(root: Path, source: str, task_id: str, when) -> Optional[str]:
-    """The source section must hold one line naming the task, the approval time (to the minute) and
-    `决定：<值>` with an approving value (r6 ruling 2)."""
+def approval_record(root: Path, source: str, task_id: str, when) -> Tuple[Optional[str], Optional[str]]:
+    """(record line, problem): the source section must hold one line naming the task, the approval time (to
+    the minute) and `决定：<值>` with an approving value (r6 ruling 2). That line is what gets bound."""
     source = source.strip().strip("`")
     if not source_readable(root, source):
-        return f"批准出处回读不到：{source or '（空）'}"
+        return None, f"批准出处回读不到：{source or '（空）'}"
     text = pointer_section(root, source) or ""
     token = re.compile(r"(?<![\w.-])" + re.escape(task_id) + r"(?![\w.-])")
     for line in text.splitlines():
@@ -398,13 +435,13 @@ def approval_record_problem(root: Path, source: str, task_id: str, when) -> Opti
             continue
         field = _DECISION_FIELD.search(line)
         if not field:
-            return f"批准出处 {source} 那一行没写 `决定：<同意/批准/approved>`"
+            return line.strip(), f"批准出处 {source} 那一行没写 `决定：<同意/批准/approved>`"
         verdict = decision_value(field.group(1))
         if verdict != "approve":
-            return f"批准出处 {source} 那一行的决定是“{field.group(1).strip()}”，不是 同意、批准 或 approved"
-        return None
-    return f"批准出处 {source} 里没有一行同时写着任务号 {task_id} 和批准时间 {when:%Y-%m-%dT%H:%MZ}" if when else \
-        f"批准出处 {source} 里没有任务号和批准时间"
+            return line.strip(), f"批准出处 {source} 那一行的决定是“{field.group(1).strip()}”，不是 同意、批准 或 approved"
+        return line.strip(), None
+    return None, (f"批准出处 {source} 里没有一行同时写着任务号 {task_id} 和批准时间 {when:%Y-%m-%dT%H:%MZ}" if when
+                  else f"批准出处 {source} 里没有任务号和批准时间")
 
 
 def same_pointer(a: str, b: str) -> bool:

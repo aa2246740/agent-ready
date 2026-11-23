@@ -162,7 +162,8 @@ class R6ApprovalTest(R6Case):
                        encoding="utf-8")
         self.assertEqual(self.q("Q2")["level"], "有")
 
-    def test_adv_r6_ruling6_approval_source_is_bound_to_its_section(self):
+    def test_adv_r6_ruling6_approval_record_line_is_bound(self):
+        # Since the root ruling on r6 §7.5 only the matched record line is bound, not the whole section.
         self.doc_task()
         approvals = self.root / "records/approvals.md"
         with approvals.open("a", encoding="utf-8") as stream:
@@ -258,6 +259,89 @@ class R6AcceptanceTest(R6Case):
 
 
 # ---------------------------------------------------------------- B: time and evidence binding
+
+class R6SectionSevenTest(R6Case):
+    """Root rulings on the r6 report §7: items 1 (bare 复审), 2 (table pointer), 5 (record line binding)."""
+
+    def review_rows(self, cell="复审"):
+        return [f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |", f"| 2 | 交互 | app | {cell} |"]
+
+    def test_adv_r6_s7_1_bare_review_in_the_table_is_legal(self):
+        # normal use must pass: appendix B writes 复审 alone; the record is named in delivery item 1
+        self.write("records/review.md", "# 复审\n\n## T1\n\n没参与实现的会话复审过交互，通过。\n")
+        self.doc_task(rows=self.review_rows(), lines=[f"机器：负数加法 过，`{ADD_NEG}`", "复审：records/review.md#T1"])
+        self.verify(expect=0)
+        report = self.status_report()["app"]
+        self.assertEqual(report["questions"]["Q3"]["level"], "在用", report["questions"]["Q3"]["notes"])
+        self.assertEqual([p for p in report["pending"] if p["q"] == "Q3"], [])
+
+    def test_adv_r6_s7_1_bare_review_needs_a_review_line_in_the_delivery(self):
+        self.doc_task(rows=self.review_rows(), lines=[f"机器：负数加法 过，`{ADD_NEG}`"])
+        self.verify(expect=0)
+        self.assertEqual(self.q("Q3")["level"], "有")
+        self.assertIn("复审：<出处>", self.notes("Q3"))
+
+    def test_adv_r6_s7_1_review_source_only_counts_in_the_delivery(self):
+        # The delivery line still needs a readable record, whatever the table says.
+        self.doc_task(rows=self.review_rows(), lines=[f"机器：负数加法 过，`{ADD_NEG}`", "复审：records/review.md#T1"])
+        self.verify(expect=0)
+        self.assertEqual(self.q("Q3")["level"], "有")
+        self.assertIn("复审出处回读不到", self.notes("Q3"))
+
+    BRIEF = "# 简报\n\n## 验收表\n\n| # | 条目 | 组件 | 判法 |\n{rows}\n\n## 停手条件\n\n测试连续失败两次就停手。\n"
+
+    def brief_task(self, rows, pointer="docs/BRIEF.md#验收表"):
+        self.write("docs/BRIEF.md", self.BRIEF.format(rows="\n".join(rows)))
+        self.doc_task(header=f"见 `{pointer}`", rows=[], lines=[f"机器：负数加法 过，`{ADD_NEG}`"])
+        self.verify(expect=0)
+
+    def test_adv_r6_s7_2_table_in_a_brief_section(self):
+        # normal use must pass, and appending another section to the brief changes nothing
+        self.brief_task([f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |"])
+        self.assertEqual(self.q("Q3")["level"], "在用", self.q("Q3")["notes"])
+        self.assertEqual(self.q("Q2")["level"], "在用", self.q("Q2")["notes"])
+        with (self.root / "docs/BRIEF.md").open("a", encoding="utf-8") as stream:
+            stream.write("\n## 附录\n\n后来补的说明。\n")
+        self.assertEqual(self.q("Q2")["level"], "在用", self.q("Q2")["notes"])
+
+    def test_adv_r6_s7_2_pointed_table_is_read_strictly(self):
+        self.brief_task([f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |", f"| 2 | 导出 | app | 机器：`{ADD_BASIC}` |"])
+        self.assertEqual(self.q("Q3")["level"], "有")
+        self.assertIn(ADD_BASIC, self.notes("Q3"))
+
+    def test_adv_r6_s7_2_changing_the_pointed_section_is_a_body_change(self):
+        self.brief_task([f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |"])
+        brief = self.root / "docs/BRIEF.md"
+        brief.write_text(brief.read_text(encoding="utf-8").replace("| 1 | 负数加法 |", "| 1 | 负数加法（放宽） |"),
+                         encoding="utf-8")
+        self.assertEqual(self.q("Q2")["level"], "有")
+        self.assertIn("批准后改过对齐单正文", self.notes("Q2"))
+
+    def test_adv_r6_s7_2_unreadable_pointer_is_pending(self):
+        self.brief_task([f"| 1 | 负数加法 | app | 机器：`{ADD_NEG}` |"], pointer="docs/BRIEF.md#没有这一节")
+        report = self.status_report()["app"]
+        self.assertEqual(report["questions"]["Q3"]["level"], "有")
+        self.assertTrue(any("验收表指针回读不到" in p["reason"] for p in report["pending"]), report["pending"])
+
+    def test_adv_r6_s7_5_notes_and_other_records_in_the_section_do_not_matter(self):
+        # normal use must pass: the T1 section is the last one, so these lines land inside it
+        self.doc_task()
+        with (self.root / "records/approvals.md").open("a", encoding="utf-8") as stream:
+            stream.write("- 备注：主人补充说下午再看一遍。\n- T7 2026-11-21T09:00:00Z 决定：同意（另一件任务）\n")
+        self.assertEqual(self.q("Q2")["level"], "在用", self.q("Q2")["notes"])
+
+    def test_adv_r6_s7_5_supplement_record_line_is_bound_too(self):
+        self.doc_task()
+        self.supplement("T1", "2026-11-20T10:20:00Z")
+        approvals = self.root / "records/approvals.md"
+        with approvals.open("a", encoding="utf-8") as stream:
+            stream.write("- 备注：缩小范围的原因见会话。\n")  # inside the T1-realign section: no effect
+        self.assertEqual(self.q("Q2")["level"], "在用", self.q("Q2")["notes"])
+        approvals.write_text(approvals.read_text(encoding="utf-8").replace("主人同意缩小范围", "主人同意缩小范围（改过）"),
+                             encoding="utf-8")
+        self.assertEqual(self.q("Q2")["level"], "有")
+        self.assertIn("那一行批准记录", self.notes("Q2"))
+
 
 class R6AuthorityTest(R6Case):
     def test_adv_r6_p1_1_fractional_offset_expiry(self):

@@ -353,10 +353,15 @@ class P16AcceptanceTest(StatusTestCase):
                         report["pending"])
 
     def test_adv_r4_p1_6_component_without_any_delivery_line(self):
+        # Since the root ruling on r6 §7.1 a bare 复审 in the table is legal and the delivery line names the
+        # review record; tools has a valid review line, app has none.
+        self.write("records/review.md", "# 复审\n\n## T1\n\n导出复审通过。\n")
         doc = self.DOC.replace(f"| 1 | 负数加法 | app | 机器：`{{case}}` |", "| 1 | 负数加法 | app | 复审 |")
         self.write("records/T1.md", doc.format(case=ADD_NEG, extra="| 2 | 导出 | tools | 复审 |",
-                                               item="1. [tools] 复审通过"))
-        self.assertEqual(self.levels("app")["Q3"], "有")
+                                               item="1. [tools] 复审：records/review.md#T1"))
+        report = self.status_report()["app"]
+        self.assertEqual(report["questions"]["Q3"]["level"], "有")
+        self.assertIn("没有一行归属 [app]", " ".join(report["questions"]["Q3"]["notes"]))
 
 
 class P22ShortfallTest(StatusTestCase):
