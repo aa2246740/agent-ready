@@ -35,11 +35,12 @@ def expiry_until(value: str):
     return parse_time(text)
 
 
-_VALUE_SEPARATORS = re.compile(r"[、,;]")
+_VALUE_SEPARATORS = re.compile(r"[、,;，；]")
 
 
 def values_of(field: str):
-    """The listed values of a field (`、` `,` `;` separate them), trimmed; empty pieces dropped."""
+    """The listed values of a field (`、` `,` `;` and full-width `，` `；` separate them), trimmed; empty pieces
+    dropped (root ruling on r7 §7.5)."""
     return [value.strip() for value in _VALUE_SEPARATORS.split(field) if value.strip()]
 
 
@@ -65,12 +66,19 @@ def task_end(task):
 
 
 def action_time(task, item: dict):
-    """When the checked action happened: the item's `at`, else the task's last activity event."""
+    """When the checked action happened: the item's `at`, else the task's last activity event.
+
+    For a delivered task only activity at or before its last delivery counts: defects and contacts recorded
+    after delivery are later observations, not actions under the authority (root ruling on r7 §7.3).
+    """
     explicit = parse_time(item.get("at")) if item.get("at") else None
     if explicit is not None:
         return explicit
     times = [parse_time(e.get("at")) for e in task.events if e.get("type") in ACTIVITY]
     times = [t for t in times if t is not None]
+    delivered = [t for t in (parse_time(d.get("at")) for d in task.deliveries) if t is not None]
+    if delivered:
+        times = [t for t in times if t <= max(delivered)]
     return max(times) if times else None
 
 

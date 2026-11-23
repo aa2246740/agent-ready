@@ -122,6 +122,64 @@ class R7AuthorityTest(R7Case):
         self.assertEqual(self.audit("T1", self.ITEM), "pending")
 
 
+class R7SectionSevenTest(R7Case):
+    """Root rulings on the r7 report §7: items 3 (fallback action time), 5 (full-width separators), 6 (README)."""
+
+    ITEM = "app|推送|origin/main|docs/AUTH.md#推送授权"
+
+    def defect_after_delivery(self):
+        self.record("defect", "--task", "T1", "--path", "负数加法", "--from", "post-delivery", "--q", "Q4",
+                    "--fix", "commit:HEAD", "--regression", ADD_NEG, "--at", "2026-11-21T09:00:00Z")
+
+    def contact(self, at):
+        self.record("contact", "--task", "T1", "--components", "app", "--cause", "new-info", "--q", "Q2", "--summary",
+                    "s", "--evidence-ref", "e", "--answer-source", "a", "--owner-minutes", "1", "--at", at)
+
+    def test_adv_r7_s7_3_post_delivery_defect_does_not_move_the_action_time(self):
+        # normal use must pass: delivered 11:00, a post-delivery defect the next day, `任务结束`
+        self.flow()
+        self.defect_after_delivery()
+        self.write("docs/AUTH.md", auth())
+        self.assertEqual(self.audit("T1", self.ITEM), "checked")
+
+    def test_adv_r7_s7_3_post_delivery_contact_does_not_move_the_action_time(self):
+        # normal use must pass: the authority ends 11:30, delivered 11:00, a contact at 12:00 after delivery
+        self.flow()
+        self.contact("2026-11-20T12:00:00Z")
+        self.write("docs/AUTH.md", auth(expires="2026-11-20T11:30:00Z"))
+        self.assertEqual(self.audit("T1", self.ITEM), "checked")
+
+    def test_adv_r7_s7_3_the_delivery_itself_still_counts(self):
+        self.flow()
+        self.defect_after_delivery()
+        self.write("docs/AUTH.md", auth(expires="2026-11-20T10:30:00Z"))  # before the 11:00 delivery
+        self.assertEqual(self.audit("T1", self.ITEM), "pending")
+
+    def test_adv_r7_s7_3_open_task_takes_its_last_activity(self):
+        self.flow(deliver=False)
+        self.contact("2026-11-20T12:00:00Z")
+        self.write("docs/AUTH.md", auth(expires="2026-11-20T11:30:00Z"))
+        self.assertEqual(self.audit("T1", self.ITEM), "pending")
+
+    def test_adv_r7_s7_5_full_width_separators(self):
+        # normal use must pass: a Chinese owner writes `，` and `；`
+        self.flow()
+        self.write("docs/AUTH.md", auth(expires="2026-12-01", action="推送；打标签", obj="origin/dev，Origin/Main"))
+        self.assertEqual(self.audit("T1", self.ITEM), "checked")
+        self.assertEqual(self.audit("T1", "app|打标签|origin/dev|docs/AUTH.md#推送授权"), "checked")
+
+    def test_adv_r7_s7_5_full_width_separators_still_compare_whole_values(self):
+        self.flow()
+        self.write("docs/AUTH.md", auth(expires="2026-12-01", obj="origin/main-copy，origin/dev"))
+        self.assertEqual(self.audit("T1", self.ITEM), "pending")
+
+    def test_adv_r7_s7_6_readme_lists_the_block_recognizer_limits(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        prerequisites = readme[readme.index("## 已知前提"):]
+        for words in ("setext", "HTML 块", "懒续行"):
+            self.assertIn(words, prerequisites)
+
+
 class R7TimeTest(R7Case):
     def test_adv_r7_p1_1_approval_and_start_compared_with_fractions(self):
         # normal use must pass: approved .100, started .800 of the same second
