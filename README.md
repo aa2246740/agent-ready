@@ -16,27 +16,37 @@
 | 命令 | 做什么 |
 | --- | --- |
 | `init` | 扫描仓库，起草 `.agent-ready/profile.json`，看不准的写 `TODO`。不覆盖已有文件。主人确认、去掉全部 TODO 后才生效。 |
-| `validate` | 校验 profile 和结果账，报出没有归属任何组件的已跟踪文件占比。 |
-| `verify` | 在仓库外用 `git worktree add --detach` 建副本，跑 `setup_cmd` 和 `judge.cmd`（只透传 `judge.env` 声明的变量，按 `timeout_s` 截断），解析通过名单，签发收据，再 `git worktree remove`。`judge.safe_in_copy` 不是 `true` 时拒绝运行，记“待证（未确认副本安全）”。 |
-| `verify --inject <缺陷事件号>` | 注入测试（手动流程）：按缺陷的 `fix` 造出“修复前的产品 + 现行测试”，只跑这条缺陷的回归用例，判断拦没拦住。取样按组件取最近 2 个机器可判的缺陷，不挑。 |
-| `entropy` | 熵账：必读体积、未跟踪条目、worktree 和分支（已合并、未合并）、临时目录的数量和年龄，超出预算的单列。 |
-| `record <事件>` | 结果账，只追加：`align`、`start`、`status`、`contact`、`defect`、`deliver`、`audit`、`correction`。`record show <任务号>` 按任务折叠。 |
-| `status` | 按机器证据算每个组件七问的状态（无 / 有 / 在用 / 被证实）、待证和人判残余。 |
+| `validate` | 校验 profile 和结果账，报出没有归属任何组件的源码文件占比（按扩展名白名单只数源码）。 |
+| `verify` | 在仓库外用 `git clone --shared --no-checkout` 建一份不在源仓库登记、git 配置独立的副本，检出候选提交，跑 `setup_cmd` 和 `judge.cmd`，按 `timeout_s` 截断，解析通过名单，签发收据，再删掉副本。`judge.safe_in_copy` 不是 `true` 时拒绝运行，记“待证（未确认副本安全）”。清理后核对副本目录已删除、源仓库的 `git worktree list` 和 `.git/config` 没变；不一致就以退出码 3 结束，并写进收据。 |
+| `verify --inject <缺陷事件号>` | 注入测试（手动流程）：按缺陷的 `fix` 造出“修复前的产品 + 现行测试”，只跑这条缺陷的回归用例，判断拦没拦住。取样按组件取最近 2 个机器可判的缺陷，不挑。手工标不适用要加 `--not-applicable <原因> --evidence <证据文件>`。 |
+| `entropy` | 熵账：必读体积、未跟踪条目、worktree 和分支（已合并、未合并）、临时目录的数量和年龄，超出预算的单列。记录里存预算的哈希和采集口径版本，预算或口径一变就要重跑。 |
+| `record <事件>` | 结果账，只追加，读、校验、写在同一把锁里：`align`、`start`、`status`、`contact`、`defect`、`deliver`、`audit`、`correction`。`record show <任务号>` 按任务折叠（含更正历史），`record summary` 按“难度 × 风险”出摘要。 |
+| `status` | 按机器证据算每个组件七问的状态（无 / 有 / 在用 / 被证实）、待证和人判残余，最多列 3 条“下一块短板”。 |
+
+### 裁判运行环境
+
+固定基线：`PATH=/usr/bin:/bin:/usr/sbin:/sbin`，`HOME` 和 `TMPDIR` 指向副本旁边的隔离目录，`LANG=C.UTF-8`（系统没有就用 `en_US.UTF-8`）。宿主的环境变量只有写进 `judge.env` 才透传；`judge.env` 里写了 `PATH`，就把宿主的 `PATH` 放在基线前面。收据只记变量名和值的哈希。
 
 ### 裁判的通过名单
 
-`judge.cmd` 的输出用下面两种协议之一，按整行精确匹配，不做子串匹配：
+`judge.cmd` 的输出自动识别为下面两种协议之一，先去掉 ANSI 颜色码，按整行精确匹配，不做子串匹配：
 
-- 每行 `PASS <用例名>`（还可以有 `FAIL`、`SKIP`、`ERROR` 行）；
-- pytest `-rA` 的 short test summary 里的 `PASSED <nodeid>` 行。输出里出现 pytest 的 `test session starts` 时只用这一种。
+- **PASS 行**：每行 `PASS <用例名>`，另可有 `FAIL`、`SKIP`、`ERROR`、`DESELECTED` 行；必须有一行 `COLLECTED <N>`，N 是这次选中运行的用例数（不含 DESELECTED）。
+- **pytest**：支持 `-q -rA`、`-rA`、`-v`（带不带颜色都行）。用例名取 `-rA` 的 short test summary 和 `-v` 的逐条结果，按 nodeid 结构解析（参数里可以有空格、`::`、` - `）；测试自己打印的内容一律不读。最后的计数行就是收集数。
 
-`SKIPPED`、`XFAIL`、`XPASS` 不算通过。注入测试会设环境变量 `AGENT_READY_CASE=<用例名>`；裁判支持的话可以只跑这一条，不支持就跑全套，这时别的用例也失败就不算拦住。
+`SKIPPED`、`XFAIL`、`XPASS` 不算通过；同一个用例报了两种结果的算冲突，不算通过。名单和收集数对不上、名单全通过但退出码非 0、名单为空但退出码是 0，这份证据作废。识别不了协议、或者取不到收集数，记待证。带路径的用例名（`路径::用例`）还要在候选提交里找得到文件和函数名，找不到不算通过。
+
+收据绑定：快照（HEAD、索引、已跟踪文件的改动、profile）、环境哈希、`safe_in_copy`、原始日志路径和哈希、结构化结果、退出码。任何一项变了、日志丢了或哈希对不上，收据就不能用。
+
+注入测试会设环境变量 `AGENT_READY_CASE=<用例名>`，裁判要据此只跑这一条（或者把其他用例报成 `DESELECTED`，pytest 可以写成 `pytest -q -rA $AGENT_READY_CASE`）。不支持定向运行时注入记待证。
+
+有对接（`interfaces_with`）的组件，通过名单里要有契约用例：名字同时含 `contract` 和对方组件 id。
 
 ### 写在哪里
 
 - CLI 在目标仓库里只写 `.agent-ready/profile.json`。
 - 结果账、收据、日志、熵账、试点数据都在仓库外：`${XDG_STATE_HOME:-~/.local/state}/agent-ready/<仓库标识>/`。仓库标识按 `git rev-parse --git-common-dir` 的真实路径定，同一仓库的所有 worktree 共用一本账。
-- 副本建在系统临时目录（或 `--copy-root`），必须在仓库外，用完删除。
+- 状态目录、副本目录（系统临时目录或 `--copy-root`）不能落在这个仓库的任何一个 worktree 或共享 git 目录里，落在里面就拒绝。
 
 档位（§2.4）只写进状态目录的 `pilot/`，报告里不显示。
 
