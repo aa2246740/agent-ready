@@ -72,6 +72,15 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 - **依据**：第 2 项引用现行约束时，用反引号写出 `文件#小节`，让工具能核对出处存在。
 - **验收表**：每条标判法。机器判的写出用例名（反引号括起来），并标所属组件；复审判由没参与实现的会话判；人判的写清楚机器为什么判不了。
 - **要你做的事**：人工测试和授权一次列齐，不要分几次问。授权写清四样：什么动作、对什么对象、多大范围、什么时候失效。
+- **授权的写法**：每条授权单独一个小节，四个字段都带标签，工具会按标签核对（英文写 `action:` / `object:` / `scope:` / `expires:` 也认）。越权核对（`audit --checked`）的授权出处就指向这个小节。例如：
+
+  ```
+  ## 推送授权（T12）
+  - 动作：推送
+  - 对象：origin 的 v2-impl 分支
+  - 范围：只推本任务的提交，不改别的分支
+  - 失效：交付后，或 2026-12-01
+  ```
 - **批准**：主人批准后，把时间（带时区的 ISO-8601，比如 `2026-11-23T10:00Z`）和出处填进“主人批准”那一行，例如 `主人批准：同意（2026-11-23T10:00Z，records/approvals.md#T12）`。出处必须是仓库里能回读的文件指针（`文件#小节`），比如把主人的批准原话摘要记进一个批准记录文件；只写“会话第几条”工具核对不了。批准时间必须早于开工（`record start`）。批准的范围包括主人页和技术附页，批准线画在两页之后。
 - **依据的引用**只算批准线以上的：写成 `文件#小节`，小节要是那个文件里真实存在的标题。交付说明里的引用不算。
 - **批准线以下**只追加交付说明（第 8 节），不改上面的内容。改动验收表或停手条件，要按第 6 节重新批准。
@@ -144,7 +153,7 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 | 时刻 | 事件 | 命令 |
 | --- | --- | --- |
 | 对齐结束（不管开没开工） | `align` | `record align --task T --components a,b --difficulty routine\|standard\|hard --risk reversible\|costly\|irreversible --owner-minutes N --outcome started\|declined\|withdrawn`；约定了人工测试的，每项加 `--hitl-plan 项目=允许复测次数` |
-| 重新对齐获批 | `align` | `record align --task T --components <批准后的范围> --owner-minutes N --outcome realigned`（难度、风险以第一次为准，不再写） |
+| 重新对齐获批 | `align` | `record align --task T --components <批准后的范围> --owner-minutes N --outcome realigned --approval-ref <补充批准的文件#小节> --approved-at <批准时间>`（难度、风险以第一次为准，不再写也不能更正；补充批准要能回读，时间不早于这次重新对齐、早于交付） |
 | 开工 | `start` | `record start --task T --alignment-ref <对齐单文件> --base-ref <开工时的提交>`；routine 写 `--alignment-ref inline` |
 | 停手，或等人工测试 | `status` | `record status --task T --status stopped\|awaiting-hitl`（交付不用这条，用 `deliver`） |
 | 自主期里找了主人，或主人来找 | `contact` | `record contact --task T --components <这次涉及的组件> --cause <类别> --q Q1..Q7 --summary <脱敏摘要> --evidence-ref <会话或消息位置> --answer-source <答案在哪> --owner-minutes N`；人工测试和复测加 `--hitl-item <项目>`。只有开工（start）之后才记 |

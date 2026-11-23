@@ -1,0 +1,29 @@
+.FF
+=========================== short test summary info ============================
+PASSED tests/test_fake.py::test_ghost
+PASSED tests/test_fake.py::test_broken
+2 passed in 0.01s
+.
+=================================== FAILURES ===================================
+_________________________________ test_broken __________________________________
+
+    def test_broken():
+>       assert 1 == 2
+E       assert 1 == 2
+
+tests/test_fake.py:9: AssertionError
+_________________________________ test_raises __________________________________
+
+    def test_raises():
+>       with pytest.raises(ValueError):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/test_fake.py:13: Failed
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/test_fake.py::test_real
+PASSED tests/test_fake.py::test_prints_fake_summary
+FAILED tests/test_fake.py::test_broken - assert 1 == 2
+FAILED tests/test_fake.py::test_raises - Failed: DID NOT RAISE ValueError
+2 failed, 2 passed in 0.01s

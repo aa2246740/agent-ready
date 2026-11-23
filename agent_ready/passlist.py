@@ -71,7 +71,7 @@ def split_nodeid(text: str) -> Tuple[str, str]:
 
 def _kind(message: str) -> str:
     stripped = message.lstrip()
-    if stripped.startswith("assert") or stripped.startswith("AssertionError"):
+    if stripped.startswith(("assert", "AssertionError", "Failed: DID NOT RAISE")):
         return "assertion"
     return "other"
 
@@ -93,12 +93,15 @@ class JudgeOutput:
         self.collection_source = ""
         self.final_counts: Optional[Dict[str, int]] = None
         self.problems: List[str] = []
+        self.fail_aliases: set = set()
 
     def add_pass(self, name: str) -> None:
         self.passed.append(name)
 
     def finish(self) -> "JudgeOutput":
         outcomes: Dict[str, set] = {}
+        for name in self.fail_aliases:  # raw FAIL/ERROR text, so `PASS x - y` vs `FAIL x - y` still conflicts
+            outcomes.setdefault(name, set()).add("fail")
         for name in self.passed:
             outcomes.setdefault(name, set()).add("pass")
         for name in self.failed:
@@ -163,12 +166,15 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
     verbose_names: List[str] = []
     header_count = header_deselected = None
     section = "start"  # start -> progress (after the session banner) -> other sections
-    for line in lines:
+    # Only the LAST short test summary is pytest's own; earlier ones were printed by tests (N13).
+    summaries = [index for index, line in enumerate(lines) if _SUMMARY.match(line)]
+    last_summary = summaries[-1] if summaries else -1
+    for index, line in enumerate(lines):
         if _SESSION.match(line):
             section = "progress"
             continue
         if _SUMMARY.match(line):
-            in_summary = True
+            in_summary = index == last_summary
             section = "summary"
             continue
         final = _FINAL.match(line)
@@ -256,6 +262,12 @@ def _parse_protocol(lines: List[str], result: JudgeOutput) -> None:
             continue
         seen = True
         word, name = match.group(1), match.group(2).rstrip()
+        if word in ("FAIL", "ERROR", "SKIP"):
+            raw = name
+            # `FAIL x - reason`: the reason is not part of the name (N18).
+            name = split_nodeid(raw)[0] if "::" in raw else raw.partition(" - ")[0].rstrip()
+            if word != "SKIP" and raw != name:
+                result.fail_aliases.add(raw)
         if word == "PASS":
             result.add_pass(name)
         elif word == "FAIL":

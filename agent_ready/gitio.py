@@ -16,23 +16,28 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 from .errors import AgentReadyError
 
-# Overrides that could redirect a command into another repository.
-_GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+# Host variables a git subprocess may see. Everything else is dropped, in
+# particular every GIT_* variable (GIT_CONFIG_COUNT/KEY/VALUE, GIT_CONFIG_PARAMETERS,
+# GIT_DIR, GIT_TEMPLATE_DIR, GIT_SSH_COMMAND, GIT_EXTERNAL_DIFF, ...), which could
+# redirect the command, inject config such as core.hooksPath, or run programs.
+_ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "SYSTEMROOT")
+# Every git subprocess runs with hooks pointed at nowhere and fsmonitor off:
+# both are executable code that a read-only tool must never start.
+NO_HOOKS = "/dev/null"
+_FORCED = ("-c", f"core.hooksPath={NO_HOOKS}", "-c", "core.fsmonitor=false")
 
 
 def git_env() -> Dict[str, str]:
-    env = os.environ.copy()
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    for key in _GIT_REDIRECTS:
-        env.pop(key, None)
+    env = {key: os.environ[key] for key in _ENV_KEEP if key in os.environ}
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
     return env
 
 
 def git(root: Path, *args: str, optional: bool = False, input_bytes: Optional[bytes] = None) -> Optional[bytes]:
-    """Run git in `root`; fsmonitor is disabled because its hook is executable code."""
+    """Run git in `root` with a whitelisted environment, hooks disabled and fsmonitor off."""
     try:
         result = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-C", str(root), *args],
+            ["git", *_FORCED, "-C", str(root), *args],
             env=git_env(),
             input=input_bytes,
             stdin=None if input_bytes is not None else subprocess.DEVNULL,
@@ -93,10 +98,19 @@ def is_tag(root: Path, name: str) -> bool:
 
 
 def hooks_dir(root: Path) -> Path:
-    """Hook directory as Git resolves it for this worktree (core.hooksPath aware)."""
-    value = text(root, "rev-parse", "--git-path", "hooks")
-    path = Path(value)
-    return (path if path.is_absolute() else root / path).resolve()
+    """Hook directory Git would use for this worktree.
+
+    Our own calls force core.hooksPath to nowhere, so the configured value is read
+    from the config files (every scope except the command line) instead of
+    `rev-parse --git-path hooks`. Relative values are relative to the worktree root.
+    """
+    listed = text(root, "config", "--show-scope", "--get-all", "core.hooksPath", optional=True) or ""
+    values = [line.split("\t", 1)[1] for line in listed.splitlines()
+              if "\t" in line and line.split("\t", 1)[0] != "command"]
+    if values:
+        path = Path(values[-1]).expanduser()
+        return (path if path.is_absolute() else root / path).resolve()
+    return common_dir(root) / "hooks"
 
 
 def tracked_files(root: Path, ref: Optional[str] = None) -> List[str]:
@@ -212,11 +226,21 @@ def _safe_relative(relative: str) -> PurePosixPath:
     return parts
 
 
-def fingerprint(root: Path, extra_files: Iterable[Path] = ()) -> str:
-    """SHA-256 over HEAD, the index, tracked working-tree edits, the profile and cited evidence.
+def evidence_name(root: Path, path: Path, outside_name: str) -> str:
+    """Repository-relative name for files inside the checkout, a logical name otherwise."""
+    try:
+        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+    except ValueError:
+        return outside_name
+
+
+def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = ()) -> str:
+    """SHA-256 over HEAD, the index, tracked working-tree edits and named evidence files.
 
     Unmodified tracked files are represented by their index blob IDs (from
-    `git ls-files -s`); only files Git reports as modified are re-hashed.
+    `git ls-files -s`); only files Git reports as modified are re-hashed. Evidence
+    files are framed by name (repo-relative or logical) and content hash, never by
+    absolute path, so two checkouts of the same state give the same value.
     """
     digest = hashlib.sha256()
     _frame(digest, b"version", b"agent-ready-snapshot-v2")
@@ -232,8 +256,8 @@ def fingerprint(root: Path, extra_files: Iterable[Path] = ()) -> str:
             _frame(digest, b"content", hashlib.sha256(path.read_bytes()).digest())
         else:
             _frame(digest, b"missing", b"")
-    for extra in sorted({Path(item) for item in extra_files}, key=str):
-        _frame(digest, b"evidence", os.fsencode(str(extra)))
+    for name, extra in sorted({(name, Path(item)) for name, item in extra_files}, key=lambda pair: pair[0]):
+        _frame(digest, b"evidence", name.encode("utf-8", "surrogateescape"))
         if extra.is_file():
             _frame(digest, b"content", hashlib.sha256(extra.read_bytes()).digest())
         else:

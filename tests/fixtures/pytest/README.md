@@ -16,3 +16,11 @@ Generated with pytest 9.1.1 on Python 3.14.7 from `source_test_sample.py.txt`
 
 Only two host-specific values were replaced: the `rootdir:` path (now
 `/tmp/proj`) and the interpreter path in the `platform` line.
+
+Added in impl r3, from `source_test_fake.py.txt` (one test prints a fake
+short test summary and fake `PASSED` lines; one test hits `DID NOT RAISE`):
+
+| file | options | exit |
+| --- | --- | --- |
+| `s_rA_fake.txt` | `-s -rA -q` | 1 |
+| `rA_fake_captured.txt` | `-rA -q` | 1 |

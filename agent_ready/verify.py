@@ -19,9 +19,12 @@ import functools
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
@@ -120,41 +123,56 @@ def env_fingerprint(record: dict) -> str:
 
 def code_snapshot(root: Path, profile: Profile) -> str:
     """HEAD, index, tracked edits and the profile (what a verify receipt is bound to)."""
-    return gitio.fingerprint(root, [profile.path])
+    return gitio.fingerprint(root, [(gitio.evidence_name(root, profile.path, "profile"), profile.path)])
 
 
 # ---------------------------------------------------------------- negative controls
 
-def _pytest_addopts(copy: Path) -> List[Tuple[str, str]]:
+def _read_dir(directory: Path):
+    def read(name: str) -> Optional[str]:
+        path = directory / name
+        return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+    return read
+
+
+def _read_commit(root: Path, commit: str):
+    def read(name: str) -> Optional[str]:
+        blob = gitio.git(root, "cat-file", "-p", f"{commit}:{name}", optional=True)
+        return None if blob is None else blob.decode("utf-8", "replace")
+    return read
+
+
+def _pytest_addopts(read) -> List[Tuple[str, str]]:
     found = []
     for name, section in (("pytest.ini", "pytest"), ("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")):
-        path = copy / name
-        if path.is_file():
+        content = read(name)
+        if content is not None:
             parser = configparser.ConfigParser(interpolation=None)
             try:
-                parser.read_string(path.read_text(encoding="utf-8", errors="replace"))
+                parser.read_string(content)
             except configparser.Error:
                 continue
             if parser.has_option(section, "addopts"):
                 found.append((name, parser.get(section, "addopts")))
-    pyproject = copy / "pyproject.toml"
-    if pyproject.is_file():
-        content = pyproject.read_text(encoding="utf-8", errors="replace")
+    content = read("pyproject.toml")
+    if content is not None:
         match = re.search(r"^\[tool\.pytest\.ini_options\]\s*$(.*?)(?=^\[|\Z)", content, re.M | re.S)
         if match:
             found.append(("pyproject.toml [tool.pytest.ini_options]", match.group(1)))
     return found
 
 
-def rerun_findings(judge: dict, copy: Optional[Path]) -> List[str]:
+def rerun_findings(judge: dict, copy: Optional[Path], read=None) -> List[str]:
     findings = []
     for field in ("cmd", "setup_cmd"):
         value = judge.get(field) or ""
         hits = sorted(set(_RERUN.findall(value)) | set(_RERUN_PLUGIN.findall(value)))
         if hits:
             findings.append(f"judge.{field} 带失败重跑参数 {', '.join(hits)}（把不稳定藏起来）")
-    if copy is not None:
-        for name, text in _pytest_addopts(copy):
+    if read is None and copy is not None:
+        read = _read_dir(copy)
+    if read is not None:
+        for name, text in _pytest_addopts(read):
             hits = sorted(set(_RERUN.findall(text)) | set(_RERUN_PLUGIN.findall(text)))
             if hits:
                 findings.append(f"{name} 的 pytest 配置带失败重跑参数 {', '.join(hits)}（把不稳定藏起来）")
@@ -218,12 +236,33 @@ def make_copy(root: Path, commit: str, work_root: Optional[Path]) -> Copy:
     return copy
 
 
+def _make_writable(top: Path) -> None:
+    """Give the owner rwx on every directory under `top` (symlinks are never followed)."""
+    for current, dirs, _ in os.walk(top, topdown=True, followlinks=False):
+        for name in [""] + dirs:
+            path = os.path.join(current, name) if name else current
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                try:
+                    os.chmod(path, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+                except OSError:
+                    pass
+
+
 def remove_copy(root: Path, copy: Copy, before: Dict[str, str]) -> dict:
     problems: List[str] = []
     try:
         shutil.rmtree(copy.run_dir)
-    except OSError as exc:
-        problems.append(f"副本删不掉：{exc.__class__.__name__}: {exc}")
+    except OSError:
+        # The judge may have left read-only directories; make them writable and retry once.
+        _make_writable(copy.run_dir)
+        try:
+            shutil.rmtree(copy.run_dir)
+        except OSError as exc:
+            problems.append(f"副本删不掉：{exc.__class__.__name__}: {exc}")
     if copy.run_dir.exists():
         problems.append(f"副本目录还在：{copy.run_dir}")
     after = gitio.registry(root)
@@ -287,6 +326,8 @@ def _base_receipt(root: Path, profile: Profile, cid: str, kind: str, commit: str
         "safe_in_copy": judge.get("safe_in_copy") is True,
         "entry": judge.get("cmd"),
         "environment": env_record(judge),
+        "tools": {"git": gitio.text(root, "--version", optional=True) or "", "python": sys.version.split()[0],
+                  "platform": platform.platform()},
         "findings": [],
         "pending": [],
     }
@@ -310,7 +351,7 @@ def _preflight(profile: Profile, cid: str) -> Optional[Tuple[str, str]]:
 def _run_in_copy(root: Path, copy: Copy, judge: dict, env: Dict[str, str], log_stem: str) -> dict:
     """Run setup_cmd then judge.cmd in the copy; logs are `<state>/receipts/<log_stem>.{setup,judge}.log`."""
     timeout = judge["timeout_s"]
-    record: Dict[str, object] = {"setup": None}
+    record: Dict[str, object] = {"setup": None, "passed_names": sorted(set(env) | {"PWD"})}
     setup_cmd = (judge.get("setup_cmd") or "").strip()
     if setup_cmd:
         setup = run_shell(setup_cmd, copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.setup.log")
@@ -318,6 +359,7 @@ def _run_in_copy(root: Path, copy: Copy, judge: dict, env: Dict[str, str], log_s
                            "log": str(setup.log), "log_sha256": hashlib.sha256(setup.log.read_bytes()).hexdigest()}
         if setup.exit_code != 0:
             return record
+    record["passed_names"] = sorted(set(env) | {"PWD"})  # runner adds PWD
     run = run_shell(judge["cmd"], copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.judge.log")
     output = run.log.read_bytes()
     record["run"] = {"exit_code": run.exit_code, "timed_out": run.timed_out, "elapsed_s": run.elapsed_s,
@@ -350,6 +392,8 @@ def evidence_problems(result: dict, exit_code: int) -> List[str]:
     failures = bool(result["failed"] or result["errors"])
     if result["passed"] and not failures and exit_code != 0:
         problems.append(f"名单全通过但退出码是 {exit_code}")
+    if failures and exit_code == 0:
+        problems.append("名单里有失败或错误，但退出码是 0")
     if not result["passed"] and exit_code == 0 and result["protocol"] != "unknown":
         problems.append("名单为空但退出码是 0")
     return problems
@@ -506,6 +550,10 @@ def _inject_valid(receipt: dict, defect: dict, head: str, snapshot: str, key: st
 def _latest_inject(receipts: List[dict], defect: dict, head: str, snapshot: str, key: str,
                    env_fp: str) -> Optional[dict]:
     matches = [r for r in receipts if _inject_valid(r, defect, head, snapshot, key, env_fp)]
+    # A not-blocked result on this snapshot and defect content stays until either changes (N15).
+    stuck = [r for r in matches if r.get("outcome") == "not-blocked"]
+    if stuck:
+        return stuck[-1]
     return matches[-1] if matches else None
 
 
@@ -656,6 +704,8 @@ def _targeted_run(root: Path, profile: Profile, cid: str, commit: str, case: str
 
 def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Optional[str] = None,
            evidence: Optional[str] = None, work_root: Optional[Path] = None) -> dict:
+    if not gitio.head(root):
+        raise AgentReadyError("仓库还没有提交，做不了注入测试")
     events = read_events(ledger_path(root, create=False))
     effective, _ = apply_corrections(events)
     defect = next((e for e in effective if e.get("id") == defect_id and e.get("type") == "defect"), None)
@@ -680,6 +730,11 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
         raise AgentReadyError(f"取样不挑：组件 {cid} 当前应取 {[m['id'] for m in members]}，不是 {defect_id}")
     if not_applicable is not None and (not evidence or not Path(evidence).is_file()):
         raise AgentReadyError("手工标“不适用”必须用 --evidence 给出一个能回读的证据文件")
+    if not_applicable is not None:
+        latest = _latest_inject(receipts, defect, head, snapshot, judge_key(judge), env_fp)
+        if latest is not None and latest.get("outcome") == "not-blocked":
+            raise AgentReadyError(f"{defect_id} 在当前快照上注入过而且没拦住（{latest['id']}），不能改标不适用；"
+                                  "快照或缺陷内容变了以后重新注入")
     started = time.monotonic()
     case = defect["regression"]
     receipt = _base_receipt(root, profile, cid, "inject", head)
@@ -717,8 +772,8 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
 def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id):
     """Does the case pass on the current version? (None = cannot tell, details)."""
     current, problems = current_receipt(root, profile, cid, receipts, snapshot, head)
-    if current is not None and not problems and current.get("outcome") == "ran" \
-            and (current.get("evidence") or {}).get("ok"):
+    clean = current is not None and not any(f.get("blacklist") for f in current.get("findings") or [])
+    if clean and not problems and current.get("outcome") == "ran" and (current.get("evidence") or {}).get("ok"):
         return case in current["result"]["passed"], {"receipt": current["id"]}
     ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-current")
     result = ran.get("result")
@@ -738,6 +793,11 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
         out["pending"].append({"reason": reason, "how": how})  # type: ignore[union-attr]
         return out
 
+    reruns = rerun_findings(profile.judge(cid), None, read=_read_commit(root, head))
+    if reruns:
+        for text in reruns:
+            out["findings"].append({"q": "Q3", "blacklist": True, "text": text})  # type: ignore[union-attr]
+        return pending("命中失败重跑黑名单，注入结果不可信", "去掉失败重跑参数后重做 verify 和注入")
     passes, current = _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id)
     out["current_receipt"] = current.get("receipt")
     out["current_run"] = current.get("run") or {}

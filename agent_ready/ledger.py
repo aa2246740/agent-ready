@@ -42,7 +42,8 @@ HITL_CAUSES = ("planned-hitl", "hitl-retest")
 
 COMMON = ("id", "type", "task", "at")
 FIELDS = {
-    "align": {"required": ("components", "owner_minutes", "outcome"), "optional": ("difficulty", "risk", "hitl_plan")},
+    "align": {"required": ("components", "owner_minutes", "outcome"),
+              "optional": ("difficulty", "risk", "hitl_plan", "approval_ref", "approved_at")},
     "start": {"required": ("alignment_ref", "base_ref", "base_commit"), "optional": ()},
     "status": {"required": ("status",), "optional": ()},
     "contact": {"required": ("components", "cause", "summary", "evidence_ref", "answer_source", "owner_minutes"),
@@ -55,7 +56,11 @@ FIELDS = {
 }
 # Facts the CLI derives itself, and identity; a correction cannot overwrite them.
 DERIVED = {"base_commit", "head_commit", "computed"}
-IMMUTABLE = {"id", "type", "task", "component"}
+# Identity, and the first align's difficulty and risk (SPEC §5.1: fixed for grouping).
+IMMUTABLE = {"id", "type", "task", "component", "difficulty", "risk"}
+# A switch must not reach the run baseline, the loader or git (N3).
+_SWITCH_BASELINE = {"PATH", "HOME", "TMPDIR", "LANG", "PWD", "AGENT_READY_CASE"}
+_SWITCH_PREFIXES = ("LC_", "LD_", "DYLD_", "GIT_")
 # Changing how something was judged needs a reason and evidence; withdrawing a flagged
 # unauthorized action also needs who decided it.
 JUSTIFIED = {"regression_kind": ("reason", "evidence_ref"), "cause": ("reason", "evidence_ref"),
@@ -65,6 +70,16 @@ INLINE = "inline"
 
 def ledger_path(root: Path, create: bool = True) -> Path:
     return repo_state_dir(root, create=create) / "ledger.jsonl"
+
+
+def switch_problem(fix) -> Optional[str]:
+    parsed = parse_fix(fix)
+    if not parsed or parsed[0] != "switch":
+        return None
+    name = parsed[1].partition("=")[0]
+    if name in _SWITCH_BASELINE or name.startswith(_SWITCH_PREFIXES):
+        return f"switch 不能设置 {name}（运行基线、LC_*、LD_*、DYLD_*、GIT_* 都不行）"
+    return None
 
 
 def parse_fix(value) -> Optional[Tuple[str, str]]:
@@ -164,6 +179,10 @@ def validate_event(event, profile: Optional[Profile]) -> List[str]:
             problems.add(f"{label}.difficulty: 必须是 {' / '.join(DIFFICULTIES)} 之一")
         if "risk" in event and event["risk"] not in RISKS:
             problems.add(f"{label}.risk: 必须是 {' / '.join(RISKS)} 之一")
+        if "approved_at" in event and parse_time(event["approved_at"]) is None:
+            problems.add(f"{label}.approved_at: 必须是带时区的 ISO-8601 时间")
+        if "approval_ref" in event and not _nonempty(event["approval_ref"]):
+            problems.add(f"{label}.approval_ref: 必须是非空的 `文件#小节`")
         if "hitl_plan" in event:
             plan = event["hitl_plan"]
             if not isinstance(plan, dict) or not all(_nonempty(k) and isinstance(v, int) and not isinstance(v, bool)
@@ -195,9 +214,14 @@ def validate_event(event, profile: Optional[Profile]) -> List[str]:
     elif etype == "defect":
         for key in ("component", "path", "regression"):
             _nonempty_str(event, key, problems, label)
-        if profile is not None and isinstance(event.get("component"), str) \
-                and event["component"] not in profile.components:
-            problems.add(f"{label}.component: profile 里没有组件 {event['component']}")
+        if profile is not None and isinstance(event.get("component"), str):
+            if event["component"] not in profile.components:
+                problems.add(f"{label}.component: profile 里没有组件 {event['component']}")
+            elif profile.components[event["component"]].get("type") is None:
+                problems.add(f"{label}.component: 组件 {event['component']} 没有 type（只进熵账），"
+                             "缺陷要挂在有 type 的组件上")
+        if switch_problem(event.get("fix")):
+            problems.add(f"{label}.fix: {switch_problem(event.get('fix'))}")
         if event.get("from") not in DEFECT_FROM:
             problems.add(f"{label}.from: 必须是 {' / '.join(DEFECT_FROM)} 之一")
         if event.get("q") not in QUESTIONS:
@@ -590,24 +614,67 @@ def recent_tasks(tasks: Dict[str, Task], component: str, purpose: str, limit: in
 
 # ---------------------------------------------------------------- ledger-wide checks
 
-def validate_ledger(events: List[dict], profile: Profile) -> List[str]:
-    problems: List[str] = []
+def ledger_issues(events: List[dict], profile: Profile) -> List[dict]:
+    """Every ledger problem with the task it belongs to (None = cannot be attributed)."""
+    issues: List[dict] = []
+    by_id = {e.get("id"): e for e in events if isinstance(e, dict)}
+
+    def task_of(event: dict) -> Optional[str]:
+        if event.get("type") == "correction":
+            return (by_id.get(event.get("target")) or {}).get("task")
+        task = event.get("task")
+        return task if isinstance(task, str) and task else None
+
     seen = set()
     for event in events:
         if event.get("id") in seen:
-            problems.append(f"{event.get('id')}: 事件号重复")
+            issues.append({"text": f"{event.get('id')}: 事件号重复", "task": task_of(event)})
         seen.add(event.get("id"))
-        problems.extend(validate_event(event, profile))
+        issues.extend({"text": text, "task": task_of(event)} for text in validate_event(event, profile))
     tasks, fold_problems = fold(events)
-    problems.extend(fold_problems)
+    issues.extend({"text": text, "task": None} for text in fold_problems)
     effective, _ = apply_corrections(events)
     for event in effective:
         if event.get("_corrected_by"):
             clean = {k: v for k, v in event.items() if not k.startswith("_")}
-            problems.extend(f"更正后 {item}" for item in validate_event(clean, profile))
+            issues.extend({"text": f"更正后 {text}", "task": task_of(event)} for text in validate_event(clean, profile))
     for task in tasks.values():
-        problems.extend(task_consistency(task, profile))
-    return problems
+        issues.extend({"text": text, "task": task.id} for text in task_consistency(task, profile))
+    for issue in issues:
+        task = tasks.get(issue["task"]) if issue["task"] else None
+        issue["components"] = task.touched_components if task else None  # None = all components
+    return issues
+
+
+def validate_ledger(events: List[dict], profile: Profile) -> List[str]:
+    return [issue["text"] for issue in ledger_issues(events, profile)]
+
+
+def downgrades(events: List[dict]) -> List[dict]:
+    """Corrections that lower a count (N7): withdrawn unauthorized actions, a cause changed to an
+    unavoidable class, a machine regression turned into a human residual."""
+    effective, _ = apply_corrections(events)
+    rows = []
+    for event in effective:
+        for change in event.get("_history") or []:
+            kind = None
+            if change["field"] == "unauthorized" and isinstance(change["old"], list):
+                new = {action_key(i) for i in change["new"] or [] if isinstance(i, dict)}
+                if any(isinstance(i, dict) and action_key(i) not in new for i in change["old"]):
+                    kind = "unauthorized"
+            elif change["field"] == "cause":
+                old_avoid = CAUSES.get(change["old"], (True, None))[1]
+                new_avoid = CAUSES.get(change["new"], (True, None))[1]
+                if old_avoid is not False and new_avoid is False:
+                    kind = "cause"
+            elif change["field"] == "regression_kind" and change["old"] == "test" and change["new"] == "human":
+                kind = "human"
+            if kind:
+                rows.append({"kind": kind, "task": event.get("task"), "target": event.get("id"),
+                             "correction": change["correction"], "at": change["at"], "old": change["old"],
+                             "new": change["new"], "by": change.get("by"), "reason": change.get("reason"),
+                             "evidence_ref": change.get("evidence_ref")})
+    return rows
 
 
 def _hitl_problems(task: Task, contact: dict) -> List[str]:
@@ -634,8 +701,8 @@ def _hitl_problems(task: Task, contact: dict) -> List[str]:
 
 def task_consistency(task: Task, profile: Profile) -> List[str]:
     problems = []
-    if task.start and not task.by_type["align"]:
-        problems.append(f"任务 {task.id}: 有 start 却没有 align 事件")
+    if not task.by_type["align"]:
+        problems.append(f"任务 {task.id}: 没有任何 align 事件，却有 {len(task.events)} 条其他事件（孤儿事件）")
     if len(task.by_type["start"]) > 1:
         problems.append(f"任务 {task.id}: 有 {len(task.by_type['start'])} 个 start 事件")
     if task.start and task.difficulty:
@@ -730,8 +797,9 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
                 component = profile.components.get(cid)
                 if component is not None and component.get("risk") != "reversible":
                     problems.append(f"组件 {cid} 是 {component.get('risk')}，不能记成 routine")
-        if not fields.get("hitl_plan"):
-            fields.pop("hitl_plan", None)
+        for key in ("hitl_plan", "approval_ref", "approved_at"):
+            if not fields.get(key):
+                fields.pop(key, None)
     elif etype == "start":
         if not task or not task.by_type["align"]:
             problems.append(f"任务 {event['task']} 还没有 align 事件；先记对齐结果")

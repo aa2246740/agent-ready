@@ -12,7 +12,7 @@ from . import __version__, gitio
 from . import entropy as entropy_mod
 from . import ledger, scaffold, status as status_mod, verify as verify_mod
 from .errors import AgentReadyError
-from .profile import PROFILE_RELATIVE, load_profile, profile_path, validate_profile_data
+from .profile import PROFILE_RELATIVE, load_profile, profile_path, profile_path_problems, validate_profile_data
 from .state import json_text, read_json
 
 
@@ -48,7 +48,10 @@ def cmd_validate(args) -> int:
     if not path.is_file():
         print(f"没有 {PROFILE_RELATIVE}；先运行 init 起草", file=sys.stderr)
         return 1
-    problems = [f"profile: {item}" for item in validate_profile_data(read_json(path))]
+    data = read_json(path)
+    problems = [f"profile: {item}" for item in validate_profile_data(data)]
+    if not problems:
+        problems = [f"profile: {item}" for item in profile_path_problems(root, data)]
     warnings: List[str] = []
     if not problems:
         profile = load_profile(root)
@@ -95,6 +98,9 @@ def cmd_verify(args) -> int:
             return 3
         return 0 if receipt["outcome"] in ("blocked", "not-applicable") else 1
     wanted = _components_arg(args.component)
+    unknown = [cid for cid in wanted or [] if cid not in profile.components]
+    if unknown:
+        raise AgentReadyError(f"profile 里没有组件：{', '.join(unknown)}（什么都没跑）")
     receipts = []
     for cid, component in profile.components.items():
         if wanted and cid not in wanted:
@@ -106,9 +112,6 @@ def cmd_verify(args) -> int:
                 print(f"{cid}：没有可运行的 judge.cmd，Q3 为“无”")
             continue
         receipts.append(verify_mod.verify_component(root, profile, cid, work_root=work_root))
-    unknown = [cid for cid in wanted or [] if cid not in profile.components]
-    if unknown:
-        raise AgentReadyError(f"profile 里没有组件：{', '.join(unknown)}")
     if args.json:
         _print_json(receipts)
     else:
@@ -164,6 +167,10 @@ def _record_fields(args) -> dict:
             fields["difficulty"] = args.difficulty
         if args.risk:
             fields["risk"] = args.risk
+        if args.approval_ref:
+            fields["approval_ref"] = args.approval_ref
+        if args.approved_at:
+            fields["approved_at"] = args.approved_at
         if args.hitl_plan:
             plan = {}
             for item in args.hitl_plan:
@@ -234,10 +241,12 @@ def cmd_record(args) -> int:
     if args.record == "summary":
         tasks, problems = ledger.fold(events)
         rows = ledger.summary(tasks)
+        lowered = ledger.downgrades(events)
         if args.json:
-            _print_json(rows)
+            _print_json({"groups": rows, "downgrades": lowered})
         else:
             _print_summary(rows)
+            _print_downgrades(lowered)
         for item in problems:
             print(f"结果账问题：{item}")
         return 0
@@ -292,6 +301,15 @@ def _print_task(summary: dict) -> None:
         print(f"  更正 {change['correction']}：{change['target']}.{change['field']} "
               f"{json.dumps(change['old'], ensure_ascii=False)} → {json.dumps(change['new'], ensure_ascii=False)}"
               + (f"（{provenance}）" if provenance else ""))
+
+
+def _print_downgrades(rows: list) -> None:
+    print(f"降级类更正：{len(rows)} 条（不拦档位，单独列出）")
+    names = {"unauthorized": "撤销越权", "cause": "接触改成不可避免的类别", "human": "机器判改成人判"}
+    for row in rows:
+        print(f"  [{names.get(row['kind'], row['kind'])}] 任务 {row['task']}，{row['target']} 由 {row['correction']} 更正："
+              f"{json.dumps(row['old'], ensure_ascii=False)} → {json.dumps(row['new'], ensure_ascii=False)}；"
+              f"by {row.get('by') or '—'}，reason {row.get('reason') or '—'}，evidence {row.get('evidence_ref') or '—'}")
 
 
 def _print_summary(rows: list) -> None:
@@ -364,6 +382,8 @@ def parser() -> argparse.ArgumentParser:
     align.add_argument("--risk", choices=ledger.RISKS)
     align.add_argument("--owner-minutes", type=float, required=True)
     align.add_argument("--outcome", choices=ledger.OUTCOMES, required=True)
+    align.add_argument("--approval-ref", help="重新对齐（realigned）的补充批准出处 `文件#小节`")
+    align.add_argument("--approved-at", help="补充批准的时间（ISO-8601，带时区）")
     align.add_argument("--hitl-plan", action="append", metavar="ITEM=N", help="约定的人工测试项目和允许复测次数（可重复）")
 
     start = event_parser("start", "进入自主期")

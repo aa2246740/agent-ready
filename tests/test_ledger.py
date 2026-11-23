@@ -121,7 +121,7 @@ class LedgerTest(RepoTestCase):
         self.start("T1")
         _, _, err = self.record("correction", "--target", events[0]["id"], "--set", "difficulty=routine",
                                 expect=2)
-        self.assertIn("inline 当且仅当难度是 routine", err)
+        self.assertIn("不能更正", err)  # first-align difficulty is fixed (impl r3 N5)
 
     def test_realign_union_and_narrowing_keeps_history(self):
         self.align("T1", components="app,tools", risk="costly")

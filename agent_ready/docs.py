@@ -160,6 +160,32 @@ def case_names_by_component(lines: List[str], components: List[str]) -> Tuple[Di
     return attributed, unattributed
 
 
+def machine_rows(content: str, components: List[str]) -> List[Tuple[Optional[str], List[str]]]:
+    """Acceptance-table rows judged by machine, above the approval line: (component or None, case names).
+
+    A row is a line with `|` cells whose judge cell mentions 机器 (header rows naming 判法 are skipped).
+    Single-component tasks attribute every row to that component; otherwise a cell must equal a component id.
+    """
+    rows: List[Tuple[Optional[str], List[str]]] = []
+    for line in approved_part(content).splitlines():
+        if "|" not in line or "机器" not in line or "判法" in line:
+            continue
+        cells = [cell.strip() for cell in line.split("|")]
+        names = [m.group(1).strip() for m in _BACKTICK.finditer(line)]
+        if len(components) == 1:
+            owner: Optional[str] = components[0]
+        else:
+            owner = next((cell for cell in cells if cell in components), None)
+        rows.append((owner, names))
+    return rows
+
+
+def machine_lines_without_names(lines: List[str]) -> List[str]:
+    """Delivery item-1 lines that say they were judged by machine but name no case (N17)."""
+    return [line.strip() for line in lines if ("机器" in line or "machine" in line.lower())
+            and not _BACKTICK.search(line)]
+
+
 def source_readable(root: Path, source: str) -> bool:
     """An approval source is re-readable when it is a file pointer that exists (section too, if given)."""
     source = source.strip().strip("`")

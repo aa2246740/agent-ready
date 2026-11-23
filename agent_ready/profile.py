@@ -326,6 +326,65 @@ def validate_profile_data(data) -> List[str]:
         f"……另有 {problems.count - len(problems.items)} 条"]
 
 
+def _pointers(data: dict):
+    """(label, path) for every file pointer and component path in the profile (temp_roots excluded)."""
+    if not isinstance(data, dict):
+        return
+    for index, item in enumerate(data.get("must_read") or [] if isinstance(data.get("must_read"), list) else []):
+        yield f"profile.must_read[{index}]", item
+    knowledge = data.get("knowledge")
+    if isinstance(knowledge, dict):
+        for key, item in knowledge.items():
+            yield f"profile.knowledge.{key}", item
+    authority = data.get("authority")
+    if isinstance(authority, dict):
+        yield "profile.authority.source", authority.get("source")
+        for index, gate in enumerate(authority.get("gates") or [] if isinstance(authority.get("gates"), list) else []):
+            yield f"profile.authority.gates[{index}]", gate
+    yield "profile.alignment_records", data.get("alignment_records")
+    components = data.get("components")
+    for component in components if isinstance(components, list) else []:
+        if not isinstance(component, dict):
+            continue
+        label = f"components[{component.get('id')}]"
+        for key in ("paths", "exclude_paths"):
+            values = component.get(key)
+            for index, item in enumerate(values if isinstance(values, list) else []):
+                yield f"{label}.{key}[{index}]", item
+        judge = component.get("judge")
+        if isinstance(judge, dict):
+            yield f"{label}.judge.gaps", judge.get("gaps")
+        residuals = component.get("human_residuals")
+        for index, residual in enumerate(residuals if isinstance(residuals, list) else []):
+            if isinstance(residual, dict):
+                yield f"{label}.human_residuals[{index}].source", residual.get("source")
+
+
+def profile_path_problems(root: Path, data: dict) -> List[str]:
+    """Every pointer must stay inside the repository after resolving `..` and symlinks (N23)."""
+    problems = []
+    real_root = Path(root).resolve()
+    for label, value in _pointers(data):
+        if not isinstance(value, str) or not value.strip() or _is_todo(value):
+            continue
+        path_part = split_pointer(value)[0]
+        if not path_part:
+            continue
+        pure = PurePosixPath(path_part.replace("\\", "/"))
+        if pure.is_absolute() or Path(path_part).expanduser().is_absolute():
+            problems.append(f"{label}: 必须是仓库内的相对路径，不能写绝对路径：{path_part}")
+            continue
+        if ".." in pure.parts:
+            problems.append(f"{label}: 不能用 .. 指到仓库外：{path_part}")
+            continue
+        if normalize_relative(path_part).startswith(".git/hooks/"):
+            continue  # resolved through Git's hook directory, not the working tree
+        resolved = (real_root / path_part).resolve()
+        if resolved != real_root and real_root not in resolved.parents:
+            problems.append(f"{label}: 解析后（含符号链接）落在仓库外：{path_part} → {resolved}")
+    return problems
+
+
 class Profile:
     """A validated profile with path ownership helpers."""
 
@@ -368,6 +427,8 @@ def load_profile(root: Path, *, strict: bool = True) -> Profile:
         raise AgentReadyError(f"没有 profile：{PROFILE_RELATIVE}（先运行 init 起草，主人确认后生效）")
     data = read_json(path)
     problems = validate_profile_data(data)
+    if not problems:
+        problems = profile_path_problems(root, data)
     if problems and strict:
         raise AgentReadyError([f"{PROFILE_RELATIVE}: {item}" for item in problems])
     return Profile(data, path)

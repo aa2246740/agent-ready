@@ -5,11 +5,13 @@ Each test name starts with `adv_` (after `test_`) and says which finding it pins
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from support import CALC_BUGGY, CALC_FIXED, PY, ROOT, RepoTestCase, base_profile, judge
 from test_status import ADD_NEG, StatusTestCase
@@ -359,7 +361,16 @@ class Row6CopyIsolationTest(RepoTestCase):
             for path in self.copies.rglob("locked"):
                 path.chmod(stat.S_IRWXU)
         self.addCleanup(unlock)
-        code, out, err = self.verify("--json")
+        # Since r3 a read-only directory is made writable and removed (N2); a copy that still
+        # cannot be deleted is simulated by making every removal attempt fail.
+        real_rmtree = shutil.rmtree
+
+        def stuck(path, *args, **kwargs):
+            if Path(path).name.startswith("agent-ready-run-"):
+                raise PermissionError(13, "Operation not permitted", str(path))
+            return real_rmtree(path, *args, **kwargs)
+        with mock.patch("agent_ready.verify.shutil.rmtree", side_effect=stuck):
+            code, out, err = self.verify("--json")
         self.assertEqual(code, 3)
         receipt = json.loads(out)[0]
         self.assertFalse(receipt["cleanup"]["ok"])
@@ -611,7 +622,7 @@ class P2Test(StatusTestCase):
         self.record("defect", "--task", "T1", "--path", "加法", "--from", "hitl", "--q", "Q3",
                     "--fix", "commit:HEAD", "--regression", ADD_NEG, "--at", "2026-11-21T10:00:00Z")
         self.assertEqual(self.record_json("show", "T1")["post_delivery_rework"]["in_observation"], 1)
-        rows = self.record_json("summary")
+        rows = self.record_json("summary")["groups"]
         self.assertEqual(rows[0]["difficulty"], "standard")
         self.assertEqual(rows[0]["tasks"], 1)
         self.assertNotIn("median", json.dumps(rows))

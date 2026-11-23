@@ -25,7 +25,9 @@
 
 ### 裁判运行环境
 
-固定基线：`PATH=/usr/bin:/bin:/usr/sbin:/sbin`，`HOME` 和 `TMPDIR` 指向副本旁边的隔离目录，`LANG=C.UTF-8`（系统没有就用 `en_US.UTF-8`）。宿主的环境变量只有写进 `judge.env` 才透传；`judge.env` 里写了 `PATH`，就把宿主的 `PATH` 放在基线前面。收据只记变量名和值的哈希。
+工具自己的每一次 git 调用都带 `-c core.hooksPath=/dev/null -c core.fsmonitor=false`，环境只留 PATH、HOME、USER、LOGNAME、LANG、LC_ALL、LC_CTYPE、TMPDIR、TZ，宿主的 `GIT_*` 变量一律不继承。
+
+裁判的固定基线：`PATH=/usr/bin:/bin:/usr/sbin:/sbin`，`HOME` 和 `TMPDIR` 指向副本旁边的隔离目录，`LANG=C.UTF-8`（系统没有就用 `en_US.UTF-8`）。宿主的环境变量只有写进 `judge.env` 才透传；`judge.env` 里写了 `PATH`，就把宿主的 `PATH` 放在基线前面。收据记下实际传给裁判进程的全部变量名（`passed_names`，含 `PWD`、`AGENT_READY_CASE` 和开关变量），值只记哈希。`switch:` 型的修复开关不能设置基线变量（PATH、HOME、TMPDIR、LANG、PWD）和 `LC_*`、`LD_*`、`DYLD_*`、`GIT_*`。副本里裁判留下的只读目录，清理时会先恢复写权限再删。
 
 ### 裁判的通过名单
 
@@ -40,7 +42,9 @@
 
 注入测试会设环境变量 `AGENT_READY_CASE=<用例名>`，裁判要据此只跑这一条（或者把其他用例报成 `DESELECTED`，pytest 可以写成 `pytest -q -rA $AGENT_READY_CASE`）。不支持定向运行时注入记待证。
 
-有对接（`interfaces_with`）的组件，通过名单里要有契约用例：名字同时含 `contract` 和对方组件 id。
+有对接（`interfaces_with`）的组件，通过名单里要有契约用例：名字含 `contract`，并且对方组件 id 作为独立的一段出现（前后不能紧挨字母数字、下划线、`.` 或 `-`），例如 `tests/contract/tools/test_args.py::test_ok`。
+
+pytest 只读最后一段 short test summary（测试自己打印的假摘要不算）；名单里有失败或错误而退出码是 0，证据作废。
 
 ### 写在哪里
 
