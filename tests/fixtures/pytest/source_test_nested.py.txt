@@ -1,0 +1,12 @@
+import pytest
+
+
+@pytest.mark.parametrize("value", ["a[b]", "[a] - b", "[[1, 2]] :: z", "skip me", "[f] - g"])
+def test_nested(value):
+    if value == "skip me":
+        pytest.skip("not today")
+    assert value != "[f] - g"
+
+
+def test_plain():
+    assert True

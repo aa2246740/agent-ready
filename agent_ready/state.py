@@ -134,6 +134,27 @@ def _open_checked_dir(root: Path, directory: Path, inside_root: bool = False) ->
     return descriptor
 
 
+def _existing_identity(directory: int, name: str):
+    """(dev, ino) of an existing target relative to a checked directory, refusing links and aliases (P2-3)."""
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise AgentReadyError(f"写入目标不是普通文件：{name}")
+    if info.st_nlink != 1:
+        raise AgentReadyError(f"写入目标有别的硬链接（{info.st_nlink} 个名字），不写：{name}")
+    return info.st_dev, info.st_ino
+
+
+def _same_file(descriptor: int, before) -> None:
+    opened = os.fstat(descriptor)
+    if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+        raise AgentReadyError("打开的写入目标不是只有一个名字的普通文件")
+    if before is not None and (opened.st_dev, opened.st_ino) != before:
+        raise AgentReadyError("写入目标在核对和打开之间被换掉了")
+
+
 def write_file(root: Path, path: Path, data: bytes, *, mode: str = "atomic", inside_root: bool = False) -> None:
     """Write through a checked parent descriptor; the file itself is never a followed symlink.
 
@@ -151,13 +172,13 @@ def write_file(root: Path, path: Path, data: bytes, *, mode: str = "atomic", ins
         else:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW
             name = f".{path.name}-{uuid4().hex}.tmp"
+        before = _existing_identity(directory, name) if mode == "append" else None
         try:
             descriptor = os.open(name, flags, 0o600 if not inside_root else 0o644, dir_fd=directory)
         except OSError as exc:
             raise AgentReadyError(f"写不了 {path}（{exc.strerror}）") from exc
         try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise AgentReadyError(f"{path} 不是普通文件")
+            _same_file(descriptor, before)
             with os.fdopen(descriptor, "wb", closefd=False) as stream:
                 stream.write(data)
                 stream.flush()
@@ -182,14 +203,18 @@ def open_write(root: Path, path: Path):
     path = Path(path)
     directory = _open_checked_dir(root, path.parent)
     try:
-        descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW, 0o600, dir_fd=directory)
+        before = _existing_identity(directory, path.name)
+        descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | O_NOFOLLOW, 0o600, dir_fd=directory)
     except OSError as exc:
         raise AgentReadyError(f"写不了 {path}（{exc.strerror}）") from exc
     finally:
         os.close(directory)
-    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+    try:
+        _same_file(descriptor, before)
+        os.ftruncate(descriptor, 0)  # truncate only after the identity check
+    except BaseException:
         os.close(descriptor)
-        raise AgentReadyError(f"{path} 不是普通文件")
+        raise
     return os.fdopen(descriptor, "wb")
 
 
@@ -262,16 +287,34 @@ def repo_state_dir(root: Path, create: bool = True) -> Path:
 
 
 def state_subdir(root: Path, name: str, create: bool = True) -> Path:
-    """`<state>/<name>`: never a symlink, and its real path stays outside the repository (P0-1)."""
-    directory = repo_state_dir(root, create=create) / name
-    if directory.is_symlink():
-        raise AgentReadyError(f"状态子目录不能是符号链接：{directory}")
-    if create:
-        directory.mkdir(exist_ok=True)
-        if directory.is_symlink() or not directory.is_dir():
-            raise AgentReadyError(f"状态子目录不是普通目录：{directory}")
-    if directory.exists():
-        ensure_outside(root, Path(os.path.realpath(directory)), "状态子目录")
+    """`<state>/<name>`: never a symlink, and its real path stays outside the repository (P0-1).
+
+    Created and checked through the already-verified state directory descriptor (P2-3).
+    """
+    base = repo_state_dir(root, create=create)
+    directory = base / name
+    if not create:
+        if directory.is_symlink():
+            raise AgentReadyError(f"状态子目录不能是符号链接：{directory}")
+        return directory
+    parent = _open_checked_dir(root, base)
+    try:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        try:
+            child = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=parent)
+        except OSError as exc:
+            raise AgentReadyError(f"状态子目录不是普通目录（可能是符号链接）：{directory}（{exc.strerror}）") from exc
+        try:
+            real = _fd_path(child) or os.path.realpath(directory)
+            ensure_outside(root, Path(real), "状态子目录")
+            os.fchmod(child, 0o700)
+        finally:
+            os.close(child)
+    finally:
+        os.close(parent)
     return directory
 
 

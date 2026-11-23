@@ -44,8 +44,29 @@ def strip_ansi(text: str) -> str:
     return _ANSI.sub("", text)
 
 
-def split_nodeid(text: str) -> Tuple[str, str]:
-    """Split `nodeid<rest>` structurally; rest starts with ' - msg', ' STATUS', '' etc."""
+_NO_MESSAGE_AFTER = re.compile(r"\s*$|\s+(?:" + "|".join(_WORDS) + r")\b|\s*\[\s*\d+%\]")
+
+
+def _matching_bracket(text: str, start: int) -> Optional[int]:
+    """Index of the `]` closing the `[` at `start`, counting nested brackets; None when unbalanced."""
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] == "[":
+            depth += 1
+        elif text[index] == "]":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def split_nodeid(text: str, message: bool = True) -> Tuple[str, str]:
+    """Split `nodeid<rest>` structurally; rest starts with ' - msg', ' STATUS', '' etc.
+
+    Parameters are matched as balanced brackets (r5 ruling 8), so `t[[a] - b]` stays whole. With
+    `message=False` (PASSED summary lines, `-v` status lines: nothing but a status can follow the ID),
+    the ID runs to the last `]` that is followed only by the end or a status word.
+    """
     match = re.match(r"[^\s:][^:]*?::", text)
     if not match:
         # No '::' (e.g. a collection error on a file): the ID ends at ' - ' or a status word.
@@ -62,10 +83,16 @@ def split_nodeid(text: str) -> Tuple[str, str]:
             continue
         break
     if text.startswith("[", pos):
-        for close in [i for i in range(pos + 1, len(text)) if text[i] == "]"]:
-            if _AFTER_ID.match(text, close + 1):
-                pos = close + 1
-                break
+        closes = [i for i in range(pos + 1, len(text)) if text[i] == "]" and _AFTER_ID.match(text, i + 1)]
+        if not message:
+            final = [i for i in closes if _NO_MESSAGE_AFTER.match(text, i + 1)]
+            if final:
+                return text[:final[-1] + 1], text[final[-1] + 1:]
+        balanced = _matching_bracket(text, pos)
+        if balanced is not None and balanced in closes:
+            return text[:balanced + 1], text[balanced + 1:]
+        if closes:
+            return text[:closes[0] + 1], text[closes[0] + 1:]
     return text[:pos], text[pos:]
 
 
@@ -207,13 +234,13 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
                 if group:
                     summed_skips += int(group.group(1))
                     continue
-            name, tail = split_nodeid(rest)
+            name, tail = split_nodeid(rest, message=word != "PASSED")
             message = tail.split(" - ", 1)[1] if " - " in tail else ""
             _record(result, word, name, message, statuses)
             continue
         # `-v` per-test line: "<nodeid> STATUS [...] [ NN%]"
         if section in ("start", "progress") and "::" in line and _PERCENT.search(line):
-            name, tail = split_nodeid(line)
+            name, tail = split_nodeid(_PERCENT.sub("", line), message=False)
             word = tail.strip().split(" ", 1)[0] if tail.strip() else ""
             if word in _WORDS:
                 verbose_names.append(name)

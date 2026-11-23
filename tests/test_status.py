@@ -23,7 +23,7 @@ ALIGNMENT = """# 对齐单：负数加法　（任务号 {task}，难度 standar
 ────────── 批准线（线下只追加交付说明）──────────
 
 # 交付：{task}
-1. 每条验收：负数加法 过，`{case}`
+1. 每条验收：机器判：负数加法 过，`{case}`
 2. 我替你做的决定：无
 """
 
@@ -139,7 +139,7 @@ class QuestionsInUseTest(StatusTestCase):
         notes = " ".join(self.status_report()["app"]["questions"]["Q3"]["notes"])
         self.assertIn("没写 [组件] 标签的行", notes)
         doc = self.root / "records/T1.md"
-        doc.write_text(doc.read_text(encoding="utf-8").replace("1. 每条验收：负数加法 过，", "1. [app] 负数加法 过，"),
+        doc.write_text(doc.read_text(encoding="utf-8").replace("1. 每条验收：机器判：负数加法 过，", "1. [app] 机器判：负数加法 过，"),
                        encoding="utf-8")
         self.assertEqual(self.levels("app")["Q3"], "在用")
 

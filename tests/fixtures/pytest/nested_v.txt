@@ -1,0 +1,29 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collecting ... collected 6 items
+
+tests/test_nested.py::test_nested[a[b]] PASSED                           [ 16%]
+tests/test_nested.py::test_nested[[a] - b] PASSED                        [ 33%]
+tests/test_nested.py::test_nested[[[1, 2]] :: z] PASSED                  [ 50%]
+tests/test_nested.py::test_nested[skip me] SKIPPED (not today)           [ 66%]
+tests/test_nested.py::test_nested[[f] - g] FAILED                        [ 83%]
+tests/test_nested.py::test_plain PASSED                                  [100%]
+
+=================================== FAILURES ===================================
+_____________________________ test_nested[[f] - g] _____________________________
+
+value = '[f] - g'
+
+    @pytest.mark.parametrize("value", ["a[b]", "[a] - b", "[[1, 2]] :: z", "skip me", "[f] - g"])
+    def test_nested(value):
+        if value == "skip me":
+            pytest.skip("not today")
+>       assert value != "[f] - g"
+E       AssertionError: assert '[f] - g' != '[f] - g'
+
+tests/test_nested.py:8: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_nested.py::test_nested[[f] - g] - AssertionError: assert '[...
+==================== 1 failed, 4 passed, 1 skipped in 0.02s ====================

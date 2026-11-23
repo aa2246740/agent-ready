@@ -18,7 +18,7 @@
 | `init` | 扫描仓库，起草 `.agent-ready/profile.json`，看不准的写 `TODO`。不覆盖已有文件。主人确认、去掉全部 TODO 后才生效。 |
 | `validate` | 校验 profile 和结果账，报出没有归属任何组件的源码文件占比（按扩展名白名单只数源码）。 |
 | `verify` | 在仓库外用 `git clone --shared --no-checkout` 建一份不在源仓库登记、git 配置独立的副本，检出候选提交，跑 `setup_cmd` 和 `judge.cmd`，按 `timeout_s` 截断，解析通过名单，签发收据，再删掉副本。`judge.safe_in_copy` 不是 `true` 时拒绝运行，记“待证（未确认副本安全）”。清理后核对副本目录已删除、源仓库的 `git worktree list` 和 `.git/config` 没变；不一致就以退出码 3 结束，并写进收据。 |
-| `verify --inject <缺陷事件号>` | 注入测试（手动流程）：按缺陷的 `fix` 造出“修复前的产品 + 现行测试”，只跑这条缺陷的回归用例，判断拦没拦住。取样按组件取最近 2 个机器可判的缺陷，不挑。手工标不适用要加 `--not-applicable <原因> --evidence <证据文件>`。 |
+| `verify --inject <缺陷事件号>` | 注入测试（手动流程）：按缺陷的 `fix` 造出“修复前的产品 + 现行测试”，只跑这条缺陷的回归用例，判断拦没拦住。取样按组件取最近 2 个机器可判的缺陷，不挑。手工标不适用要加 `--not-applicable <原因> --evidence <证据文件> --by <谁>`。 |
 | `entropy` | 熵账：必读体积、未跟踪条目、worktree 和分支（已合并、未合并）、临时目录的数量和年龄，超出预算的单列。记录里存预算的哈希和采集口径版本，预算或口径一变就要重跑。 |
 | `record <事件>` | 结果账，只追加，读、校验、写在同一把锁里：`align`、`start`、`status`、`contact`、`defect`、`deliver`、`audit`、`correction`。`record show <任务号>` 按任务折叠（含更正历史），`record summary` 按“难度 × 风险”出摘要。 |
 | `status` | 按机器证据算每个组件七问的状态（无 / 有 / 在用 / 被证实）、待证和人判残余，最多列 3 条“下一块短板”。 |
@@ -57,6 +57,12 @@ pytest 只读最后一段 short test summary（测试自己打印的假摘要不
 - 状态目录、副本目录（系统临时目录或 `--copy-root`）不能落在这个仓库的任何一个 worktree 或共享 git 目录里，落在里面就拒绝。
 
 档位（§2.4）只写进状态目录的 `pilot/`，报告里不显示。
+
+## 已知前提
+
+- 状态根（`${XDG_STATE_HOME:-~/.local/state}/agent-ready/<仓库标识>/`）本身用普通的 `mkdir -p` 建，之后才按描述符核对它的真实位置；子目录（receipts、entropy、pilot）的创建和改权限都通过已核验的父目录描述符完成。
+- 写入目录的真实位置靠 macOS 的 `F_GETPATH` 或 Linux 的 `/proc/self/fd` 复核；两者都没有的平台退回 `os.path.realpath` 加 dev/ino 对比，挡不住核对之后的并发目录移动。
+- 追加和截断写入前核对目标文件的 dev/ino 和链接数（必须只有一个名字）；硬链接别名会被拒绝。
 
 ## 开发检查
 

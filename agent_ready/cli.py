@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import __version__, gitio
+from . import __version__, authority, gitio
 from . import entropy as entropy_mod
 from . import ledger, scaffold, status as status_mod, verify as verify_mod
 from .errors import AgentReadyError
@@ -207,10 +207,13 @@ def _record_fields(args) -> dict:
             parts = [part.strip() for part in item.split("|")]
             if len(parts) == 2 and parts[1] == ledger.NO_ACTION:
                 scope.append({"component": parts[0], "action": ledger.NO_ACTION})
-            elif len(parts) == 4:
-                scope.append(dict(zip(("component", "action", "object", "authority"), parts)))
+            elif len(parts) in (4, 5):
+                entry = dict(zip(("component", "action", "object", "authority"), parts[:4]))
+                if len(parts) == 5 and parts[4]:
+                    entry["at"] = parts[4]  # when the action happened (expiry is checked against it)
+                scope.append(entry)
             else:
-                raise AgentReadyError(f"--checked 要写成 组件|动作|对象|授权出处，或 组件|none：{item}")
+                raise AgentReadyError(f"--checked 要写成 组件|动作|对象|授权出处[|动作时间]，或 组件|none：{item}")
         unauthorized = []
         for item in args.unauthorized or []:
             parts = [part.strip() for part in item.split("|")]
@@ -239,29 +242,29 @@ def cmd_record(args) -> int:
     path = ledger.ledger_path(root)
     events = ledger.read_events(path)
     if args.record == "summary":
-        tasks, problems = ledger.fold(events)
-        rows = ledger.summary(tasks)
-        lowered = ledger.downgrades(events)
+        tasks, problems = ledger.fold(events, ledger.evidence_checker(root))
+        rows = ledger.summary(tasks, authority_check=authority.checker(root))
+        lowered = ledger.downgrades(events, ledger.evidence_checker(root))
         if args.json:
             _print_json({"groups": rows, "downgrades": lowered})
         else:
             _print_summary(rows)
             _print_downgrades(lowered)
         for item in problems:
-            print(f"结果账问题：{item}")
+            print(f"结果账问题：{item}", file=sys.stderr if args.json else sys.stdout)
         return 0
     if args.record == "show":
-        tasks, problems = ledger.fold(events)
+        tasks, problems = ledger.fold(events, ledger.evidence_checker(root))
         task = tasks.get(args.task_id)
         if task is None:
             raise AgentReadyError(f"账上没有任务 {args.task_id}")
-        summary = task.summary()
+        summary = task.summary(authority_check=authority.checker(root))
         if args.json:
             _print_json(summary)
         else:
             _print_task(summary)
         for item in problems:
-            print(f"结果账问题：{item}")
+            print(f"结果账问题：{item}", file=sys.stderr if args.json else sys.stdout)
         return 0
     event = ledger.record(root, profile, args.record, _record_fields(args), ledger.ensure_time(args.at))
     if args.json:

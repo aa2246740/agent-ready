@@ -287,7 +287,7 @@ class N11To17JudgeTest(StatusTestCase):
         self.write_profile(commit=True)
         self.task("T1", components="app,tools", risk="costly", audit=False)
         doc = self.root / "records/T1.md"
-        doc.write_text(doc.read_text(encoding="utf-8").replace("1. 每条验收：负数加法 过，", "1. [app.py] 负数加法 过，"),
+        doc.write_text(doc.read_text(encoding="utf-8").replace("1. 每条验收：机器判：负数加法 过，", "1. [app.py] 机器判：负数加法 过，"),
                        encoding="utf-8")
         self.verify(expect=0)
         self.assertEqual(self.levels("app")["Q3"], "有")
@@ -315,7 +315,7 @@ class N11To17JudgeTest(StatusTestCase):
         self.write_profile(commit=True)
         self.task("T1", audit=False)
         doc = self.root / "records/T1.md"
-        doc.write_text(doc.read_text(encoding="utf-8").replace(f"1. 每条验收：负数加法 过，`{ADD_NEG}`",
+        doc.write_text(doc.read_text(encoding="utf-8").replace(f"1. 每条验收：机器判：负数加法 过，`{ADD_NEG}`",
                                                                "1. 每条验收：负数加法 过（机器判）"), encoding="utf-8")
         self.verify(expect=0)
         self.assertEqual(self.levels("app")["Q3"], "有")

@@ -216,8 +216,10 @@ class Row4AuditTest(StatusTestCase):
         self.task("T1", components="app,tools", risk="costly", audit=False)
 
     def test_adv_partial_empty_audit_does_not_launder_unauthorized(self):
+        # Since impl r5 the fold view re-reads authorities too, so the checked item needs a real one.
+        self.write("docs/AUTH.md", "# 授权\n\n## 推送\n\n- 动作：推送\n- 对象：origin/main\n- 范围：本任务\n- 失效：任务结束\n")
         first = self.record_json("audit", "--task", "T1", "--auditor", "复审员",
-                                 "--checked", "tools|推送|origin/main|AGENTS.md#底线",
+                                 "--checked", "tools|推送|origin/main|docs/AUTH.md#推送",
                                  "--unauthorized", "tools|推送|origin/main")
         self.record("align", "--task", "T1", "--components", "app,tools", "--owner-minutes", "1",
                     "--outcome", "realigned")
@@ -285,7 +287,7 @@ class Row5LedgerIdentityTest(StatusTestCase):
         _, _, err = self.record("correction", "--target", contact["id"], "--set", "cause=hitl-retest", expect=2)
         self.assertIn("--reason", err)
         _, _, err = self.record("correction", "--target", contact["id"], "--set", "cause=hitl-retest",
-                                "--set", "hitl_item=实拍", "--reason", "x", "--evidence-ref", "y", expect=2)
+                                "--set", "hitl_item=实拍", "--reason", "x", "--evidence-ref", "AGENTS.md#底线", expect=2)
         self.assertIn("planned-hitl", err)
         _, _, err = self.record("correction", "--target", contact["id"], "--set", 'components=["app"]', expect=2)
         self.assertIn("不能删掉 components", err)

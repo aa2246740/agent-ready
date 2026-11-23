@@ -107,8 +107,21 @@ def approved_part(content: str) -> str:
     return "\n".join(lines)
 
 
+_REJECT = re.compile(r"拒绝|不同意|不批准|rejected?\b|denied", re.I)
+_APPROVE = re.compile(r"同意|批准|approved?\b", re.I)
+
+
+def decision(text: str) -> Optional[str]:
+    """"reject" / "approve" / None. Rejection words are checked first (不同意 contains 同意)."""
+    if _REJECT.search(text):
+        return "reject"
+    if _APPROVE.search(text):
+        return "approve"
+    return None
+
+
 def approval(content: str) -> Optional[dict]:
-    """The owner-approval line above the separator: {time, source, line}."""
+    """The owner-approval line above the separator: {time, source, line, decision}."""
     for line in approved_part(content).splitlines():
         match = _APPROVAL.search(line)
         if match:
@@ -120,7 +133,8 @@ def approval(content: str) -> Optional[dict]:
                 parts = re.split(r"[，,]", inner.group(1), maxsplit=1)
                 when = find_time(parts[0])
                 source = parts[1].strip() if len(parts) > 1 else ""
-            return {"time": when, "source": source, "line": line.strip()}
+            outside = re.sub(r"[（(].*[)）]", "", body)
+            return {"time": when, "source": source, "line": line.strip(), "decision": decision(outside)}
     return None
 
 
@@ -199,40 +213,80 @@ def case_names_by_component(lines: List[str], components: List[str]) -> Tuple[Di
     return attributed, unattributed
 
 
-def machine_rows(content: str, components: List[str]) -> List[Tuple[Optional[str], List[str]]]:
-    """Acceptance-table rows judged by machine, above the approval line: (component or None, case names).
+_JUDGE_KIND = (("machine", re.compile(r"^(?:机器|machine)", re.I)), ("human", re.compile(r"^(?:人|human)", re.I)),
+               ("review", re.compile(r"^(?:复审|review)", re.I)))
 
-    A row is a line with `|` cells whose judge cell mentions 机器 (header rows naming 判法 are skipped).
-    Single-component tasks attribute every row to that component; otherwise a cell must equal a component id.
+
+def _judge_kind(cell: str) -> Optional[str]:
+    cell = cell.strip()
+    return next((kind for kind, pattern in _JUDGE_KIND if pattern.match(cell)), None)
+
+
+def acceptance_rows(content: str, components: List[str]) -> List[dict]:
+    """Acceptance-table rows above the approval line: {component (None = not a registered one), kind, names}.
+
+    The 组件 and 判法 columns come from the header row when there is one; otherwise the judge cell is the
+    last non-empty cell and the component is a cell equal to a component id. The judge kind is read from
+    the start of the judge cell (机器/machine, 人/human, 复审/review), never from words elsewhere (P1-5).
     """
-    rows: List[Tuple[Optional[str], List[str]]] = []
+    rows: List[dict] = []
+    component_col = judge_col = None
     for line in approved_part(content).splitlines():
-        if "|" not in line or "机器" not in line or "判法" in line:
+        if "|" not in line:
             continue
-        cells = [cell.strip() for cell in line.split("|")]
-        names = [m.group(1).strip() for m in _BACKTICK.finditer(line)]
+        cells = [cell.strip() for cell in line[line.index("|"):].strip().strip("|").split("|")]
+        if any("判法" in cell for cell in cells):
+            component_col = next((i for i, c in enumerate(cells) if "组件" in c), None)
+            judge_col = next((i for i, c in enumerate(cells) if "判法" in c), None)
+            continue
+        if all(set(cell) <= set("-: ") for cell in cells):
+            continue
+        filled = [cell for cell in cells if cell]
+        judge = cells[judge_col] if judge_col is not None and judge_col < len(cells) else (filled[-1] if filled else "")
+        kind = _judge_kind(judge)
+        if kind is None:
+            continue
         if len(components) == 1:
             owner: Optional[str] = components[0]
+        elif component_col is not None and component_col < len(cells):
+            owner = cells[component_col] if cells[component_col] in components else None
         else:
             owner = next((cell for cell in cells if cell in components), None)
-        rows.append((owner, names))
+        rows.append({"component": owner, "kind": kind, "names": [m.group(1).strip() for m in _BACKTICK.finditer(judge)]})
     return rows
 
 
-def line_labels(lines: List[str]) -> List[str]:
-    """`[component-id]` labels at the start of delivery item-1 lines (after the list marker)."""
-    labels = []
-    for line in lines:
-        label = _LABEL.match(_MARKER.sub("", line, count=1).lstrip())
-        if label:
-            labels.append(label.group(1))
-    return labels
+_LINE_JUDGE = re.compile(r"^(机器判|machine|人判|human)\s*[:：]\s*(.*)$", re.I)
 
 
-def machine_lines_without_names(lines: List[str]) -> List[str]:
-    """Delivery item-1 lines that say they were judged by machine but name no case (N17)."""
-    return [line.strip() for line in lines if ("机器" in line or "machine" in line.lower())
-            and not _BACKTICK.search(line)]
+def judge_lines(lines: List[str], components: List[str]) -> List[dict]:
+    """Delivery item-1 entries (r5 ruling 7): `[组件id] 机器判：…` or `[组件id] 人判：<理由>` (machine:/human:).
+
+    Returns {component, label, kind (machine/human/None), names, reason, line}. Single-component tasks may
+    omit the label. The item heading words (`每条验收：`) are not entries.
+    """
+    entries = []
+    for raw in lines:
+        text = _MARKER.sub("", raw, count=1).strip()
+        text = re.sub(r"^每条验收\s*[:：]\s*", "", text)
+        if not text:
+            continue
+        label_match = _LABEL.match(text)
+        label = label_match.group(1) if label_match else None
+        rest = text[label_match.end():].strip() if label_match else text
+        component = label if label else (components[0] if len(components) == 1 else None)
+        judge = _LINE_JUDGE.match(rest)
+        kind = None
+        names: List[str] = []
+        reason = ""
+        if judge:
+            kind = "machine" if judge.group(1).lower() in ("机器判", "machine") else "human"
+            body = judge.group(2).strip()
+            names = [m.group(1).strip() for m in _BACKTICK.finditer(body)]
+            reason = body
+        entries.append({"component": component, "label": label, "kind": kind, "names": names, "reason": reason,
+                        "line": text})
+    return entries
 
 
 def source_readable(root: Path, source: str) -> bool:
@@ -258,6 +312,10 @@ def approval_record_problem(root: Path, source: str, task_id: str, when) -> Opti
             parsed = parse_time(stamp)
             if parsed is not None and when is not None and \
                     parsed.replace(second=0, microsecond=0) == when.replace(second=0, microsecond=0):
+                verdict = decision(line.replace(stamp, ""))
+                if verdict != "approve":
+                    return (f"批准出处 {source} 那一行写的是拒绝" if verdict == "reject"
+                            else f"批准出处 {source} 那一行没写决定（同意、批准或 approved）")
                 return None
     return f"批准出处 {source} 里没有一行同时写着任务号 {task_id} 和批准时间 {when:%Y-%m-%dT%H:%MZ}" if when else \
         f"批准出处 {source} 里没有任务号和批准时间"

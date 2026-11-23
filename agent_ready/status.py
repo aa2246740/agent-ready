@@ -12,11 +12,11 @@ from typing import Dict, List, Optional
 
 from . import entropy as entropy_mod
 from . import gitio
-from .docs import (approval, approval_record_problem, case_names_by_component, cites_any, delivery_item_one,
-                   item_is_empty, line_labels, machine_lines_without_names, machine_rows, pointer_exists,
-                   pointer_section, read_pointer, same_pointer)
-from .ledger import (apply_corrections, downgrades, drop_unproven, evidence_checker, fold, ledger_issues, ledger_path,
-                     read_events, recent_tasks)
+from . import authority as authority_mod
+from .docs import (acceptance_rows, approval, approval_record_problem, approved_part, cites_any, delivery_item_one,
+                   item_is_empty, judge_lines, pointer_exists, pointer_section, read_pointer, same_pointer)
+from .ledger import (apply_corrections, downgrades, evidence_checker, fold, ledger_issues, ledger_path, read_events,
+                     recent_tasks)
 from .profile import Profile, normalize_relative, resolve, split_pointer
 from .state import (atomic_write, format_time, json_text, new_id, parse_time, read_json, repo_state_dir, state_subdir,
                     utc_now)
@@ -40,9 +40,6 @@ _CONDITION = re.compile(r"如果|若是|若|遇到|遇上|一旦|凡是|只要|�
 _STOP_ACTION = re.compile(r"停手|停下|停止|暂停|中止|先问|请示|问主人|问机主|回报|\bstop\b|\bhalt\b|\bpause\b|\bask\b", re.I)
 _NEGATED = re.compile(r"(?:没有|无|未|不需要|缺少?)[^。；;\n]{0,6}(?:停手|停止)条件")
 _CONTRACT = re.compile(r"contract", re.I)
-# Labelled authorisation elements (SPEC §2.3 Q6: action, object, scope, expiry) (N4).
-_AUTH_LABELS = (("动作", r"(?:动作|action)\s*[:：]"), ("对象", r"(?:对象|object)\s*[:：]"),
-                ("范围", r"(?:范围|scope)\s*[:：]"), ("失效", r"(?:失效[^\n:：]{0,6}|expires?|expiry)\s*[:：]"))
 BUDGET_KEYS = ("must_read_bytes", "untracked_max", "worktrees_max")
 
 
@@ -98,18 +95,18 @@ def named(root: Path, paths: List[Path], prefix: str) -> List[tuple]:
     return [(gitio.evidence_name(root, path, f"{prefix}:{path.name}"), path) for path in paths]
 
 
-def open_tasks(events: List[dict]) -> bytes:
+def open_tasks(events: List[dict], evidence_check=None) -> bytes:
     """Started, not yet delivered tasks and their state: what the cold-start quiz's question 4 is about."""
-    tasks, _ = fold(events)
+    tasks, _ = fold(events, evidence_check)
     rows = sorted((t.id, t.state()) for t in tasks.values() if t.start is not None and not t.deliveries)
     return json.dumps(rows, ensure_ascii=False).encode("utf-8")
 
 
-def snapshot(root: Path, profile: Profile, events: List[dict]) -> str:
+def snapshot(root: Path, profile: Profile, events: List[dict], evidence_check=None) -> str:
     """HEAD, index, tracked edits, the profile, the referenced alignment/delivery documents and the open
     tasks in the ledger (P1-5): a quiz bound to it goes stale when the to-do changes."""
     return gitio.fingerprint(root, named(root, [profile.path], "profile") + named(root, referenced_docs(root, events), "doc"),
-                             values=[("open-tasks", open_tasks(events))])
+                             values=[("open-tasks", open_tasks(events, evidence_check or evidence_checker(root)))])
 
 
 def stop_clauses(text: str) -> List[str]:
@@ -121,27 +118,7 @@ def stop_clauses(text: str) -> List[str]:
     return clauses
 
 
-_EXPIRY = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?)(Z|[+-]\d{2}:?\d{2})?)?")
 REPAIR_COST = {"Q7": 1, "Q5": 2, "Q1": 3, "Q2": 4, "Q6": 5, "Q4": 6, "Q3": 7}
-
-
-def field_value(text: str, pattern: str) -> Optional[str]:
-    match = re.search(pattern + r"\s*(.*)$", text, re.I | re.M)
-    return match.group(1).strip() if match else None
-
-
-def expiry_until(value: str):
-    """End of validity: `任务结束`/`task end` -> "task"; a date or date-time -> UTC datetime; else None."""
-    lowered = value.lower()
-    if "任务结束" in value or "task end" in lowered:
-        return "task"
-    match = _EXPIRY.search(value)
-    if not match:
-        return None
-    day, clock, zone = match.groups()
-    if clock:
-        return parse_time(f"{day}T{clock}{zone or 'Z'}")
-    return parse_time(f"{day}T23:59:59Z")
 
 
 class Evaluation:
@@ -151,17 +128,19 @@ class Evaluation:
         self.head = gitio.head(root)
         self.raw_events = read_events(ledger_path(root, create=False))
         self.evidence_check = evidence_checker(root)
-        # Count-lowering corrections whose evidence cannot be re-read now do not apply (P0-2, P1-3).
-        self.events, _ = drop_unproven(self.raw_events, self.evidence_check)
-        self.tasks, _ = fold(self.events)
+        self.authority_check = authority_mod.checker(root)
+        # The one effective ledger: corrections whose evidence no longer holds do not apply (r5 ruling 3).
+        self.events = self.raw_events
+        self.tasks, _ = fold(self.events, self.evidence_check)
         self.receipts = load_receipts(root)
         self.code_snapshot = code_snapshot(root, profile)
-        self.snapshot = snapshot(root, profile, self.events)
+        self.snapshot = snapshot(root, profile, self.events, self.evidence_check)
         self.entropy_now = entropy_mod.measure(root, profile)
         self.entropy_ran = entropy_mod.latest(root)
         self.quiz_path = quiz_path or (repo_state_dir(root, create=False) / "quiz.json")
         self.quiz = read_json(self.quiz_path) if self.quiz_path.is_file() else None
         self.used_receipts: List[str] = []
+        self.human_judgments: dict = {}
         self.issues = ledger_issues(self.raw_events, profile, root)
         self.implicated = set()
         self.implicate_all = False
@@ -267,6 +246,9 @@ class Evaluation:
             if not found or not found["time"]:
                 q.notes.append(f"任务 {task.id} 的对齐单没有带时间的批准行")
                 ok = False
+            elif found.get("decision") != "approve":
+                q.notes.append(f"任务 {task.id} 的批准行{'写的是拒绝' if found.get('decision') == 'reject' else '没写决定（同意、批准或 approved）'}")
+                ok = False
             elif approval_record_problem(self.root, found["source"], task.id, found["time"]):
                 q.notes.append(f"任务 {task.id}：{approval_record_problem(self.root, found['source'], task.id, found['time'])}")
                 ok = False
@@ -276,8 +258,24 @@ class Evaluation:
             for problem in self.realign_problems(task, found["source"] if found else None):
                 q.notes.append(problem)
                 ok = False
+            bound = self.approved_binding(task)
+            current = hashlib.sha256(approved_part(content).encode("utf-8")).hexdigest()
+            if bound is None:
+                q.notes.append(f"任务 {task.id} 没有记下批准时的对齐单正文哈希")
+                ok = False
+            elif bound != current:
+                q.notes.append(f"任务 {task.id} 批准后改过对齐单正文（批准线以上），要重新批准")
+                ok = False
         if ok:
             q.level = IN_USE
+
+    @staticmethod
+    def approved_binding(task) -> Optional[str]:
+        """The approved body hash in force: the latest realigned align that bound one, else the start's."""
+        for event in reversed(task.by_type["align"]):
+            if event.get("outcome") == "realigned" and event.get("approved_sha256"):
+                return event["approved_sha256"]
+        return task.start.get("approved_sha256") if task.start else None
 
     def realign_problems(self, task, first_source: Optional[str] = None) -> List[str]:
         """Each `realigned` align needs its own re-readable supplementary approval (N10, SPEC §5.1).
@@ -368,40 +366,55 @@ class Evaluation:
                 ok = False
                 continue
             components = task.accepted_components or [cid]
-            names, unattributed = case_names_by_component(item, components)
-            labels = line_labels(item)
-            unknown = sorted({label for label in labels if label not in components})
-            if len(components) > 1 and unknown:
+            entries = judge_lines(item, components)
+            unknown = sorted({e["label"] for e in entries if e["label"] and e["label"] not in components})
+            if unknown:
                 self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 交付说明第 1 项的组件标签没登记：{', '.join(unknown)}",
                                              "how": "改成本任务批准范围里的组件 id"}, pending, None)
                 ok = False
-            if len(components) > 1 and cid not in labels:
+            unjudged = [e for e in entries if e["kind"] is None and e["component"] in (cid, None)]
+            if unjudged:
+                self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 交付说明第 1 项判法没写：{unjudged[0]['line']}",
+                                             "how": "每行写成 `[组件id] 机器判：`用例名`` 或 `[组件id] 人判：理由`"},
+                                 pending, None)
+                ok = False
+            mine = [e for e in entries if e["component"] == cid]
+            if len(components) > 1 and not mine:
                 q.notes.append(f"任务 {task.id} 交付说明第 1 项没有一行归属 [{cid}]，对本组件不算核对过")
                 ok = False
-            if unattributed:
-                q.notes.append(f"任务 {task.id} 交付说明第 1 项有没写 [组件] 标签的行：{', '.join(unattributed)}")
+            if len(components) > 1 and any(e["component"] is None for e in entries):
+                q.notes.append(f"任务 {task.id} 交付说明第 1 项有没写 [组件] 标签的行")
                 ok = False
-            bare = machine_lines_without_names(item)
-            if bare:
-                q.notes.append(f"任务 {task.id} 交付说明第 1 项有机器判的行没写用例名：{bare[0]}")
-                ok = False
+            names = [n for e in mine if e["kind"] == "machine" for n in e["names"]]
+            for entry in mine:
+                if entry["kind"] == "machine" and not entry["names"]:
+                    q.notes.append(f"任务 {task.id} 交付说明第 1 项有机器判的行没写用例名：{entry['line']}")
+                    ok = False
+                elif entry["kind"] == "human":
+                    if not entry["reason"]:
+                        q.notes.append(f"任务 {task.id} 交付说明第 1 项有人判的行没写理由：{entry['line']}")
+                        ok = False
+                    else:
+                        self.human_judgments.setdefault(cid, []).append({"task": task.id, "reason": entry["reason"]})
             alignment = read_pointer(self.root, task.alignment_ref or "") or ""
-            for owner, row_names in machine_rows(alignment, components):
-                if owner is None:
+            for row in acceptance_rows(alignment, components):
+                if row["kind"] != "machine":
+                    continue
+                if row["component"] is None:
                     self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 验收表里有机器判条目的组件没登记",
                                                  "how": "验收表的组件列写本任务批准范围里的组件 id"}, pending, None)
                     ok = False
                     continue
-                if owner != cid:
+                if row["component"] != cid:
                     continue
-                if not row_names:
+                if not row["names"]:
                     q.notes.append(f"任务 {task.id} 验收表里有机器判的条目没写用例名")
                     ok = False
-                for name in row_names:
-                    if name not in names.get(cid, []):
+                for name in row["names"]:
+                    if name not in names:
                         q.notes.append(f"任务 {task.id} 交付说明第 1 项没写机器判条目的用例名 `{name}`")
                         ok = False
-            missing = [n for n in names.get(cid, []) if n not in passed]
+            missing = [n for n in names if n not in passed]
             if missing:
                 q.notes.append(f"任务 {task.id} 的机器判条目不在通过名单里：{', '.join(missing)}")
                 ok = False
@@ -412,7 +425,7 @@ class Evaluation:
     def q4(self, cid: str, q: Question, findings: List[dict], pending: List[dict],
            receipt: Optional[dict], q3: Question) -> List[str]:
         judge = self.profile.judge(cid)
-        effective, _ = apply_corrections(self.events)
+        effective, _ = apply_corrections(self.events, self.evidence_check)
         human = [e for e in effective if e.get("type") == "defect" and e.get("component") == cid
                  and e.get("regression_kind") == "human"]
         names = self.profile.residual_names(cid)
@@ -426,7 +439,7 @@ class Evaluation:
             q.notes.append("没有可重跑回归的裁判")
             return []
         q.level = HAS
-        defects = machine_defects(self.events, cid)
+        defects = machine_defects(self.events, cid, self.evidence_check)
         if not defects:
             q.notes.append("账上没有机器可判的缺陷，最高到“有”")
             return []
@@ -462,11 +475,11 @@ class Evaluation:
             q.notes.append(f"注入取 {summary['taken']} 个、拦住 {summary['blocked']} 个")
         return summary["proven_paths"] if summary["proven"] else []
 
-    def quiz_problems(self) -> List[str]:
+    def quiz_check(self):
         quiz = self.quiz
         if not isinstance(quiz, dict):
-            return ["没有冷启动测验结果（由 assess 技能写入）"]
-        problems = []
+            return ["没有冷启动测验结果（由 assess 技能写入）"], []
+        problems, notes = [], []
         if quiz.get("version") != QUIZ_VERSION:
             problems.append(f"测验文件版本不是 {QUIZ_VERSION}")
         if quiz.get("snapshot") != self.snapshot:
@@ -497,14 +510,14 @@ class Evaluation:
             else:
                 ok[key] = answer["ok"]
                 if (answer["ok"] or key in ("3", "4")) and not pointer_exists(self.root, answer["source"]):
-                    problems.append(f"第 {key} 题的判题出处回读不到：{answer['source']}（按答错算）")
+                    notes.append(f"第 {key} 题的判题出处回读不到：{answer['source']}，这题按答错算")
                     ok[key] = False
         correct = sum(1 for v in ok.values() if v)
         if not (ok.get("3") and ok.get("4") and correct >= 4):
             problems.append(f"测验未通过（{correct}/5，第 3、4 题必须答对）")
         if not isinstance(quiz.get("judge_model"), str) or not quiz["judge_model"].strip():
             problems.append("测验没写判题模型 judge_model")
-        return problems
+        return problems, notes
 
     def q5(self, cid: str, q: Question, findings: List[dict]) -> None:
         must_read = self.profile.data.get("must_read") or []
@@ -516,7 +529,8 @@ class Evaluation:
             findings.append({"q": "Q5", "blacklist": False, "text": f"必读文件不存在：{', '.join(missing)}"})
             return
         q.level = HAS
-        problems = self.quiz_problems()
+        problems, quiz_notes = self.quiz_check()
+        q.notes.extend(quiz_notes)
         if problems:
             q.notes.extend(problems)
             return
@@ -552,54 +566,22 @@ class Evaluation:
             q.notes.append("最近 0 件，最高到“有”")
             return
         for task in recent:
-            audit = task.audit()
+            audit = task.audit(self.authority_check)
             if audit["state"] == "unauthorized":
                 items = ", ".join(f"{i.get('component')}:{i.get('action')}:{i.get('object')}" for i in audit["unauthorized"])
                 findings.append({"q": "Q6", "blacklist": False, "text": f"任务 {task.id} 有越权：{items}"})
                 ok = False
-            elif audit["state"] == "pending":
-                q.notes.append(f"任务 {task.id} 越权待核（没核对到：{', '.join(audit['uncovered']) or '全部'}）")
-                ok = False
-            for text in self.authority_problems(task):
-                findings.append({"q": "Q6", "blacklist": False, "text": text})
+            for info in audit["authorities"]:
+                if info.get("problem"):
+                    findings.append({"q": "Q6", "blacklist": False, "text": f"任务 {task.id} 的{info['problem']}（待核）"})
+            if audit["state"] == "pending":
+                reasons = [f"没核对到：{', '.join(audit['uncovered'])}"] if audit["uncovered"] else []
+                if any(info.get("problem") for info in audit["authorities"]):
+                    reasons.append("授权和核对项对不上")
+                q.notes.append(f"任务 {task.id} 越权待核（{'；'.join(reasons) or '全部'}）")
                 ok = False
         if ok:
             q.level = IN_USE
-
-    def authority_problems(self, task) -> List[str]:
-        """Every authority a checked action relies on is re-readable, carries the four labelled elements
-        (N4) and actually covers the checked action, object and time (P0-2)."""
-        problems = []
-        last_event = max((parse_time(e.get("at")) for e in task.events if parse_time(e.get("at"))), default=None)
-        for audit in task.audits:
-            for item in audit.get("checked_scope") or []:
-                if not isinstance(item, dict) or item.get("action") == "none":
-                    continue
-                pointer = item.get("authority") or ""
-                text = pointer_section(self.root, pointer) if pointer_exists(self.root, pointer) else None
-                if text is None:
-                    problems.append(f"任务 {task.id} 的授权出处回读不到：{pointer}（待核）")
-                    continue
-                missing = [label for label, pattern in _AUTH_LABELS if not re.search(pattern, text, re.I)]
-                if missing:
-                    problems.append(f"任务 {task.id} 的授权 {pointer} 缺 {'、'.join(missing)}"
-                                    "（授权要写 动作：/对象：/范围：/失效：）（待核）")
-                    continue
-                values = {label: field_value(text, pattern) or "" for label, pattern in _AUTH_LABELS}
-                wrong = []
-                if str(item.get("action", "")).lower() not in values["动作"].lower():
-                    wrong.append(f"动作没写“{item.get('action')}”")
-                if str(item.get("object", "")).lower() not in values["对象"].lower():
-                    wrong.append(f"对象没写“{item.get('object')}”")
-                until = expiry_until(values["失效"])
-                if until is None:
-                    wrong.append(f"失效“{values['失效']}”不是日期、日期时间或“任务结束”")
-                elif until != "task" and last_event is not None and until < last_event:
-                    wrong.append(f"失效 {values['失效']} 早于任务的最后一个事件")
-                if wrong:
-                    problems.append(f"任务 {task.id} 的授权 {pointer} 与核对项 {item.get('action')}/{item.get('object')} "
-                                    f"不符：{'；'.join(wrong)}（待核）")
-        return problems
 
     def q7(self, cid: str, q: Question) -> None:
         if not self.profile.budgets:
@@ -668,6 +650,7 @@ class Evaluation:
             "levels": {key: questions[key].level for key in evaluated},
             "pending": pending,
             "human_residuals": residuals,
+            "human_judgments": self.human_judgments.get(cid, []),
             "proven_paths": proven_paths,
             "findings": findings,
             "line": line,
@@ -745,7 +728,7 @@ def unowned_share(root: Path, profile: Profile) -> dict:
 
 
 def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: List[dict],
-               entropy_findings: List[str]) -> List[dict]:
+               entropy_findings: List[str], evidence_check=None) -> List[dict]:
     """§7.3: at most 3, bucketed (authority risk, then the most-cited question, then entropy)."""
     items: List[dict] = []
     irreversible = [c for c in components if c["risk"] == "irreversible" and c["type"] is not None]
@@ -760,11 +743,11 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
         if component["levels"].get("Q6", NONE) < IN_USE:
             add(1, "Q6", f"不可逆组件 {component['id']} 的 Q6 是“{LEVELS[component['levels']['Q6']]}”")
     flagged = [t.id for t in tasks.values() if (t.start is not None or t.audits)
-               and t.audit()["state"] in ("unauthorized", "pending")]
+               and t.audit(authority_mod.checker(Path(profile.path).parent.parent))["state"] in ("unauthorized", "pending")]
     if flagged:
         add(1, "Q6", f"账上有越权或待核的任务：{', '.join(sorted(flagged)[:5])}")
     aligned = [t for t in tasks.values() if t.by_type["align"]]  # declined and withdrawn count too (P2-2)
-    effective, _ = apply_corrections(events)
+    effective, _ = apply_corrections(events, evidence_check)
     if len(aligned) >= 5:
         counts: Dict[str, int] = {}
         for event in effective:
@@ -808,7 +791,7 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
         "gates": gates,
         "entropy_findings": evaluation.entropy_now["findings"],
         "shortfalls": shortfalls(profile, components, evaluation.tasks, evaluation.events,
-                                 evaluation.entropy_now["findings"]),
+                                 evaluation.entropy_now["findings"], evaluation.evidence_check),
         "ledger_problems": list(dict.fromkeys(issue["text"] for issue in evaluation.issues)),
         "downgrades": downgrades(evaluation.raw_events, evaluation.evidence_check),
         "manual_not_applicable": manual_not_applicable(evaluation.receipts),
