@@ -245,14 +245,31 @@ class N4To10LedgerAndStatusTest(StatusTestCase):
         self.assertEqual(report["questions"]["Q2"]["level"], "有")
         self.assertIn("重新对齐", " ".join(report["questions"]["Q2"]["notes"]))
 
-    def test_adv_n10_realign_with_approval_is_in_use(self):
-        self.task("T2", audit=False)
+    def realign(self, task, approved_at, realign_at="2026-11-20T10:30:00Z"):
         with (self.root / "records/approvals.md").open("a", encoding="utf-8") as stream:
-            stream.write("\n## T2-realign\n\n主人同意缩小范围。\n")
-        self.record("align", "--task", "T2", "--components", "app", "--owner-minutes", "1", "--outcome", "realigned",
-                    "--at", "2026-11-20T10:30:00Z", "--approval-ref", "records/approvals.md#T2-realign",
-                    "--approved-at", "2026-11-20T10:40:00Z")
+            stream.write(f"\n## {task}-realign\n\n主人同意缩小范围。\n")
+        self.record("align", "--task", task, "--components", "app", "--owner-minutes", "1", "--outcome", "realigned",
+                    "--at", realign_at, "--approval-ref", f"records/approvals.md#{task}-realign",
+                    "--approved-at", approved_at)
+
+    def test_adv_n10_approval_before_realign_record_passes(self):
+        # align 10:00 < approved 10:20 <= realign recorded 10:30 < deliver 11:00
+        self.task("T2", audit=False)
+        self.realign("T2", "2026-11-20T10:20:00Z")
         self.assertEqual(self.levels("app")["Q2"], "在用")
+
+    def test_adv_n10_approval_outside_the_window_fails(self):
+        cases = (("before the previous align", "2026-11-20T09:50:00Z", "不晚于上一条 align"),
+                 ("after the realign event", "2026-11-20T10:40:00Z", "晚于这条 realign 事件"))
+        for index, (label, approved, message) in enumerate(cases):
+            with self.subTest(label):
+                task = f"W{index}"
+                self.task(task, audit=False, at=f"2026-11-2{index + 1}T10:00:00Z")
+                self.realign(task, approved.replace("2026-11-20", f"2026-11-2{index + 1}"),
+                             realign_at=f"2026-11-2{index + 1}T10:30:00Z")
+                report = self.status_report()["app"]
+                self.assertEqual(report["questions"]["Q2"]["level"], "有")
+                self.assertIn(message, " ".join(report["questions"]["Q2"]["notes"]))
 
 
 class N11To17JudgeTest(StatusTestCase):

@@ -256,23 +256,32 @@ class Evaluation:
             q.level = IN_USE
 
     def realign_problems(self, task) -> List[str]:
-        """Each `realigned` align needs its own re-readable approval, not before it, before the last deliver (N10)."""
+        """Each `realigned` align needs its own re-readable supplementary approval (N10, SPEC §5.1).
+
+        The realign event is appended after the approval, so the order must be:
+        previous align < approved_at <= this realign event < the task's deliver.
+        """
         problems = []
         last_deliver = max((parse_time(d.get("at")) for d in task.deliveries if parse_time(d.get("at"))), default=None)
+        previous = None
         for event in task.by_type["align"]:
-            if event.get("outcome") != "realigned":
-                continue
             at = parse_time(event.get("at"))
+            if event.get("outcome") != "realigned":
+                previous = at
+                continue
             approved = parse_time(event.get("approved_at"))
             label = f"任务 {task.id} 的重新对齐 {event.get('id')}"
             if not event.get("approval_ref") or not source_readable(self.root, event["approval_ref"]):
                 problems.append(f"{label} 没有能回读的补充批准出处（align --approval-ref）")
             elif approved is None:
                 problems.append(f"{label} 没写补充批准时间（align --approved-at）")
-            elif at is not None and approved < at:
-                problems.append(f"{label} 的补充批准早于这次重新对齐")
-            elif last_deliver is not None and not approved < last_deliver:
-                problems.append(f"{label} 的补充批准不早于交付")
+            elif previous is not None and not previous < approved:
+                problems.append(f"{label} 的补充批准不晚于上一条 align")
+            elif at is not None and approved > at:
+                problems.append(f"{label} 的补充批准晚于这条 realign 事件（应先批准、后记 realign）")
+            elif last_deliver is not None and at is not None and not at < last_deliver:
+                problems.append(f"{label} 不早于交付")
+            previous = at
         return problems
 
     def q3(self, cid: str, q: Question, findings: List[dict], pending: List[dict]) -> Optional[dict]:

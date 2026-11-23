@@ -153,7 +153,7 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 | 时刻 | 事件 | 命令 |
 | --- | --- | --- |
 | 对齐结束（不管开没开工） | `align` | `record align --task T --components a,b --difficulty routine\|standard\|hard --risk reversible\|costly\|irreversible --owner-minutes N --outcome started\|declined\|withdrawn`；约定了人工测试的，每项加 `--hitl-plan 项目=允许复测次数` |
-| 重新对齐获批 | `align` | `record align --task T --components <批准后的范围> --owner-minutes N --outcome realigned --approval-ref <补充批准的文件#小节> --approved-at <批准时间>`（难度、风险以第一次为准，不再写也不能更正；补充批准要能回读，时间不早于这次重新对齐、早于交付） |
+| 重新对齐获批 | `align` | `record align --task T --components <批准后的范围> --owner-minutes N --outcome realigned --approval-ref <补充批准的文件#小节> --approved-at <批准时间>`（难度、风险以第一次为准，不再写也不能更正；先拿到补充批准再记这条事件：补充批准要能回读，时间晚于上一条 align、不晚于这条 realign 事件，realign 事件要早于交付） |
 | 开工 | `start` | `record start --task T --alignment-ref <对齐单文件> --base-ref <开工时的提交>`；routine 写 `--alignment-ref inline` |
 | 停手，或等人工测试 | `status` | `record status --task T --status stopped\|awaiting-hitl`（交付不用这条，用 `deliver`） |
 | 自主期里找了主人，或主人来找 | `contact` | `record contact --task T --components <这次涉及的组件> --cause <类别> --q Q1..Q7 --summary <脱敏摘要> --evidence-ref <会话或消息位置> --answer-source <答案在哪> --owner-minutes N`；人工测试和复测加 `--hitl-item <项目>`。只有开工（start）之后才记 |
