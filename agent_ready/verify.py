@@ -232,9 +232,12 @@ def make_copy(root: Path, commit: str, work_root: Optional[Path]) -> Copy:
     for directory in (copy.home, copy.tmp, template):
         directory.mkdir()
     try:
-        gitio.git(copy.run_dir, "clone", "--shared", "--no-checkout", "--quiet", f"--template={template}",
-                  str(root), str(copy.repo))
-        gitio.git(copy.repo, "-c", f"core.hooksPath={template}", "checkout", "--quiet", "--detach", commit)
+        gitio.copy_git(copy.run_dir, "clone", "--shared", "--no-checkout", "--quiet", f"--template={template}",
+                       str(root), str(copy.repo))
+        info = copy.repo / ".git" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / "attributes").write_text(gitio.COPY_ATTRIBUTES, encoding="utf-8")  # bytes as in the object store
+        gitio.copy_git(copy.repo, "-c", f"core.hooksPath={template}", "checkout", "--quiet", "--detach", commit)
     except AgentReadyError:
         shutil.rmtree(copy.run_dir, ignore_errors=True)
         raise
@@ -664,20 +667,34 @@ def machine_defects(events: List[dict], cid: str, evidence_check=None) -> List[d
     return [{k: v for k, v in d.items() if not k.startswith("_")} for _, d in defects]
 
 
-def _rejudge(receipt: dict) -> Optional[str]:
-    """Re-derive the pre-fix verdict from the stored logs; a mismatch with the receipt voids it (r5 ruling 4)."""
-    prefix = receipt.get("prefix") or {}
-    run = prefix.get("run")
-    data = _log_bytes(run) if run else None
-    if run and data is None:
-        return "修复前产品运行的 judge 日志不见了或哈希不对"
-    result = _log_result(run) if data is not None else {}
-    verdict = prefix_verdict(prefix.get("setup"), run, result, receipt.get("case", ""),
-                             bool(receipt.get("current_setup_ok", True)),
-                             _log_text(prefix.get("setup")), data.decode("utf-8", "replace") if data else "")
-    if verdict["outcome"] != receipt.get("outcome"):
-        return f"按原始日志重新判定是 {verdict['outcome']}，和收据里的 {receipt.get('outcome')} 不一致"
-    return None
+# Every key of an inject receipt that states a conclusion (r12). Re-reading derives all of them from the
+# evidence and requires the stored values to be equal, key by key; no other conclusion key may appear.
+CONCLUSION_KEYS = ("outcome", "na_kind", "na_evidence", "construction.outcome", "prefix.construction.outcome")
+_CONCLUSION_NAMES = {"outcome", "na_kind", "na_evidence", "verdict"}
+
+
+def _field(receipt: dict, dotted: str):
+    value = receipt
+    for part in dotted.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def _stray_conclusions(value, path: str = "") -> List[str]:
+    """Conclusion-named keys outside CONCLUSION_KEYS, anywhere in the receipt."""
+    found: List[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            here = f"{path}.{key}" if path else str(key)
+            if key in _CONCLUSION_NAMES and here not in CONCLUSION_KEYS:
+                found.append(here)
+            found.extend(_stray_conclusions(item, here))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(_stray_conclusions(item, f"{path}[{index}]"))
+    return found
 
 
 def _reparsed(entry: dict) -> Optional[dict]:
@@ -690,101 +707,128 @@ def _reparsed(entry: dict) -> Optional[dict]:
     return result
 
 
-def _current_side_problems(receipt: dict, by_id: Dict[str, dict]) -> List[str]:
-    """Re-read the current-version evidence an injection relied on (r6 rulings 9, 10, 12)."""
+def _current_from_evidence(receipt: dict, by_id: Dict[str, dict]) -> Tuple[Optional[bool], bool, List[str]]:
+    """(the case passes on the current version — None when undecidable, its setup passed, evidence problems)."""
     case = receipt.get("case", "")
     if receipt.get("current_receipt"):
         reused = by_id.get(receipt["current_receipt"])
         if reused is None:
-            return ["引用的现行套件收据不见了"]
+            return None, False, ["引用的现行套件收据不见了"]
         problems = []
-        if reused.get("setup") and not _log_ok(reused["setup"]):
+        setup = reused.get("setup")
+        if setup and not _log_ok(setup):
             problems.append("引用的现行套件收据的 setup 日志不见了或哈希不对")
         again = _reparsed(reused)
         if again is None:
             problems.append("引用的现行套件收据的 judge 日志不见了或哈希不对")
-        elif case not in again["passed"] or evidence_problems(again, (reused.get("run") or {}).get("exit_code")):
-            problems.append("引用的现行套件收据按原始日志重新核对，这条用例没有干净地通过")
         if reused.get("outcome") != "ran" or not (reused.get("cleanup") or {}).get("ok") \
                 or any(f.get("blacklist") for f in reused.get("findings") or []):
             problems.append("引用的现行套件收据没跑通、清理失败或命中黑名单")
-        return problems
+        if problems:
+            return None, False, problems
+        clean = not evidence_problems(again, (reused.get("run") or {}).get("exit_code"))
+        return case in again["passed"] and clean, not setup or setup.get("exit_code") == 0, []
     current = receipt.get("current_run") or {}
     if not current:
-        return ["缺现行版本通过的证据"]
-    problems = []
-    if current.get("setup") and not _log_ok(current["setup"]):
-        problems.append("现行版本运行的 setup 日志不见了或哈希不对")
+        return None, False, ["缺现行版本的证据"]
+    setup = current.get("setup")
+    if setup and not _log_ok(setup):
+        return None, False, ["现行版本运行的 setup 日志不见了或哈希不对"]
+    setup_ok = not setup or setup.get("exit_code") == 0
+    if not setup_ok:
+        return None, False, []
     again = _reparsed(current)
     if again is None:
-        problems.append("现行版本运行的 judge 日志不见了或哈希不对")
-    else:
-        contradictions = run_problems(dict(current, result=again))
-        if contradictions or case not in again["passed"]:
-            problems.append("现行版本的定向运行按原始日志重新核对不成立：" + "；".join(contradictions or ["用例没通过"]))
-    if not (current.get("cleanup") or {}).get("ok"):
-        problems.append("现行版本运行的副本清理失败")
-    return problems
+        return None, setup_ok, ["现行版本运行的 judge 日志不见了或哈希不对"]
+    if run_problems(dict(current, result=again)) or _targeted_problem(again, case):
+        return None, setup_ok, []
+    return case in again["passed"], setup_ok, []
+
+
+def _manual_problems(receipt: dict) -> List[str]:
+    evidence = receipt.get("evidence") or {}
+    pointer = (evidence.get("path") or "") + (f"#{evidence['anchor']}" if evidence.get("anchor") else "")
+    if not (receipt.get("by") and receipt.get("na_reason")):
+        return ["手工标注的不适用缺 by 或 reason"]
+    if not evidence.get("path") or pointer_digest(Path("/"), pointer) != evidence.get("sha256"):
+        return ["手工标注的不适用依据不见了或内容变了"]
+    return []
+
+
+def derive_injection_conclusion(receipt: dict, by_id: Optional[Dict[str, dict]] = None) -> Tuple[dict, List[str]]:
+    """Every conclusion key (CONCLUSION_KEYS) derived from the receipt's evidence, and the evidence problems (r12).
+
+    Evidence: the manual mark (by, reason, `file#section`), the current-version evidence (a reused verify receipt
+    re-read in full, or the targeted run's logs), the tool's own apply log re-classified, and the pre-fix run's
+    setup and judge logs re-judged by `prefix_verdict`, with both cleanups. What the receipt claims is not used.
+    """
+    by_id = by_id or {}
+    derived: dict = dict.fromkeys(CONCLUSION_KEYS)
+    ran_keys = [key for key in ("current_receipt", "current_run", "prefix", "construction") if receipt.get(key)]
+    if any(receipt.get(key) is not None for key in ("by", "na_reason", "evidence")):  # a manual mark
+        problems = _manual_problems(receipt)
+        if ran_keys:
+            problems.append(f"手工标注的不适用不能带运行证据（{', '.join(ran_keys)}）")
+        derived.update(outcome="not-applicable", na_kind="manual")
+        return derived, problems
+    derived["outcome"] = "pending"
+    prefix = receipt.get("prefix")
+    if not (receipt.get("current_receipt") or receipt.get("current_run")):
+        return derived, ([f"没有现行版本的证据，却有 {', '.join(ran_keys)}"] if ran_keys else [])  # nothing ran
+    passes, setup_ok, problems = _current_from_evidence(receipt, by_id)
+    if problems or not passes:
+        if prefix or receipt.get("construction"):
+            problems = problems + ["现行版本这条用例没有干净地通过，却有修复前产品的构造或运行"]
+        return derived, problems
+    if not isinstance(prefix, dict):
+        return derived, ["现行版本通过了，却缺修复前产品的构造记录"]
+    construction = prefix.get("construction") or {}
+    log = construction.get("evidence_log")
+    if log:
+        kind, problem = apply_log_conclusion(log, receipt.get("id"))
+        problems = [problem] if problem else []
+        if prefix.get("run"):
+            problems.append("补丁没打上，却有修复前产品的运行")
+        if kind == "conflict":
+            derived.update({"outcome": "not-applicable", "na_kind": "tool", "na_evidence": log,
+                            "construction.outcome": "not-applicable", "prefix.construction.outcome": "not-applicable"})
+        else:
+            derived.update({"construction.outcome": "pending", "prefix.construction.outcome": "pending"})
+        return derived, problems
+    if not prefix.get("run"):  # construction stopped before a run, for a reason other than a failed patch
+        derived.update({"construction.outcome": "pending", "prefix.construction.outcome": "pending"})
+        return derived, []
+    problems = [f"修复前产品运行的 {part} 日志不见了或哈希不对" for part in ("setup", "run")
+                if prefix.get(part) and not _log_ok(prefix[part])]
+    if construction.get("method") == "switch" and not construction.get("product_readers"):
+        problems.append("缺开关影响产品行为的证据")
+    elif construction.get("method") != "switch" and not (construction.get("diff_stat") or "").strip():
+        problems.append("缺修复前产品与现行产品的差异证据")
+    if problems:
+        return derived, problems
+    verdict = prefix_verdict(prefix.get("setup"), prefix["run"], _log_result(prefix["run"]) or {}, receipt.get("case", ""),
+                             setup_ok, _log_text(prefix.get("setup")), _log_text(prefix["run"]))
+    cleanups = [part.get("cleanup") or {} for part in (receipt.get("current_run") or {}, prefix) if part]
+    outcome = verdict["outcome"]
+    if outcome == "blocked" and not all(c.get("ok") for c in cleanups):
+        outcome = "pending"  # a failed cleanup never proves anything
+    derived["outcome"] = outcome
+    return derived, []
 
 
 def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = None) -> List[str]:
-    """Re-read everything an injection receipt relies on; [] when it still holds.
+    """Why an inject receipt cannot be used; [] when it holds (r12).
 
-    Every conclusion is re-derived from the evidence and every field that states it must agree (r11):
-    * blocked / not-blocked: the current-version evidence (a reused verify receipt re-read in full, or the
-      targeted run's logs and cleanup), the pre-fix run's setup and judge logs, its cleanup and diff evidence,
-      the verdict re-derived from those logs; no construction outcome, `na_kind` or patch log may be set;
-    * the tool's not-applicable (only ever a patch conflict, r10): the current-version evidence, and the
-      tool's own `<receipt>-prefix.apply.log` (hash checked) re-classified as a patch that does not match;
-      `outcome`, `na_kind`, `construction.outcome` and the log the construction names must all agree;
-    * manual not-applicable: `by`, the reason and the `file#section` evidence, unchanged.
+    Whatever the receipt says (pending included), the conclusion is derived from the evidence
+    (`derive_injection_conclusion`); every key in CONCLUSION_KEYS must equal the derived value, and no other
+    conclusion-named key may appear anywhere in the receipt.
     """
-    by_id = by_id or {}
-    outcome = receipt.get("outcome")
-    if outcome == "not-applicable" and receipt.get("na_kind") == "manual":
-        evidence = receipt.get("evidence") or {}
-        pointer = (evidence.get("path") or "") + (f"#{evidence['anchor']}" if evidence.get("anchor") else "")
-        if not (receipt.get("by") and receipt.get("na_reason")):
-            return ["手工标注的不适用缺 by 或 reason"]
-        if not evidence.get("path") or pointer_digest(Path("/"), pointer) != evidence.get("sha256"):
-            return ["手工标注的不适用依据不见了或内容变了"]
-        return []
-    if outcome == "not-applicable" and receipt.get("na_kind") != "tool":
-        return ["不适用没有记依据"]
-    if outcome not in ("blocked", "not-blocked", "not-applicable"):
-        return []
-    problems = _current_side_problems(receipt, by_id)
-    construction = receipt.get("construction") or {}
-    evidence = receipt.get("na_evidence") or {}
-    if outcome == "not-applicable":  # the tool's only not-applicable: a patch conflict, re-derived from its log
-        if construction.get("outcome") != "not-applicable" or construction.get("evidence_log") != evidence:
-            problems.append("收据里表示结论的字段对不上（outcome、na_kind、construction.outcome、补丁日志）")
-        elif Path(evidence.get("log") or "").name != f"{receipt.get('id')}-prefix.apply.log":
-            problems.append("不适用的依据不是工具为这张收据写的补丁日志")
-        else:
-            problem = apply_log_problem(evidence)
-            if problem:
-                problems.append(problem)
-        return problems
-    if construction.get("outcome") is not None or receipt.get("na_kind") is not None or evidence:
-        problems.append("收据里表示结论的字段对不上：拦住或没拦住的收据不该带构造结论、不适用类别或补丁日志")
-    prefix = receipt.get("prefix") or {}
-    if not prefix.get("run"):
-        problems.append("缺修复前产品的运行记录")
-    for part in ("setup", "run"):
-        if prefix.get(part) and not _log_ok(prefix[part]):
-            problems.append(f"修复前产品运行的 {part} 日志不见了或哈希不对")
-    if not (prefix.get("cleanup") or {}).get("ok"):
-        problems.append("修复前产品运行的副本清理失败")
-    if construction.get("method") == "switch":
-        if not construction.get("product_readers"):
-            problems.append("缺开关影响产品行为的证据")
-    elif not (construction.get("diff_stat") or "").strip():
-        problems.append("缺修复前产品与现行产品的差异证据")
-    if not problems:
-        problem = _rejudge(receipt)
-        if problem:
-            problems.append(problem)
+    derived, problems = derive_injection_conclusion(receipt, by_id)
+    problems = list(problems)
+    for key in CONCLUSION_KEYS:
+        if _field(receipt, key) != derived[key]:
+            problems.append(f"收据的结论字段 {key} 是 {_field(receipt, key)!r}，按证据推出的是 {derived[key]!r}")
+    problems.extend(f"收据里有清单以外的结论字段 {path}" for path in _stray_conclusions(receipt))
     return problems
 
 
@@ -800,24 +844,34 @@ def manual_not_applicable(receipts: List[dict]) -> List[dict]:
              "valid": not inject_evidence_problems(r, {x.get("id"): x for x in receipts})} for r in latest.values()]
 
 
-def _inject_valid(receipt: dict, defect: dict, head: str, snapshot: str, key: str, env_fp: str,
-                  by_id: Optional[Dict[str, dict]] = None) -> bool:
+def _same_sample(receipt: dict, defect: dict, head: str, snapshot: str, key: str, env_fp: str) -> bool:
     return (receipt.get("kind") == "inject" and receipt.get("schema") == RECEIPT_SCHEMA
-            and not inject_evidence_problems(receipt, by_id)
             and receipt.get("defect") == defect["id"] and receipt.get("defect_sha256") == defect_digest(defect)
             and receipt.get("commit") == head and receipt.get("snapshot") == snapshot
             and receipt.get("judge_key") == key and env_fingerprint(receipt.get("environment") or {}) == env_fp)
 
 
 def _latest_inject(receipts: List[dict], defect: dict, head: str, snapshot: str, key: str,
-                   env_fp: str) -> Optional[dict]:
+                   env_fp: str) -> Optional[Tuple[dict, str]]:
+    """(receipt, outcome) of the injection that counts for this sample, or None.
+
+    A not-blocked result derived from intact evidence on this snapshot and defect content stays until either
+    changes (N15), even when the receipt itself was altered (r12: findings follow the evidence); otherwise the
+    newest receipt that passes the re-read counts.
+    """
     by_id = {r.get("id"): r for r in receipts}
-    matches = [r for r in receipts if _inject_valid(r, defect, head, snapshot, key, env_fp, by_id)]
-    # A not-blocked result on this snapshot and defect content stays until either changes (N15).
-    stuck = [r for r in matches if r.get("outcome") == "not-blocked"]
+    valid, stuck = [], []
+    for receipt in receipts:
+        if not _same_sample(receipt, defect, head, snapshot, key, env_fp):
+            continue
+        derived, problems = derive_injection_conclusion(receipt, by_id)
+        if not problems and derived["outcome"] == "not-blocked":
+            stuck.append(receipt)
+        if not inject_evidence_problems(receipt, by_id):
+            valid.append(receipt)
     if stuck:
-        return stuck[-1]
-    return matches[-1] if matches else None
+        return stuck[-1], "not-blocked"
+    return (valid[-1], valid[-1]["outcome"]) if valid else None
 
 
 def injection_sample(defects: List[dict], receipts: List[dict], head: str, snapshot: str, key: str,
@@ -826,7 +880,7 @@ def injection_sample(defects: List[dict], receipts: List[dict], head: str, snaps
     members, skipped = [], []
     for defect in defects:
         latest = _latest_inject(receipts, defect, head, snapshot, key, env_fp)
-        if latest and latest.get("outcome") == "not-applicable":
+        if latest and latest[1] == "not-applicable":
             skipped.append(defect)
             continue
         members.append(defect)
@@ -844,8 +898,8 @@ def injection_summary(root: Path, profile: Profile, cid: str, events: List[dict]
     by_id = {r.get("id"): r for r in receipts}
     rows = []
     for defect in members:
-        latest = _latest_inject(receipts, defect, head, snapshot, key, env_fp)
-        outcome = latest.get("outcome") if latest else "not-run"
+        found = _latest_inject(receipts, defect, head, snapshot, key, env_fp)
+        latest, outcome = found if found else (None, "not-run")
         if latest and outcome == "blocked" and latest.get("current_receipt"):
             current = by_id.get(latest["current_receipt"])
             if current is None or receipt_problems(root, profile, cid, current, snapshot=snapshot, head=head):
@@ -892,18 +946,27 @@ def _apply_patch(repo: Path, patch: bytes, reverse: bool) -> Optional[dict]:
     return None if code == 0 else {"command": args, "exit_code": code, "stderr": stderr.decode("utf-8", "replace")}
 
 
-def apply_log_problem(entry: Optional[dict]) -> Optional[str]:
-    """Re-derive "patch conflict" from the tool's own apply log (its JSON header line); None when it holds."""
+def apply_log_conclusion(entry: Optional[dict], receipt_id: Optional[str]) -> Tuple[str, Optional[str]]:
+    """("conflict" | "other", problem) from the tool's own apply log (r11, r12): it must be this receipt's
+    `<receipt>-prefix.apply.log`, its hash must match, its first line must be the JSON header the tool wrote
+    with the tool's own command line, and a conflict also needs the full patch after it."""
+    if not isinstance(entry, dict) or Path(entry.get("log") or "").name != f"{receipt_id}-prefix.apply.log":
+        return "other", "补丁日志不是工具为这张收据写的"
     data = _log_bytes(entry)
     if data is None:
-        return "补丁冲突的日志不见了或哈希不对"
+        return "other", "补丁日志不见了或哈希不对"
+    head, _, patch = data.partition(b"\n")
     try:
-        header = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+        header = json.loads(head.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
-        return "补丁日志不是工具写的格式"
-    if not isinstance(header, dict) or apply_failure_kind(header.get("exit_code"), str(header.get("stderr") or "")) != "conflict":
-        return "按补丁日志重新判定，git 报的不是补丁对不上"
-    return None
+        return "other", "补丁日志不是工具写的格式"
+    command = header.get("command") if isinstance(header, dict) else None
+    if command not in (list(APPLY_ARGS) + ["-"], list(APPLY_ARGS) + ["-R", "-"]):
+        return "other", "补丁日志里没有工具写的命令行"
+    kind = apply_failure_kind(header.get("exit_code"), str(header.get("stderr") or ""))
+    if kind == "conflict" and not (patch.startswith(b"diff --git ") and b"\n@@ " in patch):
+        return "other", "补丁日志里没有补丁全文"
+    return kind, None
 
 
 def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect: dict, log_stem: str = "") -> dict:
@@ -955,7 +1018,8 @@ def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect:
     if not paths:
         construction.update({"outcome": "pending", "reason": "修复里没有产品（非测试）路径，造不出修复前的产品"})
         return construction
-    patch = gitio.git(root, "diff", "--binary", "--no-renames", ref_a, ref_b, "--", *paths)
+    patch = gitio.copy_git(root, "diff", "--binary", "--no-renames", "--no-textconv", "--no-ext-diff", ref_a, ref_b,
+                           "--", *paths)
     failure = _apply_patch(copy.repo, patch, reverse=reverse)
     if failure is not None:
         log = receipts_dir(root) / f"{log_stem}.apply.log"
@@ -971,7 +1035,8 @@ def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect:
                                  "reason": f"撤回修复的补丁时 git 失败了，但不是补丁对不上（exit {failure['exit_code']}：{last}），"
                                            "工具不自动认定接口变化"})
         return construction
-    stat = gitio.text(copy.repo, "diff", "--stat", "HEAD", "--", *paths) or ""
+    stat = gitio.copy_git(copy.repo, "diff", "--stat", "--no-textconv", "--no-ext-diff", "HEAD", "--",
+                          *paths).decode("utf-8", "surrogateescape").strip()
     construction["diff_stat"] = stat
     if not stat.strip():
         construction.update({"outcome": "pending", "reason": "修复前的产品和现行产品在非测试路径上没有差异"})
@@ -1047,9 +1112,9 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     if not_applicable is not None and (evidence_sha is None or not (by or "").strip() or not not_applicable.strip()):
         raise AgentReadyError("手工标“不适用”必须带 --by（谁）、原因和 --evidence（能回读的证据文件，或 `文件#小节`）")
     if not_applicable is not None:
-        latest = _latest_inject(receipts, defect, head, snapshot, judge_key(judge), env_fp)
-        if latest is not None and latest.get("outcome") == "not-blocked":
-            raise AgentReadyError(f"{defect_id} 在当前快照上注入过而且没拦住（{latest['id']}），不能改标不适用；"
+        found = _latest_inject(receipts, defect, head, snapshot, judge_key(judge), env_fp)
+        if found is not None and found[1] == "not-blocked":
+            raise AgentReadyError(f"{defect_id} 在当前快照上注入过而且没拦住（{found[0]['id']}），不能改标不适用；"
                                   "快照或缺陷内容变了以后重新注入")
     started = time.monotonic()
     case = defect["regression"]
@@ -1081,8 +1146,8 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
             receipt.update({"outcome": "pending", "reason": "副本清理失败"})
     receipt["elapsed_s"] = round(time.monotonic() - started, 3)
     _store(root, receipt)
+    # Shown, not stored: its sample rows are conclusions about other receipts (r12).
     receipt["summary"] = injection_summary(root, profile, cid, events, load_receipts(root))
-    _store(root, receipt)
     return receipt
 
 

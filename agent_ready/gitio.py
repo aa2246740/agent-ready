@@ -56,17 +56,34 @@ def git(root: Path, *args: str, optional: bool = False, input_bytes: Optional[by
     return result.stdout
 
 
+# One isolated configuration for every git call that builds or changes a copy (r12): no system or global
+# config, no line-ending or whitespace rewriting, so the checked-out bytes are the object store's bytes.
+COPY_CONFIG = ("-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.safecrlf=false",
+               "-c", "apply.whitespace=nowarn", "-c", "core.attributesFile=/dev/null")
+# Written to a copy's `.git/info/attributes` (highest precedence): no EOL, filter or ident rewriting.
+COPY_ATTRIBUTES = "* -text -eol -ident -filter -working-tree-encoding\n"
+
+
 def run_isolated(root: Path, *args: str, input_bytes: Optional[bytes] = None) -> Tuple[int, bytes, bytes]:
-    """git with no system or global config (GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null), hooks and
-    fsmonitor off: (exit code, stdout, stderr). Nothing in the user's config can change the outcome."""
+    """git with no system or global config (GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null), COPY_CONFIG,
+    hooks and fsmonitor off: (exit code, stdout, stderr). Nothing in the user's config can change the outcome."""
     env = dict(git_env(), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
     try:
-        result = subprocess.run(["git", *_FORCED, "-C", str(root), *args], env=env, input=input_bytes,
+        result = subprocess.run(["git", *_FORCED, *COPY_CONFIG, "-C", str(root), *args], env=env, input=input_bytes,
                                 stdin=None if input_bytes is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     except OSError as exc:
         raise AgentReadyError("git is required") from exc
     return result.returncode, result.stdout, result.stderr
+
+
+def copy_git(root: Path, *args: str, input_bytes: Optional[bytes] = None) -> bytes:
+    """`run_isolated`, raising on failure: clone, checkout and diff of a copy and of the patch it gets."""
+    code, out, err = run_isolated(root, *args, input_bytes=input_bytes)
+    if code:
+        detail = err.decode("utf-8", "replace").strip().splitlines()
+        raise AgentReadyError(f"git {args[0]} failed" + (f": {detail[-1]}" if detail else ""))
+    return out
 
 
 def text(root: Path, *args: str, optional: bool = False) -> Optional[str]:
