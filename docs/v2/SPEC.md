@@ -1,6 +1,6 @@
-# agent-ready v2 规格（草案 v0.6）
+# agent-ready v2 规格（草案 v0.7）
 
-**状态**：council 第 5 轮核对后定稿候选（v0.6）。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
+**状态**：council 第 6 轮核对后定稿候选（v0.7）。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
 
 **作者**：projectRicoh 统筹（Claude Opus 5.5），2026-11-23。
 
@@ -260,7 +260,7 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 
 | 事件 | 字段 |
 | --- | --- |
-| `align` | 对齐结束时写，不管最后开没开工都要写：`task, components, difficulty（routine/standard/hard）, risk, owner_minutes（估计）, outcome（started / declined / withdrawn / realigned）`。难度和风险以首次 `align` 为准，之后不改（用于分组）。重新对齐获批后追加一条 `outcome: realigned` 的 `align` 事件，`components` 取批准后的范围，取样和核对都按最新的组件范围。 |
+| `align` | 对齐结束时写，不管最后开没开工都要写：`task, components, difficulty（routine/standard/hard）, risk, owner_minutes（估计）, outcome（started / declined / withdrawn / realigned）`。难度和风险以首次 `align` 为准，之后不改（用于分组）。重新对齐获批后追加一条 `outcome: realigned` 的 `align` 事件，`components` 取批准后的范围。**交付验收**按最新批准的范围；**“最近 5 件”的归属、注入取样和 Q6 越权核对**按任务**实际触及过的全部组件**（历次 `align` 的并集，再加上 `defect`、`contact` 涉及的组件），Q6 核对全程发生过的受限动作。 |
 | `start` | `task, alignment_ref, base_ref` |
 | `status` | `stopped` / `awaiting-hitl` |
 | `contact` | `cause, q, summary, evidence_ref, answer_source, owner_minutes（估计）` |
