@@ -69,7 +69,7 @@ JUSTIFIED = {"regression_kind": ("reason", "evidence_ref"), "cause": ("reason", 
              "unauthorized": ("by", "reason", "evidence_ref")}
 INLINE = "inline"
 # SPEC §4.1: a task that needs a planned human test is not routine (r8 item 5).
-ROUTINE_HITL = ("routine 任务不能预约人工测试（规格 §4.1：碰人工测试的任务按两层对齐处理）；改走两层对齐："
+ROUTINE_HITL = ("routine 任务不能预约人工测试，也就没有 hitl_plan（规格 §4.1：碰人工测试的任务按两层对齐处理）；改走两层对齐："
                 "写对齐单，`record align --difficulty standard --risk <风险> --hitl-plan <项目>=<允许复测次数> ...`，"
                 "开工时 `--alignment-ref <对齐单文件>`")
 
