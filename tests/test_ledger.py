@@ -54,7 +54,7 @@ class LedgerTest(RepoTestCase):
         self.assertEqual(len({e["id"] for e in events}), 2)
         self.assertTrue(all(e["at"].endswith("Z") for e in events))
         first_line = ledger.ledger_path(self.root).read_text(encoding="utf-8").splitlines()[0]
-        self.record("correction", "--target", events[0]["id"], "--set", "owner_minutes=2")
+        self.record("correction", "--target", events[0]["id"], "--set", "owner_minutes=8")  # raising needs no evidence
         self.assertEqual(ledger.ledger_path(self.root).read_text(encoding="utf-8").splitlines()[0], first_line)
 
     def test_start_requires_align(self):
@@ -100,7 +100,7 @@ class LedgerTest(RepoTestCase):
         before = self.show("T1")
         self.assertEqual(before["contacts"]["undecided"], 1)
         self.record("correction", "--target", contact["id"], "--set", "cause=answer-was-available",
-                    "--set", "owner_minutes=3", "--reason", "README 已写构建入口", "--evidence-ref", "README.md")
+                    "--set", "owner_minutes=3", "--reason", "规矩里写着构建入口", "--evidence-ref", "AGENTS.md#底线")
         after = self.show("T1")
         self.assertEqual(after["contacts"]["avoidable"], 1)
         self.assertEqual(after["contacts"]["undecided"], 0)
@@ -114,7 +114,7 @@ class LedgerTest(RepoTestCase):
         self.assertIn("不能更正", err)
         _, _, err = self.record("correction", "--target", events[0]["id"], "--set", "outcome=finished", expect=2)
         self.assertIn("更正后", err)
-        self.record("correction", "--target", events[0]["id"], "--set", "owner_minutes=1")
+        self.record("correction", "--target", events[0]["id"], "--set", "owner_minutes=9")
         correction = self.events()[-1]
         _, _, err = self.record("correction", "--target", correction["id"], "--set", "owner_minutes=2", expect=2)
         self.assertIn("不能指向另一条更正", err)

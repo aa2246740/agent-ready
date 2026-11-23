@@ -41,7 +41,9 @@ class StatusTestCase(RepoTestCase):
         self.write(path, ALIGNMENT.format(task=task, case=case, approved=approved))
         approvals = self.root / "records/approvals.md"
         previous = approvals.read_text(encoding="utf-8") if approvals.exists() else "# 批准记录\n"
-        approvals.write_text(previous + f"\n## {task}\n\n主人在会话里同意了 {task} 的对齐单。\n", encoding="utf-8")
+        # Since impl r4 the approval record must name the task and the approval time (P1-4).
+        approvals.write_text(previous + f"\n## {task}\n\n- {task} {approved} 主人在会话里同意了对齐单。\n",
+                             encoding="utf-8")
         self.record("align", "--task", task, "--components", components, "--difficulty", "standard",
                     "--risk", risk, "--owner-minutes", "5", "--outcome", "started", "--at", at)
         self.record("start", "--task", task, "--alignment-ref", path, "--base-ref", "HEAD",

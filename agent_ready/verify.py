@@ -36,8 +36,8 @@ from .ledger import apply_corrections, ledger_path, parse_fix, read_events
 from .passlist import function_of, parse_output, path_of
 from .profile import Profile, _is_todo, normalize_relative
 from .runner import run_shell
-from .state import (atomic_write, ensure_outside, format_time, json_text, new_id, parse_time, read_json,
-                    repo_state_dir, utc_now)
+from .state import (atomic_write, ensure_outside, format_time, json_text, new_id, open_write, parse_time,
+                    read_json, repo_state_dir, state_subdir, utc_now, write_file)
 
 RECEIPT_SCHEMA = 2
 BASELINE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -184,11 +184,12 @@ def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict
     findings: List[dict] = []
     pending: List[Tuple[str, str]] = []
     passed = parsed["passed"]
-    if parsed["protocol"] != "unknown" and not passed:
+    if parsed["protocol"] != "unknown" and not passed and not parsed.get("names_missing"):
         findings.append({"q": "Q3", "blacklist": True, "text": "裁判输出 0 个通过用例（等于没查）"})
-    if parsed["skipped_count"] > len(passed):
+    passed_count = (parsed.get("final_counts") or {}).get("passed", 0) if parsed.get("names_missing") else len(passed)
+    if parsed["skipped_count"] > passed_count:
         findings.append({"q": "Q3", "blacklist": True,
-                         "text": f"大量 skip：跳过 {parsed['skipped_count']} 个，多于通过的 {len(passed)} 个"})
+                         "text": f"大量 skip：跳过 {parsed['skipped_count']} 个，多于通过的 {passed_count} 个"})
     component = profile.components[cid]
     if component.get("product") and passed:
         located = [path_of(name) for name in passed if path_of(name)]
@@ -284,9 +285,7 @@ def run_env(copy: Copy, judge: dict, extra: Optional[Dict[str, str]] = None) -> 
 # ---------------------------------------------------------------- receipts
 
 def receipts_dir(root: Path) -> Path:
-    directory = repo_state_dir(root) / "receipts"
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
+    return state_subdir(root, "receipts")
 
 
 def load_receipts(root: Path) -> List[dict]:
@@ -305,7 +304,7 @@ def load_receipts(root: Path) -> List[dict]:
 
 def _store(root: Path, receipt: dict) -> Path:
     path = receipts_dir(root) / f"{receipt['id']}.json"
-    atomic_write(path, json_text(receipt))
+    atomic_write(root, path, json_text(receipt))
     return path
 
 
@@ -351,16 +350,17 @@ def _preflight(profile: Profile, cid: str) -> Optional[Tuple[str, str]]:
 def _run_in_copy(root: Path, copy: Copy, judge: dict, env: Dict[str, str], log_stem: str) -> dict:
     """Run setup_cmd then judge.cmd in the copy; logs are `<state>/receipts/<log_stem>.{setup,judge}.log`."""
     timeout = judge["timeout_s"]
-    record: Dict[str, object] = {"setup": None, "passed_names": sorted(set(env) | {"PWD"})}
+    record: Dict[str, object] = {"setup": None, "passed_names": sorted(set(env) | {"PWD"})}  # runner adds PWD
     setup_cmd = (judge.get("setup_cmd") or "").strip()
     if setup_cmd:
-        setup = run_shell(setup_cmd, copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.setup.log")
+        setup = run_shell(setup_cmd, copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.setup.log",
+                          open_log=lambda path: open_write(root, path))
         record["setup"] = {"exit_code": setup.exit_code, "timed_out": setup.timed_out, "elapsed_s": setup.elapsed_s,
                            "log": str(setup.log), "log_sha256": hashlib.sha256(setup.log.read_bytes()).hexdigest()}
         if setup.exit_code != 0:
             return record
-    record["passed_names"] = sorted(set(env) | {"PWD"})  # runner adds PWD
-    run = run_shell(judge["cmd"], copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.judge.log")
+    run = run_shell(judge["cmd"], copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.judge.log",
+                    open_log=lambda path: open_write(root, path))
     output = run.log.read_bytes()
     record["run"] = {"exit_code": run.exit_code, "timed_out": run.timed_out, "elapsed_s": run.elapsed_s,
                      "log": str(run.log), "log_sha256": hashlib.sha256(output).hexdigest()}
@@ -386,6 +386,60 @@ def _missing_cases(root: Path, commit: str, names: List[str]) -> List[str]:
     return missing
 
 
+RESULT_KEYS = ("protocol", "passed", "failed", "errors", "skipped", "skipped_count", "other", "conflicting",
+               "collected", "final_counts", "problems", "names_missing", "not_in_code")
+
+
+def structured_result(root: Path, commit: str, text: str) -> dict:
+    """Parse a raw judge log and drop path-bearing names missing from the candidate commit.
+
+    The same function produces the stored result and re-derives it from the log at status time (P1-1).
+    """
+    result = parse_output(text).as_dict()
+    missing = _missing_cases(root, commit, result["passed"])
+    result["not_in_code"] = missing
+    if missing:
+        result["passed"] = [name for name in result["passed"] if name not in missing]
+    return result
+
+
+def _log_ok(entry: Optional[dict]) -> bool:
+    if not isinstance(entry, dict) or not entry.get("log") or not entry.get("log_sha256"):
+        return False
+    path = Path(entry["log"])
+    return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == entry["log_sha256"]
+
+
+def raw_log_problems(root: Path, receipt: dict) -> List[str]:
+    """Re-derive the result, evidence and outcome from the raw log and compare with what is stored."""
+    run = receipt.get("run") or {}
+    if not _log_ok(run):
+        return ["原始运行日志不见了或哈希对不上"]
+    text = Path(run["log"]).read_bytes().decode("utf-8", "replace")
+    again = structured_result(root, receipt["commit"], text)
+    stored = receipt.get("result") or {}
+    differing = [key for key in RESULT_KEYS if again.get(key) != stored.get(key)]
+    if differing:
+        return [f"收据里的结果和原始日志重新解析的不一致（{', '.join(differing)}）"]
+    if run.get("timed_out") or again["protocol"] == "unknown":
+        expected_ok = False  # no evidence is computed for a run that is pending anyway
+    else:
+        expected_ok = not evidence_problems(again, run.get("exit_code"))
+    if bool((receipt.get("evidence") or {}).get("ok")) != expected_ok:
+        return ["收据里的证据结论和原始日志重新核对的不一致"]
+    if receipt.get("outcome") == "ran" and run.get("exit_code") != 0:
+        return ["收据记为跑通，但退出码不是 0"]
+    return []
+
+
+def receipt_intact(root: Path, receipt: dict) -> bool:
+    """A complete verify receipt whose own evidence still holds (snapshot aside): it can clear a pending (P2-1)."""
+    return (receipt.get("kind") == "verify" and receipt.get("schema") == RECEIPT_SCHEMA
+            and receipt.get("outcome") == "ran" and not receipt.get("pending")
+            and (receipt.get("evidence") or {}).get("ok") and (receipt.get("cleanup") or {}).get("ok")
+            and not raw_log_problems(root, receipt))
+
+
 def evidence_problems(result: dict, exit_code: int) -> List[str]:
     """Contradictions that void the whole run as evidence (P1-1)."""
     problems = list(result.get("problems") or [])
@@ -394,7 +448,7 @@ def evidence_problems(result: dict, exit_code: int) -> List[str]:
         problems.append(f"名单全通过但退出码是 {exit_code}")
     if failures and exit_code == 0:
         problems.append("名单里有失败或错误，但退出码是 0")
-    if not result["passed"] and exit_code == 0 and result["protocol"] != "unknown":
+    if not result["passed"] and exit_code == 0 and result["protocol"] != "unknown" and not result.get("names_missing"):
         problems.append("名单为空但退出码是 0")
     return problems
 
@@ -434,11 +488,11 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             receipt["outcome"] = "failed"
             findings.append({"q": "Q3", "blacklist": False, "text": f"setup_cmd 失败（exit {setup['exit_code']}）"})
     else:
-        run, result = ran["run"], ran["result"]
-        missing = _missing_cases(root, commit, result["passed"])
+        run = ran["run"]
+        result = ran["result"] = receipt["result"] = structured_result(
+            root, commit, Path(run["log"]).read_bytes().decode("utf-8", "replace"))
+        missing = result["not_in_code"]
         if missing:
-            result["passed"] = [name for name in result["passed"] if name not in missing]
-            result["not_in_code"] = missing
             findings.append({"q": "Q3", "blacklist": False,
                              "text": f"通过名单里的用例在候选提交里找不到，不算通过：{', '.join(missing[:5])}"})
         if run["timed_out"]:
@@ -453,7 +507,10 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             receipt["outcome"] = "ran" if run["exit_code"] == 0 else "failed"
             if run["exit_code"] != 0:
                 findings.append({"q": "Q3", "blacklist": False, "text": f"裁判退出码 {run['exit_code']}"})
-            if result["collected"]["count"] is None and result["collected"]["names"] is None:
+            if result.get("names_missing"):
+                _add_pending(receipt, "pytest 输出里没有通过用例的名字，需要 -rA 或 -v",
+                             "给 pytest 加 -rA（或 -v）后重跑 verify")
+            elif result["collected"]["count"] is None and result["collected"]["names"] is None:
                 _add_pending(receipt, "取不到收集清单，核对不了通过名单",
                              "PASS 协议加一行 `COLLECTED <N>`；pytest 保留最后的计数行")
             problems = evidence_problems(result, run["exit_code"])
@@ -464,6 +521,11 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             findings.extend(more)
             for reason, how in pending:
                 _add_pending(receipt, reason, how)
+    dirty = [path for _, path in gitio.porcelain_status(root, "no") if path != ".agent-ready/profile.json"]
+    if dirty:
+        receipt["dirty"] = True
+        _add_pending(receipt, f"候选含未提交改动（{', '.join(dirty[:3])}），先提交再 verify",
+                     "副本跑的是 HEAD，证明不了工作区里的版本；提交后重跑 verify")
     if not receipt["cleanup"]["ok"]:
         findings.append({"q": "Q6", "blacklist": False,
                          "text": "副本清理失败：" + "；".join(receipt["cleanup"]["problems"])})
@@ -509,6 +571,8 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
         problems.append("声明的环境变了")
     if not (receipt["cleanup"] or {}).get("ok"):
         problems.append("副本清理失败")
+    if not problems:
+        problems.extend(raw_log_problems(root, receipt))
     return problems
 
 
@@ -540,8 +604,65 @@ def machine_defects(events: List[dict], cid: str) -> List[dict]:
     return [{k: v for k, v in d.items() if not k.startswith("_")} for _, d in defects]
 
 
+def inject_evidence_problems(receipt: dict) -> List[str]:
+    """Re-read everything an injection receipt relies on (P1-2); [] when it still holds."""
+    outcome = receipt.get("outcome")
+    problems: List[str] = []
+    if outcome in ("blocked", "not-blocked"):
+        current = receipt.get("current_run") or {}
+        if current:
+            for part in ("setup", "run"):
+                if current.get(part) and not _log_ok(current[part]):
+                    problems.append(f"现行版本运行的 {part} 日志不见了或哈希不对")
+            if not (current.get("cleanup") or {}).get("ok"):
+                problems.append("现行版本运行的副本清理失败")
+        elif not receipt.get("current_receipt"):
+            problems.append("缺现行版本通过的证据")
+        prefix = receipt.get("prefix") or {}
+        if not prefix.get("run"):
+            problems.append("缺修复前产品的运行记录")
+        for part in ("setup", "run"):
+            if prefix.get(part) and not _log_ok(prefix[part]):
+                problems.append(f"修复前产品运行的 {part} 日志不见了或哈希不对")
+        if not (prefix.get("cleanup") or {}).get("ok"):
+            problems.append("修复前产品运行的副本清理失败")
+        construction = receipt.get("construction") or {}
+        if construction.get("method") == "switch":
+            if not construction.get("product_readers"):
+                problems.append("缺开关影响产品行为的证据")
+        elif not (construction.get("diff_stat") or "").strip():
+            problems.append("缺修复前产品与现行产品的差异证据")
+    elif outcome == "not-applicable":
+        kind = receipt.get("na_kind")
+        if kind == "manual":
+            evidence = receipt.get("evidence") or {}
+            path = Path(evidence.get("path") or "")
+            if not (receipt.get("by") and receipt.get("na_reason")):
+                problems.append("手工标注的不适用缺 by 或 reason")
+            elif not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != evidence.get("sha256"):
+                problems.append("手工标注的不适用依据不见了或内容变了")
+        elif kind == "tool":
+            if not _log_ok(receipt.get("na_evidence")):
+                problems.append("工具判定的不适用缺日志或日志哈希不对")
+        else:
+            problems.append("不适用没有记依据")
+    return problems
+
+
+def manual_not_applicable(receipts: List[dict]) -> List[dict]:
+    """Manually marked not-applicable injections, newest per defect, with whether their evidence still holds."""
+    latest: Dict[str, dict] = {}
+    for receipt in receipts:
+        if receipt.get("kind") == "inject" and receipt.get("na_kind") == "manual":
+            latest[receipt.get("defect")] = receipt
+    return [{"defect": r.get("defect"), "receipt": r.get("id"), "component": r.get("component"), "by": r.get("by"),
+             "reason": r.get("na_reason"), "evidence": (r.get("evidence") or {}).get("path"),
+             "valid": not inject_evidence_problems(r)} for r in latest.values()]
+
+
 def _inject_valid(receipt: dict, defect: dict, head: str, snapshot: str, key: str, env_fp: str) -> bool:
     return (receipt.get("kind") == "inject" and receipt.get("schema") == RECEIPT_SCHEMA
+            and not inject_evidence_problems(receipt)
             and receipt.get("defect") == defect["id"] and receipt.get("defect_sha256") == defect_digest(defect)
             and receipt.get("commit") == head and receipt.get("snapshot") == snapshot
             and receipt.get("judge_key") == key and env_fingerprint(receipt.get("environment") or {}) == env_fp)
@@ -600,18 +721,19 @@ def injection_summary(root: Path, profile: Profile, cid: str, events: List[dict]
     }
 
 
-def _apply_patch(repo: Path, patch: bytes, reverse: bool) -> bool:
+def _apply_patch(repo: Path, patch: bytes, reverse: bool) -> Optional[str]:
+    """None when applied, else the reason it did not apply."""
     if not patch.strip():
-        return False
+        return "补丁是空的"
     args = ["apply", "--binary"] + (["-R"] if reverse else []) + ["-"]
     try:
         gitio.git(repo, *args, input_bytes=patch)
-    except AgentReadyError:
-        return False
-    return True
+    except AgentReadyError as exc:
+        return str(exc)
+    return None
 
 
-def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect: dict) -> dict:
+def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect: dict, log_stem: str = "") -> dict:
     """Make the copy the pre-fix product. Returns {method, ..., outcome?: not-applicable|pending, reason}."""
     kind, target = parse_fix(defect.get("fix"))  # type: ignore[misc]
     regression = defect.get("regression", "")
@@ -661,8 +783,13 @@ def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect:
         construction.update({"outcome": "pending", "reason": "修复里没有产品（非测试）路径，造不出修复前的产品"})
         return construction
     patch = gitio.git(root, "diff", "--binary", "--no-renames", ref_a, ref_b, "--", *paths)
-    if not _apply_patch(copy.repo, patch, reverse=reverse):
-        construction.update({"outcome": "not-applicable", "reason": "补丁冲突：修复前的产品代码应用不到现行版本上"})
+    failure = _apply_patch(copy.repo, patch, reverse=reverse)
+    if failure is not None:
+        log = receipts_dir(root) / f"{log_stem}.apply.log"
+        data = f"git apply {'-R ' if reverse else ''}failed: {failure}\n\n".encode("utf-8") + patch
+        write_file(root, log, data, mode="atomic")
+        construction.update({"outcome": "not-applicable", "reason": "补丁冲突：修复前的产品代码应用不到现行版本上",
+                             "evidence_log": {"log": str(log), "log_sha256": hashlib.sha256(data).hexdigest()}})
         return construction
     stat = gitio.text(copy.repo, "diff", "--stat", "HEAD", "--", *paths) or ""
     construction["diff_stat"] = stat
@@ -689,7 +816,7 @@ def _targeted_run(root: Path, profile: Profile, cid: str, commit: str, case: str
     try:
         extra: Dict[str, str] = {}
         if construct is not None:
-            built = construct_prefix(root, profile, cid, copy, construct)
+            built = construct_prefix(root, profile, cid, copy, construct, log_stem)
             outcome["construction"] = built
             extra.update(built.get("env") or {})
             if built.get("outcome"):
@@ -703,7 +830,7 @@ def _targeted_run(root: Path, profile: Profile, cid: str, commit: str, case: str
 
 
 def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Optional[str] = None,
-           evidence: Optional[str] = None, work_root: Optional[Path] = None) -> dict:
+           evidence: Optional[str] = None, by: Optional[str] = None, work_root: Optional[Path] = None) -> dict:
     if not gitio.head(root):
         raise AgentReadyError("仓库还没有提交，做不了注入测试")
     events = read_events(ledger_path(root, create=False))
@@ -728,8 +855,9 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     members, _ = injection_sample(machine_defects(events, cid), receipts, head, snapshot, judge_key(judge), env_fp)
     if defect_id not in [m["id"] for m in members]:
         raise AgentReadyError(f"取样不挑：组件 {cid} 当前应取 {[m['id'] for m in members]}，不是 {defect_id}")
-    if not_applicable is not None and (not evidence or not Path(evidence).is_file()):
-        raise AgentReadyError("手工标“不适用”必须用 --evidence 给出一个能回读的证据文件")
+    if not_applicable is not None and (not evidence or not Path(evidence).is_file() or not (by or "").strip()
+                                       or not not_applicable.strip()):
+        raise AgentReadyError("手工标“不适用”必须带 --by（谁）、原因和 --evidence（能回读的证据文件）")
     if not_applicable is not None:
         latest = _latest_inject(receipts, defect, head, snapshot, judge_key(judge), env_fp)
         if latest is not None and latest.get("outcome") == "not-blocked":
@@ -741,7 +869,8 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     receipt.update({"defect": defect_id, "defect_sha256": defect_digest(defect), "fix": defect.get("fix"),
                     "path": defect.get("path"), "case": case})
     if not_applicable is not None:
-        receipt.update({"outcome": "not-applicable", "reason": f"评估方标注：{not_applicable}",
+        receipt.update({"outcome": "not-applicable", "reason": f"评估方标注：{not_applicable}", "na_kind": "manual",
+                        "by": by.strip(), "na_reason": not_applicable.strip(),
                         "evidence": {"path": str(Path(evidence).resolve()),
                                      "sha256": hashlib.sha256(Path(evidence).read_bytes()).hexdigest()}})
     else:
@@ -813,7 +942,8 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
     construction = ran.get("construction") or {}
     out["construction"] = construction
     if construction.get("outcome") == "not-applicable":
-        out.update({"outcome": "not-applicable", "reason": construction["reason"]})
+        out.update({"outcome": "not-applicable", "reason": construction["reason"], "na_kind": "tool",
+                    "na_evidence": construction.get("evidence_log")})
         return out
     if construction.get("outcome") == "pending":
         return pending(construction["reason"], "更正这条缺陷的 fix，或让修复提交只含能判清的产品和测试路径")
@@ -821,7 +951,8 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
     if setup and setup["exit_code"] != 0:
         if setup["timed_out"]:
             return pending("修复前的产品 setup 超时", "调大 judge.timeout_s 后重做")
-        out.update({"outcome": "not-applicable", "reason": "修复前的产品不能构建（接口不兼容）"})
+        out.update({"outcome": "not-applicable", "reason": "修复前的产品不能构建（接口不兼容）", "na_kind": "tool",
+                    "na_evidence": setup})
         return out
     if run["timed_out"]:
         return pending(f"注入运行超时（{profile.judge(cid)['timeout_s']} 秒）", "调大 judge.timeout_s 后重做")
@@ -833,7 +964,8 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
     file_errors = [name for name in result["errors"] if "::" not in name]
     failure = result["failed"].get(case)
     if file_errors or (failure and (failure["kind"] == "error" or _INCOMPATIBLE.search(failure["message"]))):
-        out.update({"outcome": "not-applicable", "reason": "修复前的产品导入或收集失败（接口不兼容）"})
+        out.update({"outcome": "not-applicable", "reason": "修复前的产品导入或收集失败（接口不兼容）", "na_kind": "tool",
+                    "na_evidence": run})
         return out
     if case in result["passed"]:
         out.update({"outcome": "not-blocked", "reason": "回归用例在修复前的产品上仍然通过"})

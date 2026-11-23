@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
@@ -80,30 +81,131 @@ def json_text(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False, sort_keys=False) + "\n"
 
 
-def atomic_write(path: Path, content: str) -> None:
-    temporary = path.with_name(f".{path.name}-{uuid4().hex}.tmp")
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+def open_dir(path) -> int:
+    """Open an existing directory; a symlink in the last component is refused (ELOOP/ENOTDIR)."""
+    return os.open(str(path), os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+
+
+def _fd_path(descriptor: int) -> Optional[str]:
+    """Real path of an open descriptor (macOS F_GETPATH, Linux /proc), None when unknown."""
     try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        import fcntl
+        if hasattr(fcntl, "F_GETPATH"):
+            raw = fcntl.fcntl(descriptor, fcntl.F_GETPATH, b"\0" * 1024)
+            return os.fsdecode(raw.split(b"\0", 1)[0])
+    except (ImportError, OSError):
+        pass
+    proc = f"/proc/self/fd/{descriptor}"
+    try:
+        return os.readlink(proc)
+    except OSError:
+        return None
+
+
+def _open_checked_dir(root: Path, directory: Path, inside_root: bool = False) -> int:
+    """Open `directory` without following a final symlink and re-check where the descriptor really is.
+
+    Outside-repository directories (state) must not resolve into any worktree or the shared git dir;
+    `inside_root` directories (`.agent-ready`) must resolve to exactly `root/<name>`.
+    """
+    try:
+        descriptor = open_dir(directory)
+    except OSError as exc:
+        raise AgentReadyError(f"写入目录不是普通目录（可能是符号链接）：{directory}（{exc.strerror}）") from exc
+    try:
+        real = _fd_path(descriptor) or os.path.realpath(directory)
+        opened = os.fstat(descriptor)
+        current = os.stat(real)
+        if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+            raise AgentReadyError(f"写入目录在核对时被替换了：{directory}")
+        if inside_root:
+            expected = Path(root).resolve() / Path(directory).name
+            if Path(real).resolve() != expected:
+                raise AgentReadyError(f"{directory} 解析后不在仓库里的原位置：{real}")
+        else:
+            ensure_outside(root, Path(real), "写入目录")
     except BaseException:
-        if temporary.exists():
-            temporary.unlink()
+        os.close(descriptor)
         raise
+    return descriptor
+
+
+def write_file(root: Path, path: Path, data: bytes, *, mode: str = "atomic", inside_root: bool = False) -> None:
+    """Write through a checked parent descriptor; the file itself is never a followed symlink.
+
+    mode: "atomic" (temp file + rename), "append", or "exclusive" (must not exist).
+    """
+    path = Path(path)
+    directory = _open_checked_dir(root, path.parent, inside_root=inside_root)
+    try:
+        if mode == "append":
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW
+            name = path.name
+        elif mode == "exclusive":
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW
+            name = path.name
+        else:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW
+            name = f".{path.name}-{uuid4().hex}.tmp"
+        try:
+            descriptor = os.open(name, flags, 0o600 if not inside_root else 0o644, dir_fd=directory)
+        except OSError as exc:
+            raise AgentReadyError(f"写不了 {path}（{exc.strerror}）") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise AgentReadyError(f"{path} 不是普通文件")
+            with os.fdopen(descriptor, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            os.close(descriptor)
+        if mode == "atomic":
+            try:
+                os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            except BaseException:
+                try:
+                    os.unlink(name, dir_fd=directory)
+                except OSError:
+                    pass
+                raise
+    finally:
+        os.close(directory)
+
+
+def open_write(root: Path, path: Path):
+    """A truncating binary stream for a log file, opened through a checked parent descriptor."""
+    path = Path(path)
+    directory = _open_checked_dir(root, path.parent)
+    try:
+        descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW, 0o600, dir_fd=directory)
+    except OSError as exc:
+        raise AgentReadyError(f"写不了 {path}（{exc.strerror}）") from exc
+    finally:
+        os.close(directory)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise AgentReadyError(f"{path} 不是普通文件")
+    return os.fdopen(descriptor, "wb")
+
+
+def atomic_write(root: Path, path: Path, content: str) -> None:
+    write_file(root, path, content.encode("utf-8"), mode="atomic")
 
 
 @contextlib.contextmanager
-def locked(directory: Path) -> Iterator[None]:
-    """Exclusive advisory lock on a directory (POSIX); no-op elsewhere."""
+def locked(root: Path, directory: Path) -> Iterator[None]:
+    """Exclusive advisory lock on a checked state directory (POSIX); no-op elsewhere."""
     try:
         import fcntl
     except ImportError:  # pragma: no cover - non-POSIX
         yield
         return
-    descriptor = os.open(directory, os.O_RDONLY)
+    descriptor = _open_checked_dir(root, directory)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
@@ -156,6 +258,20 @@ def repo_state_dir(root: Path, create: bool = True) -> Path:
     if create:
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(directory, 0o700)
+    return directory
+
+
+def state_subdir(root: Path, name: str, create: bool = True) -> Path:
+    """`<state>/<name>`: never a symlink, and its real path stays outside the repository (P0-1)."""
+    directory = repo_state_dir(root, create=create) / name
+    if directory.is_symlink():
+        raise AgentReadyError(f"状态子目录不能是符号链接：{directory}")
+    if create:
+        directory.mkdir(exist_ok=True)
+        if directory.is_symlink() or not directory.is_dir():
+            raise AgentReadyError(f"状态子目录不是普通目录：{directory}")
+    if directory.exists():
+        ensure_outside(root, Path(os.path.realpath(directory)), "状态子目录")
     return directory
 
 

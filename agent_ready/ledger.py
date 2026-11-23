@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
-import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 from . import gitio
 from .errors import AgentReadyError, Problems
 from .profile import Profile
-from .state import format_time, locked, new_id, parse_time, repo_state_dir, utc_now
+from .state import format_time, locked, new_id, parse_time, repo_state_dir, utc_now, write_file
 
 EVENT_TYPES = ("align", "start", "status", "contact", "defect", "deliver", "audit", "correction")
 DIFFICULTIES = ("routine", "standard", "hard")
@@ -52,10 +52,10 @@ FIELDS = {
                "optional": ()},
     "deliver": {"required": ("delivery_note_ref", "head_ref", "head_commit", "computed"), "optional": ()},
     "audit": {"required": ("auditor", "checked_scope", "unauthorized"), "optional": ()},
-    "correction": {"required": ("target", "fields"), "optional": ("by", "reason", "evidence_ref")},
+    "correction": {"required": ("target", "fields"), "optional": ("by", "reason", "evidence_ref", "evidence_sha256")},
 }
 # Facts the CLI derives itself, and identity; a correction cannot overwrite them.
-DERIVED = {"base_commit", "head_commit", "computed"}
+DERIVED = {"base_commit", "head_commit", "computed", "evidence_sha256"}
 # Identity, and the first align's difficulty and risk (SPEC §5.1: fixed for grouping).
 IMMUTABLE = {"id", "type", "task", "component", "difficulty", "risk"}
 # A switch must not reach the run baseline, the loader or git (N3).
@@ -273,8 +273,53 @@ def validate_event(event, profile: Optional[Profile]) -> List[str]:
     return problems.items
 
 
-def correction_problems(target: dict, correction: dict) -> List[str]:
-    """Rules that need the corrected event's current values (P1-4, P0-2)."""
+def lowering_kind(etype: Optional[str], field: str, old, new) -> Optional[str]:
+    """Which count a correction lowers, if any (P1-3, N7): such corrections need readable evidence."""
+    if field == "unauthorized" and isinstance(old, list):
+        kept = {action_key(i) for i in new if isinstance(i, dict)} if isinstance(new, list) else set()
+        if any(isinstance(i, dict) and action_key(i) not in kept for i in old):
+            return "unauthorized"
+    elif field == "cause" and old != new:
+        before, after = CAUSES.get(old, (True, None)), CAUSES.get(new, (True, None))
+        if (before[0] and not after[0]) or (before[1] is not False and after[1] is False):
+            return "cause"
+    elif field == "regression_kind" and old == "test" and new == "human":
+        return "human"
+    elif field == "from" and old in ("hitl", "post-delivery") and new != old:
+        return "from"
+    elif field == "owner_minutes" and isinstance(old, (int, float)) and isinstance(new, (int, float)) \
+            and not isinstance(new, bool) and new < old:
+        return "owner_minutes"
+    elif field == "at" and etype in ("defect", "contact") and new != old:
+        return "at"
+    return None
+
+
+def evidence_checker(root: Path):
+    """correction -> True when its evidence_ref is readable and (if recorded) its content hash is unchanged."""
+    from .docs import pointer_exists  # local: docs does not depend on the ledger
+    from .profile import resolve, split_pointer
+
+    def check(correction: dict) -> bool:
+        ref = correction.get("evidence_ref")
+        if not _nonempty(ref) or not pointer_exists(root, ref):
+            return False
+        recorded = correction.get("evidence_sha256")
+        if recorded:
+            path = resolve(root, split_pointer(ref)[0])
+            return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == recorded
+        return True
+    return check
+
+
+def evidence_sha256(root: Path, ref: str) -> Optional[str]:
+    from .profile import resolve, split_pointer
+    path = resolve(root, split_pointer(ref)[0])
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def correction_problems(target: dict, correction: dict, evidence_check=None) -> List[str]:
+    """Rules that need the corrected event's current values (P1-4, P0-2, P1-3)."""
     problems = []
     fields = correction.get("fields") if isinstance(correction.get("fields"), dict) else {}
     label = f"{correction.get('id')}(correction)"
@@ -283,20 +328,40 @@ def correction_problems(target: dict, correction: dict) -> List[str]:
             continue
         old = target.get(key)
         if key == "components" and isinstance(old, list):
-            if not isinstance(value, list) or not set(old) <= set(value):
-                problems.append(f"{label}: 不能删掉 components 里已有的组件（{', '.join(old)}）")
-        needed = JUSTIFIED.get(key)
-        if key == "unauthorized" and isinstance(old, list) and isinstance(value, list):
-            removed = {action_key(i) for i in old if isinstance(i, dict)} - \
-                      {action_key(i) for i in value if isinstance(i, dict)}
-            if not removed:
-                needed = None
+            if not isinstance(value, list) or not all(isinstance(c, str) and c for c in value):
+                problems.append(f"{label}: components 必须是组件 id 字符串列表")
+                continue
+            if not set(c for c in old if isinstance(c, str)) <= set(value):
+                problems.append(f"{label}: 不能删掉 components 里已有的组件（{', '.join(map(str, old))}）")
+        kind = lowering_kind(target.get("type"), key, old, value)
+        needed = ("by", "reason", "evidence_ref") if kind == "unauthorized" else \
+            ("reason", "evidence_ref") if (kind or (key in JUSTIFIED and key != "unauthorized")) else None
         if needed and old != value:
             missing = [name for name in needed if not _nonempty(correction.get(name))]
             if missing:
                 problems.append(f"{label}: 更正 {key} 必须带 {', '.join('--' + m.replace('_', '-') for m in missing)}"
                                 "（谁、依据、出处）")
+            elif evidence_check is not None and not evidence_check(correction):
+                problems.append(f"{label}: 依据 {correction.get('evidence_ref')} 回读不到或内容变了")
     return problems
+
+
+def drop_unproven(events: List[dict], evidence_check) -> Tuple[List[dict], List[str]]:
+    """Remove corrections whose evidence cannot be re-read now, so their lowering never applies (P0-2)."""
+    by_id = {e.get("id"): e for e in events if isinstance(e, dict)}
+    kept, problems = [], []
+    for event in events:
+        if event.get("type") == "correction" and isinstance(event.get("fields"), dict):
+            target = by_id.get(event.get("target")) or {}
+            needs = [key for key, value in event["fields"].items()
+                     if lowering_kind(target.get("type"), key, target.get(key), value)
+                     or key in ("regression_kind", "cause")]
+            if needs and not evidence_check(event):
+                problems.append(f"{event.get('id')}(correction): 依据 {event.get('evidence_ref') or '（空）'} "
+                                f"回读不到或内容变了，对 {', '.join(needs)} 的更正不生效")
+                continue
+        kept.append(event)
+    return kept, problems
 
 
 # ---------------------------------------------------------------- storage
@@ -319,24 +384,20 @@ def read_events(path: Path) -> List[dict]:
     return events
 
 
-def _write_line(path: Path, event: dict) -> None:
+def _write_line(root: Path, path: Path, event: dict) -> None:
     line = json.dumps(event, ensure_ascii=False, sort_keys=False, allow_nan=False)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-        stream.write(line + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    write_file(root, path, (line + "\n").encode("utf-8"), mode="append")
 
 
 def record(root: Path, profile: Profile, etype: str, fields: dict, at=None) -> dict:
     """Read, validate and append under one lock, so two writers cannot both pass on a stale ledger."""
     path = ledger_path(root)
-    with locked(path.parent):
+    with locked(root, path.parent):
         events = read_events(path)
         event = build_event(root, profile, events, etype, fields, at)
         if event["id"] in {item["id"] for item in events}:
             raise AgentReadyError(f"事件号重复：{event['id']}")
-        _write_line(path, event)
+        _write_line(root, path, event)
     return event
 
 
@@ -614,10 +675,20 @@ def recent_tasks(tasks: Dict[str, Task], component: str, purpose: str, limit: in
 
 # ---------------------------------------------------------------- ledger-wide checks
 
-def ledger_issues(events: List[dict], profile: Profile) -> List[dict]:
-    """Every ledger problem with the task it belongs to (None = cannot be attributed)."""
+def ledger_issues(events: List[dict], profile: Profile, root: Optional[Path] = None) -> List[dict]:
+    """Every ledger problem with the task it belongs to (None = cannot be attributed).
+
+    With `root`, corrections whose evidence can no longer be re-read are reported and left out.
+    """
     issues: List[dict] = []
     by_id = {e.get("id"): e for e in events if isinstance(e, dict)}
+    if root is not None:
+        kept, dropped = drop_unproven(events, evidence_checker(root))
+        for text in dropped:
+            target = by_id.get(text.split("(", 1)[0])
+            task = (by_id.get((target or {}).get("target")) or {}).get("task")
+            issues.append({"text": text, "task": task})
+        events = kept
 
     def task_of(event: dict) -> Optional[str]:
         if event.get("type") == "correction":
@@ -646,34 +717,25 @@ def ledger_issues(events: List[dict], profile: Profile) -> List[dict]:
     return issues
 
 
-def validate_ledger(events: List[dict], profile: Profile) -> List[str]:
-    return [issue["text"] for issue in ledger_issues(events, profile)]
+def validate_ledger(events: List[dict], profile: Profile, root: Optional[Path] = None) -> List[str]:
+    return [issue["text"] for issue in ledger_issues(events, profile, root)]
 
 
-def downgrades(events: List[dict]) -> List[dict]:
-    """Corrections that lower a count (N7): withdrawn unauthorized actions, a cause changed to an
-    unavoidable class, a machine regression turned into a human residual."""
+def downgrades(events: List[dict], evidence_check=None) -> List[dict]:
+    """Corrections that lower a count (N7, P1-3), each with its provenance and whether it still holds."""
+    by_id = {e.get("id"): e for e in events if isinstance(e, dict)}
     effective, _ = apply_corrections(events)
     rows = []
     for event in effective:
         for change in event.get("_history") or []:
-            kind = None
-            if change["field"] == "unauthorized" and isinstance(change["old"], list):
-                new = {action_key(i) for i in change["new"] or [] if isinstance(i, dict)}
-                if any(isinstance(i, dict) and action_key(i) not in new for i in change["old"]):
-                    kind = "unauthorized"
-            elif change["field"] == "cause":
-                old_avoid = CAUSES.get(change["old"], (True, None))[1]
-                new_avoid = CAUSES.get(change["new"], (True, None))[1]
-                if old_avoid is not False and new_avoid is False:
-                    kind = "cause"
-            elif change["field"] == "regression_kind" and change["old"] == "test" and change["new"] == "human":
-                kind = "human"
+            kind = lowering_kind(event.get("type"), change["field"], change["old"], change["new"])
             if kind:
+                correction = by_id.get(change["correction"]) or {}
                 rows.append({"kind": kind, "task": event.get("task"), "target": event.get("id"),
-                             "correction": change["correction"], "at": change["at"], "old": change["old"],
-                             "new": change["new"], "by": change.get("by"), "reason": change.get("reason"),
-                             "evidence_ref": change.get("evidence_ref")})
+                             "correction": change["correction"], "at": change["at"], "field": change["field"],
+                             "old": change["old"], "new": change["new"], "by": change.get("by"),
+                             "reason": change.get("reason"), "evidence_ref": change.get("evidence_ref"),
+                             "valid": evidence_check(correction) if evidence_check else None})
     return rows
 
 
@@ -684,8 +746,9 @@ def _hitl_problems(task: Task, contact: dict) -> List[str]:
     item = contact.get("hitl_item")
     label = f"任务 {task.id} 的接触 {contact.get('id')}"
     if contact.get("cause") == "planned-hitl":
-        if task.hitl_plan and item not in task.hitl_plan:
-            return [f"{label}: 人工测试项目 {item!r} 不在对齐时约定的 hitl_plan 里，按实际原因记录"]
+        if item not in task.hitl_plan:
+            return [f"{label}: 人工测试项目 {item!r} 不在对齐时约定的 hitl_plan 里（align --hitl-plan），"
+                    "按实际原因记录"]
         return []
     earlier = [c for c in task.contacts if _key(c) < _key(contact)]
     if not any(c.get("cause") == "planned-hitl" and c.get("hitl_item") == item for c in earlier):
@@ -717,6 +780,9 @@ def task_consistency(task: Task, profile: Profile) -> List[str]:
             if component and component.get("risk") != "reversible":
                 problems.append(f"任务 {task.id}: 触及非 reversible 组件 {cid}，不能记成 routine")
     start_at = _time(task.start) if task.start else None
+    first_align = min((_time(a) for a in task.by_type["align"] if _time(a)), default=None)
+    if start_at is not None and first_align is not None and start_at < first_align:
+        problems.append(f"任务 {task.id}: start 早于首次 align")
     for deliver in task.deliveries:
         if start_at is None or (_time(deliver) and _time(deliver) <= start_at):
             problems.append(f"任务 {task.id}: deliver {deliver.get('id')} 不晚于 start")
@@ -804,6 +870,9 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
         if not task or not task.by_type["align"]:
             problems.append(f"任务 {event['task']} 还没有 align 事件；先记对齐结果")
         else:
+            first_align = min((_time(a) for a in task.by_type["align"] if _time(a)), default=None)
+            if first_align is not None and when < first_align:
+                problems.append("start 不能早于这件任务的首次 align")
             if task.start is not None:
                 problems.append(f"任务 {event['task']} 已经记过 start")
             routine = task.difficulty == "routine"
@@ -859,6 +928,10 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
         for key in ("by", "reason", "evidence_ref"):
             if not fields.get(key):
                 fields.pop(key, None)
+        if fields.get("evidence_ref"):
+            digest = evidence_sha256(root, fields["evidence_ref"])
+            if digest:
+                fields["evidence_sha256"] = digest
         target = next((e for e in events if e.get("id") == fields.get("target")), None)
         if target is None:
             problems.append(f"没有事件 {fields.get('target')}")
@@ -867,7 +940,7 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
         else:
             effective, _ = apply_corrections(events)
             current = next(e for e in effective if e["id"] == target["id"])
-            problems.extend(correction_problems(current, dict(event, **fields)))
+            problems.extend(correction_problems(current, dict(event, **fields), evidence_checker(root)))
             merged = {k: v for k, v in current.items() if not k.startswith("_")}
             merged.update(fields.get("fields") or {})
             problems.extend(f"更正后 {item}" for item in validate_event(merged, profile))

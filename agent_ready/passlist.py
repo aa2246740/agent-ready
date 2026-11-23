@@ -94,6 +94,7 @@ class JudgeOutput:
         self.final_counts: Optional[Dict[str, int]] = None
         self.problems: List[str] = []
         self.fail_aliases: set = set()
+        self.names_missing = False
 
     def add_pass(self, name: str) -> None:
         self.passed.append(name)
@@ -136,6 +137,7 @@ class JudgeOutput:
                           "source": self.collection_source},
             "final_counts": self.final_counts,
             "problems": self.problems,
+            "names_missing": self.names_missing,
         }
 
 
@@ -232,14 +234,14 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
     elif result.final_counts is not None:
         result.collected_count = sum(counts.get(k, 0) for k in ("passed", "failed", "skipped", "xfailed", "xpassed"))
         result.collection_source = result.collection_source or "pytest final counts"
-    names_known = bool(result.passed or result.failed or verbose_names) or counts.get("passed", 0) == 0
+    # Plain `-q` prints only the count of passes, never their names: that is "names missing"
+    # (pending), not "zero passes" and not a contradiction.
+    result.names_missing = counts.get("passed", 0) > 0 and not result.passed and not verbose_names
     if result.final_counts is None:
         result.problems.append("pytest 输出没有最后的计数行，核对不了收集数")
-    elif not names_known:
-        result.problems.append("pytest 输出里没有用例名（需要 -rA 或 -v）")
     else:
         passed_names = set(result.passed)
-        if len(passed_names) != counts.get("passed", 0):
+        if not result.names_missing and len(passed_names) != counts.get("passed", 0):
             result.problems.append(f"通过名单 {len(passed_names)} 条，和最后计数行的 {counts.get('passed', 0)} passed 不一致")
         failed_names = {n for n, v in result.failed.items() if v["kind"] != "error"}
         if len(failed_names) != counts.get("failed", 0):
@@ -314,7 +316,15 @@ def path_of(name: str) -> str:
 
 
 def function_of(name: str) -> str:
-    """Last `::` segment without parametrisation (`a.py::T::f[x]` -> `f`)."""
+    """Last `::` segment without parametrisation (`a.py::T::f[x::y]` -> `f`).
+
+    The parameter block is cut off before splitting on `::`, so `::` inside parameters is kept out (P2-3).
+    """
     nodeid, _ = split_nodeid(name)
-    last = nodeid.split("::")[-1] if "::" in nodeid else ""
-    return last.split("[", 1)[0]
+    if "::" not in nodeid:
+        return ""
+    segments = nodeid.split("::", 1)[1]
+    cut = segments.find("[")
+    if cut >= 0:
+        segments = segments[:cut]
+    return segments.split("::")[-1]

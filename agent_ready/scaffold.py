@@ -14,7 +14,7 @@ from typing import List
 from . import gitio
 from .errors import AgentReadyError
 from .profile import PROFILE_RELATIVE, profile_path
-from .state import json_text
+from .state import json_text, write_file
 
 MUST_READ_CANDIDATES = ("AGENTS.md", "CLAUDE.md", "README.md")
 _SKIP_TOP = {".agent-ready", ".github", ".gitlab", ".vscode", ".idea", ".devcontainer"}
@@ -88,11 +88,12 @@ def draft(root: Path) -> dict:
 
 def write_draft(root: Path) -> Path:
     path = profile_path(root)
+    if path.parent.is_symlink():
+        raise AgentReadyError(f"{path.parent.name} 是符号链接，init 不写（只写仓库里真实的 .agent-ready/profile.json）")
     if path.exists() or path.is_symlink():
         raise AgentReadyError(f"{PROFILE_RELATIVE} 已存在，init 不覆盖")
     path.parent.mkdir(exist_ok=True)
     data = draft(root)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(json_text(data))
+    # The parent is opened without following symlinks and must resolve to root/.agent-ready (P0-1).
+    write_file(root, path, json_text(data).encode("utf-8"), mode="exclusive", inside_root=True)
     return path

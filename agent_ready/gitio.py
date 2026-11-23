@@ -234,7 +234,8 @@ def evidence_name(root: Path, path: Path, outside_name: str) -> str:
         return outside_name
 
 
-def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = ()) -> str:
+def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = (),
+                values: Iterable[Tuple[str, bytes]] = ()) -> str:
     """SHA-256 over HEAD, the index, tracked working-tree edits and named evidence files.
 
     Unmodified tracked files are represented by their index blob IDs (from
@@ -262,4 +263,7 @@ def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = ()) -> str
             _frame(digest, b"content", hashlib.sha256(extra.read_bytes()).digest())
         else:
             _frame(digest, b"missing", b"")
+    for name, value in sorted(values, key=lambda pair: pair[0]):
+        _frame(digest, b"value", name.encode("utf-8", "surrogateescape"))
+        _frame(digest, b"content", value)
     return digest.hexdigest()

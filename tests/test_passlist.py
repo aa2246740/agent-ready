@@ -56,9 +56,11 @@ class RealPytestTest(unittest.TestCase):
         self.assertEqual(len(result["collected"]["names"]), 10)
 
     def test_quiet_without_rA_cannot_prove_passes(self):
+        # Since impl r4: plain -q has no pass names; that is "names missing" (pending), not a contradiction.
         result = fixture("q")
         self.assertEqual(result["passed"], [])
-        self.assertTrue(any("6 passed" in p for p in result["problems"]))
+        self.assertTrue(result["names_missing"])
+        self.assertEqual(result["problems"], [])
 
     def test_deselected_run(self):
         result = fixture("q_rA_deselect")

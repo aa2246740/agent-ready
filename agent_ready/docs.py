@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .profile import normalize_relative, resolve, split_pointer
-from .state import find_time
+from .state import find_time, parse_time
 
 _BACKTICK = re.compile(r"`([^`\n]+)`")
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
@@ -40,15 +40,54 @@ def read_pointer(root: Path, pointer: str) -> Optional[str]:
         return None
 
 
+def _heading_text(line: str) -> str:
+    return line.strip().lstrip("#").strip()
+
+
+def _same_anchor(a: str, b: str) -> bool:
+    """Exact match after trimming; ASCII letters compare case-insensitively (P1-4)."""
+    fold = lambda text: "".join(ch.lower() if ch.isascii() else ch for ch in text.strip())  # noqa: E731
+    return fold(a) == fold(b)
+
+
+def section_text(content: str, path_part: str, anchor: str) -> Optional[str]:
+    """Body of the Markdown section whose heading equals `anchor` exactly; for other files the
+    lines containing it. None when the section is not there."""
+    lines = content.splitlines()
+    if not anchor:
+        return content
+    if path_part.lower().endswith(_MARKDOWN):
+        for index, line in enumerate(lines):
+            if _HEADING.match(line) and _same_anchor(_heading_text(line), anchor):
+                level = len(line) - len(line.lstrip("#"))
+                body = []
+                for following in lines[index + 1:]:
+                    stripped = following.lstrip()
+                    if _HEADING.match(stripped) and len(stripped) - len(stripped.lstrip("#")) <= level:
+                        break
+                    body.append(following)
+                return "\n".join(body)
+        return None
+    hits = [line for line in lines if anchor in line]
+    return "\n".join(hits) if hits else None
+
+
 def section_exists(root: Path, pointer: str) -> bool:
-    """`file#section`: the file exists and the section is found (a heading in Markdown, a line otherwise)."""
+    """`file#section`: the file exists and the section is found (exact heading in Markdown, a line otherwise)."""
     path_part, anchor = split_pointer(pointer)
     content = read_pointer(root, pointer)
     if content is None or not anchor:
         return False
-    if path_part.lower().endswith(_MARKDOWN):
-        return any(_HEADING.match(line) and anchor in line for line in content.splitlines())
-    return any(anchor in line for line in content.splitlines())
+    return section_text(content, path_part, anchor) is not None
+
+
+def pointer_section(root: Path, pointer: str) -> Optional[str]:
+    """Text a pointer designates: the whole file without an anchor, else the exact section."""
+    path_part, anchor = split_pointer(pointer)
+    content = read_pointer(root, pointer)
+    if content is None:
+        return None
+    return section_text(content, path_part, anchor)
 
 
 def pointer_exists(root: Path, pointer: str) -> bool:
@@ -180,6 +219,16 @@ def machine_rows(content: str, components: List[str]) -> List[Tuple[Optional[str
     return rows
 
 
+def line_labels(lines: List[str]) -> List[str]:
+    """`[component-id]` labels at the start of delivery item-1 lines (after the list marker)."""
+    labels = []
+    for line in lines:
+        label = _LABEL.match(_MARKER.sub("", line, count=1).lstrip())
+        if label:
+            labels.append(label.group(1))
+    return labels
+
+
 def machine_lines_without_names(lines: List[str]) -> List[str]:
     """Delivery item-1 lines that say they were judged by machine but name no case (N17)."""
     return [line.strip() for line in lines if ("机器" in line or "machine" in line.lower())
@@ -190,4 +239,32 @@ def source_readable(root: Path, source: str) -> bool:
     """An approval source is re-readable when it is a file pointer that exists (section too, if given)."""
     source = source.strip().strip("`")
     return bool(source) and pointer_exists(root, source)
+
+
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})")
+
+
+def approval_record_problem(root: Path, source: str, task_id: str, when) -> Optional[str]:
+    """The approval source must hold one line naming the task and the approval time to the minute (P1-4)."""
+    source = source.strip().strip("`")
+    if not source_readable(root, source):
+        return f"批准出处回读不到：{source or '（空）'}"
+    text = pointer_section(root, source) or ""
+    token = re.compile(r"(?<![\w.-])" + re.escape(task_id) + r"(?![\w.-])")
+    for line in text.splitlines():
+        if not token.search(line):
+            continue
+        for stamp in _STAMP.findall(line):
+            parsed = parse_time(stamp)
+            if parsed is not None and when is not None and \
+                    parsed.replace(second=0, microsecond=0) == when.replace(second=0, microsecond=0):
+                return None
+    return f"批准出处 {source} 里没有一行同时写着任务号 {task_id} 和批准时间 {when:%Y-%m-%dT%H:%MZ}" if when else \
+        f"批准出处 {source} 里没有任务号和批准时间"
+
+
+def same_pointer(a: str, b: str) -> bool:
+    path_a, anchor_a = split_pointer(a.strip().strip("`"))
+    path_b, anchor_b = split_pointer(b.strip().strip("`"))
+    return normalize_relative(path_a) == normalize_relative(path_b) and _same_anchor(anchor_a, anchor_b)
 

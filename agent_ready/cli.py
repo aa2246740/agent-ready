@@ -56,7 +56,7 @@ def cmd_validate(args) -> int:
     if not problems:
         profile = load_profile(root)
         events = ledger.read_events(ledger.ledger_path(root, create=False))
-        problems.extend(f"ledger: {item}" for item in ledger.validate_ledger(events, profile))
+        problems.extend(f"ledger: {item}" for item in ledger.validate_ledger(events, profile, root))
         tracked = gitio.tracked_files(root)
         for cid, component in profile.components.items():
             for item in component["paths"]:
@@ -80,7 +80,7 @@ def cmd_verify(args) -> int:
     work_root = Path(args.copy_root) if args.copy_root else None
     if args.inject:
         receipt = verify_mod.inject(root, profile, args.inject, not_applicable=args.not_applicable,
-                                    evidence=args.evidence, work_root=work_root)
+                                    evidence=args.evidence, by=args.by, work_root=work_root)
         if args.json:
             _print_json(receipt)
         else:
@@ -305,7 +305,8 @@ def _print_task(summary: dict) -> None:
 
 def _print_downgrades(rows: list) -> None:
     print(f"降级类更正：{len(rows)} 条（不拦档位，单独列出）")
-    names = {"unauthorized": "撤销越权", "cause": "接触改成不可避免的类别", "human": "机器判改成人判"}
+    names = {"unauthorized": "撤销越权", "cause": "接触改成不可避免的类别", "human": "机器判改成人判",
+             "from": "缺陷来源改离人工测试或交付后", "owner_minutes": "调低主人用时", "at": "改缺陷或接触的时间"}
     for row in rows:
         print(f"  [{names.get(row['kind'], row['kind'])}] 任务 {row['task']}，{row['target']} 由 {row['correction']} 更正："
               f"{json.dumps(row['old'], ensure_ascii=False)} → {json.dumps(row['new'], ensure_ascii=False)}；"
@@ -356,6 +357,7 @@ def parser() -> argparse.ArgumentParser:
     verify.add_argument("--inject", metavar="DEFECT_EVENT_ID", help="注入测试：造出这条缺陷修复前的产品")
     verify.add_argument("--not-applicable", metavar="REASON", help="配合 --inject：评估方标注这个样本不适用（接口确实不兼容）")
     verify.add_argument("--evidence", metavar="PATH", help="配合 --not-applicable：能回读的证据文件（必填）")
+    verify.add_argument("--by", help="配合 --not-applicable：谁做的这个判定（必填）")
     verify.add_argument("--copy-root", help="副本放在哪个目录下（默认系统临时目录，必须在仓库外）")
     verify.set_defaults(func=cmd_verify)
 

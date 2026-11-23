@@ -190,7 +190,7 @@ class InjectionTest(RepoTestCase):
         evidence = self.base / "na-evidence.txt"
         evidence.write_text("修复只改了测试，产品接口已重写，见提交说明\n", encoding="utf-8")
         self.assertEqual(self.inject(newest["id"], "--not-applicable", "只改了测试", "--evidence",
-                                     str(evidence))["outcome"], "not-applicable")
+                                     str(evidence), "--by", "复审员")["outcome"], "not-applicable")
         self.assertEqual(self.inject(oldest["id"])["outcome"], "blocked")
         receipt = self.inject(middle["id"])
         self.assertEqual(receipt["summary"]["not_applicable"], [newest["id"]])
@@ -209,7 +209,8 @@ class InjectionTest(RepoTestCase):
         self.assertIn("--evidence", err)
         evidence = self.base / "na-evidence.txt"
         evidence.write_text("构建日志：接口不兼容\n", encoding="utf-8")
-        receipt = self.inject(defect["id"], "--not-applicable", "接口签名变了", "--evidence", str(evidence))
+        receipt = self.inject(defect["id"], "--not-applicable", "接口签名变了", "--evidence", str(evidence),
+                              "--by", "复审员")
         self.assertEqual(receipt["outcome"], "not-applicable")
         self.assertEqual(receipt["evidence"]["path"], str(evidence.resolve()))
         data = base_profile()

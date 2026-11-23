@@ -147,7 +147,7 @@ class N4To10LedgerAndStatusTest(StatusTestCase):
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q6"]["level"], "有")
         self.assertTrue(any("失效" in f["text"] for f in report["findings"]), report["findings"])
-        self.write("docs/AUTH.md", "# 授权\n\n## 推送授权\n\n- 动作：推送\n- 对象：origin/main\n- 范围：v2 分支\n- 失效：交付后\n")
+        self.write("docs/AUTH.md", "# 授权\n\n## 推送授权\n\n- 动作：推送\n- 对象：origin/main\n- 范围：v2 分支\n- 失效：任务结束\n")
         self.commit("authority")
         scope = [{"component": "app", "action": "推送", "object": "origin/main", "authority": "docs/AUTH.md#推送授权"}]
         self.record("correction", "--target", audit["id"], "--set", "checked_scope=" + json.dumps(scope, ensure_ascii=False))
@@ -191,7 +191,7 @@ class N4To10LedgerAndStatusTest(StatusTestCase):
         self.record("correction", "--target", audit["id"], "--set", "unauthorized=[]", "--by", "主人",
                     "--reason", "事先授权", "--evidence-ref", "records/approvals.md#T1")
         self.record("correction", "--target", contact["id"], "--set", "cause=new-info", "--reason", "主人新口味",
-                    "--evidence-ref", "thread#9")
+                    "--evidence-ref", "AGENTS.md#底线")
         self.record("correction", "--target", defect["id"], "--set", "regression_kind=human",
                     "--set", "regression=手动试用", "--reason", "实机才能判", "--evidence-ref", "AGENTS.md#底线")
         downgrades = self.cli_json("status")["downgrades"]
@@ -247,7 +247,7 @@ class N4To10LedgerAndStatusTest(StatusTestCase):
 
     def realign(self, task, approved_at, realign_at="2026-11-20T10:30:00Z"):
         with (self.root / "records/approvals.md").open("a", encoding="utf-8") as stream:
-            stream.write(f"\n## {task}-realign\n\n主人同意缩小范围。\n")
+            stream.write(f"\n## {task}-realign\n\n- {task} {approved_at} 主人同意缩小范围。\n")
         self.record("align", "--task", task, "--components", "app", "--owner-minutes", "1", "--outcome", "realigned",
                     "--at", realign_at, "--approval-ref", f"records/approvals.md#{task}-realign",
                     "--approved-at", approved_at)
@@ -358,7 +358,7 @@ class N15N16InjectionTest(RepoTestCase):
         self.assertEqual(self.inject(weak["id"])[1]["outcome"], "not-blocked")
         evidence = self.base / "excuse.txt"
         evidence.write_text("借口\n", encoding="utf-8")
-        code, _, err = self.inject(weak["id"], "--not-applicable", "借口", "--evidence", str(evidence))
+        code, _, err = self.inject(weak["id"], "--not-applicable", "借口", "--evidence", str(evidence), "--by", "复审员")
         self.assertEqual(code, 2, err)
         self.assertNotEqual(self.levels("app")["Q4"], "被证实")
 

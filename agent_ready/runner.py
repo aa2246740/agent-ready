@@ -37,13 +37,14 @@ def _kill_group(process: subprocess.Popen) -> None:
             time.sleep(0.1)
 
 
-def run_shell(command: str, cwd: Path, env: Dict[str, str], timeout_s: float, log: Path) -> RunResult:
+def run_shell(command: str, cwd: Path, env: Dict[str, str], timeout_s: float, log: Path,
+              open_log=None) -> RunResult:
     """`/bin/sh -c command` in its own process group; stdout+stderr written to `log` (truncated first)."""
     started = time.monotonic()
     deadline = started + timeout_s
     env = dict(env, PWD=str(cwd))
     timed_out = False
-    with open(log, "wb") as sink:
+    with (open_log(log) if open_log else open(log, "wb")) as sink:
         process = subprocess.Popen(
             ["/bin/sh", "-c", command], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)

@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from . import gitio
 from .profile import Profile, resolve, split_pointer
-from .state import atomic_write, format_time, json_text, new_id, read_json, repo_state_dir, utc_now
+from .state import atomic_write, format_time, json_text, new_id, read_json, repo_state_dir, state_subdir, utc_now
 
 DAY = 86400.0
 # Bump when what is measured or how changes; older records then need a re-run (ambiguity 18).
@@ -113,11 +113,10 @@ def measure(root: Path, profile: Profile) -> dict:
 
 
 def store(root: Path, record: dict) -> Path:
-    directory = repo_state_dir(root) / "entropy"
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = state_subdir(root, "entropy")
     record = dict(record, id=new_id("en-"))
     path = directory / f"{record['id']}.json"
-    atomic_write(path, json_text(record))
+    atomic_write(root, path, json_text(record))
     return path
 
 
