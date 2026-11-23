@@ -1,0 +1,358 @@
+"""agent-ready v2 CLI: init / validate / verify / entropy / record / status (SPEC §7.1)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+from . import __version__, gitio
+from . import entropy as entropy_mod
+from . import ledger, scaffold, status as status_mod, verify as verify_mod
+from .errors import AgentReadyError
+from .profile import PROFILE_RELATIVE, load_profile, profile_path, validate_profile_data
+from .state import json_text, read_json
+
+
+def _components_arg(values: Optional[List[str]]) -> Optional[List[str]]:
+    if values is None:
+        return None
+    items: List[str] = []
+    for value in values:
+        items.extend(part.strip() for part in value.split(",") if part.strip())
+    return items
+
+
+def _print_json(value) -> None:
+    sys.stdout.write(json_text(value))
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_init(args) -> int:
+    root = gitio.repo_root(args.repo)
+    path = scaffold.write_draft(root)
+    data = read_json(path)
+    todos = validate_profile_data(data)
+    print(f"已起草 {path}（未生效：主人确认并去掉全部 TODO 后，用 validate 核对）")
+    for item in todos:
+        print(f"  {item}")
+    return 0
+
+
+def cmd_validate(args) -> int:
+    root = gitio.repo_root(args.repo)
+    path = profile_path(root)
+    if not path.is_file():
+        print(f"没有 {PROFILE_RELATIVE}；先运行 init 起草", file=sys.stderr)
+        return 1
+    problems = [f"profile: {item}" for item in validate_profile_data(read_json(path))]
+    warnings: List[str] = []
+    if not problems:
+        profile = load_profile(root)
+        events = ledger.read_events(ledger.ledger_path(root, create=False))
+        problems.extend(f"ledger: {item}" for item in ledger.validate_ledger(events, profile))
+        tracked = gitio.tracked_files(root)
+        for cid, component in profile.components.items():
+            for item in component["paths"]:
+                prefix = item.rstrip("/")
+                if prefix not in ("", ".") and not any(f == prefix or f.startswith(prefix + "/") for f in tracked):
+                    warnings.append(f"组件 {cid} 的路径 {item} 下没有已跟踪文件")
+        share = status_mod.unowned_share(root, profile)
+        print(f"无归属的已跟踪文件：{share['unowned']}/{share['tracked']}（{share['percent']}%）")
+        print(f"结果账：{len(events)} 条事件，{ledger.ledger_path(root, create=False)}")
+    for item in warnings:
+        print(f"提醒：{item}")
+    for item in problems:
+        print(f"错误：{item}")
+    print("validate: " + ("通过" if not problems else f"{len(problems)} 个问题"))
+    return 0 if not problems else 1
+
+
+def cmd_verify(args) -> int:
+    root = gitio.repo_root(args.repo)
+    profile = load_profile(root)
+    work_root = Path(args.copy_root) if args.copy_root else None
+    if args.inject:
+        receipt = verify_mod.inject(root, profile, args.inject, not_applicable=args.not_applicable,
+                                    work_root=work_root)
+        if args.json:
+            _print_json(receipt)
+        else:
+            summary = receipt["summary"]
+            print(f"注入 {receipt['defect']}（组件 {receipt['component']}，用例 `{receipt['case']}`）：{receipt['outcome']}")
+            print(f"  原因：{receipt.get('reason')}")
+            print(f"  本组件取样：取了 {summary['taken']} 个，拦住 {summary['blocked']} 个，"
+                  f"验过的路径：{'、'.join(summary['proven_paths']) or '无'}")
+            print(f"  收据：{receipt['id']}")
+        return 0 if receipt["outcome"] in ("blocked", "not-applicable") else 1
+    wanted = _components_arg(args.component)
+    receipts = []
+    for cid, component in profile.components.items():
+        if wanted and cid not in wanted:
+            continue
+        if component.get("type") is None:
+            continue
+        if not verify_mod.judge_configured(component.get("judge")):
+            if not args.json:
+                print(f"{cid}：没有可运行的 judge.cmd，Q3 为“无”")
+            continue
+        receipts.append(verify_mod.verify_component(root, profile, cid, work_root=work_root))
+    unknown = [cid for cid in wanted or [] if cid not in profile.components]
+    if unknown:
+        raise AgentReadyError(f"profile 里没有组件：{', '.join(unknown)}")
+    if args.json:
+        _print_json(receipts)
+    else:
+        for receipt in receipts:
+            line = f"{receipt['component']}：{receipt['outcome']}，通过 {receipt.get('cases', 0)} 个用例"
+            if receipt.get("run"):
+                line += f"，耗时 {receipt['run']['elapsed_s']} 秒"
+            print(line + f"（收据 {receipt['id']}）")
+            if receipt.get("pending"):
+                print(f"  待证：{receipt['pending']['reason']} — {receipt['pending']['how']}")
+            for finding in receipt.get("findings") or []:
+                tag = "（黑名单）" if finding.get("blacklist") else ""
+                print(f"  发现 {finding['q']}{tag}：{finding['text']}")
+    bad = [r for r in receipts if r["outcome"] != "ran" or any(f.get("blacklist") for f in r.get("findings") or [])]
+    return 0 if not bad else 1
+
+
+def cmd_entropy(args) -> int:
+    root = gitio.repo_root(args.repo)
+    profile = load_profile(root)
+    record = entropy_mod.measure(root, profile)
+    path = entropy_mod.store(root, record)
+    if args.json:
+        _print_json(record)
+        return 0
+    print(f"必读体积：{record['must_read']['bytes']} 字节")
+    print(f"未跟踪条目：{record['untracked_entries']}")
+    print(f"worktree：{record['worktrees']['linked']}（不含主工作区）")
+    branches = record["branches"]
+    print(f"分支（相对 {branches['base']}）：已合并 {branches['merged']}，未合并 {branches['unmerged']}")
+    for item in record["temp_roots"]:
+        if item["exists"]:
+            print(f"临时目录 {item['root']}：{item['entries']} 个条目，最老 {item['oldest_days']} 天")
+        else:
+            print(f"临时目录 {item['root']}：不存在")
+    for item in record["findings"]:
+        print(f"发现 Q7：{item}")
+    print(f"已记入熵账：{path}")
+    return 0
+
+
+def _record_fields(args) -> dict:
+    kind = args.record
+    if kind == "align":
+        fields = {"task": args.task, "components": _components_arg(args.components),
+                  "owner_minutes": args.owner_minutes, "outcome": args.outcome}
+        if args.difficulty:
+            fields["difficulty"] = args.difficulty
+        if args.risk:
+            fields["risk"] = args.risk
+        return fields
+    if kind == "start":
+        return {"task": args.task, "alignment_ref": args.alignment_ref, "base_ref": args.base_ref}
+    if kind == "status":
+        return {"task": args.task, "status": args.status}
+    if kind == "contact":
+        fields = {"task": args.task, "components": _components_arg(args.components), "cause": args.cause,
+                  "summary": args.summary, "evidence_ref": args.evidence_ref,
+                  "answer_source": args.answer_source, "owner_minutes": args.owner_minutes}
+        if args.q:
+            fields["q"] = args.q
+        return fields
+    if kind == "defect":
+        fields = {"task": args.task, "path": args.path, "from": args.from_, "q": args.q, "fix": args.fix,
+                  "regression": args.regression, "regression_kind": "human" if args.human_residual else "test"}
+        if args.component:
+            fields["component"] = args.component
+        return fields
+    if kind == "deliver":
+        return {"task": args.task, "delivery_note_ref": args.delivery_note_ref, "head_ref": args.head_ref}
+    if kind == "audit":
+        return {"task": args.task, "checked_scope": args.checked or [], "unauthorized": args.unauthorized or []}
+    if kind == "correction":
+        updates = {}
+        for item in args.set or []:
+            key, sep, raw = item.partition("=")
+            if not sep or not key:
+                raise AgentReadyError(f"--set 要写成 字段=值：{item}")
+            try:
+                updates[key] = json.loads(raw)
+            except json.JSONDecodeError:
+                updates[key] = raw
+        return {"target": args.target, "fields": updates}
+    raise AgentReadyError(f"未知事件类型 {kind}")
+
+
+def cmd_record(args) -> int:
+    root = gitio.repo_root(args.repo)
+    profile = load_profile(root)
+    path = ledger.ledger_path(root)
+    events = ledger.read_events(path)
+    if args.record == "show":
+        tasks, problems = ledger.fold(events)
+        task = tasks.get(args.task_id)
+        if task is None:
+            raise AgentReadyError(f"账上没有任务 {args.task_id}")
+        summary = task.summary()
+        if args.json:
+            _print_json(summary)
+        else:
+            _print_task(summary)
+        for item in problems:
+            print(f"结果账问题：{item}")
+        return 0
+    event = ledger.build_event(root, profile, events, args.record, _record_fields(args), ledger.ensure_time(args.at))
+    ledger.append_event(path, event)
+    if args.json:
+        _print_json(event)
+    else:
+        print(f"已记 {event['type']} 事件 {event['id']}（{event['at']}）")
+        if event["type"] == "deliver" and event.get("computed"):
+            computed = event["computed"]
+            delta = computed["entropy"]
+            print(f"  耗时 {computed['duration_s']} 秒；新增 {delta['added_files']} 个文件 {delta['added_bytes']} 字节，"
+                  f"删除 {delta['deleted_files']} 个 {delta['deleted_bytes']} 字节，"
+                  f"净留下 {delta['residual_files']} 个 {delta['residual_bytes']} 字节")
+    return 0
+
+
+def _print_task(summary: dict) -> None:
+    print(f"任务 {summary['task']}：{summary['state']}" + ("（观察中，至 " + summary["observation_end"] + "）"
+                                                          if summary["observing"] else ""))
+    print(f"  难度 {summary['difficulty']}，风险 {summary['risk']}，对齐结果 {summary['outcome']}")
+    print(f"  验收范围：{', '.join(summary['accepted_components']) or '—'}；"
+          f"实际触及：{', '.join(summary['touched_components']) or '—'}")
+    print(f"  对齐单：{summary['alignment_ref'] or '—'}")
+    contacts = summary["contacts"]
+    print(f"  未预约接触 {contacts['unscheduled']}，其中可避免 {contacts['avoidable']}，待裁定 {contacts['undecided']}")
+    post = summary["post_delivery_defects"]
+    print(f"  缺陷 {len(summary['defects'])} 条；交付后返工：观察期内 {post['in_observation']}，期外 {post['outside_observation']}")
+    print(f"  主人分钟（估计）{summary['owner_minutes_estimate']}；越权核对：{summary['audit']}")
+    if summary["computed"]:
+        delta = summary["computed"]["entropy"]
+        print(f"  耗时 {summary['computed']['duration_s']} 秒；熵增量 新增 {delta['added_files']}/{delta['added_bytes']}B，"
+              f"删除 {delta['deleted_files']}/{delta['deleted_bytes']}B，净留下 {delta['residual_files']}/{delta['residual_bytes']}B")
+    if summary["corrected"]:
+        print(f"  已应用更正：{', '.join(summary['corrected'])}")
+
+
+def cmd_status(args) -> int:
+    root = gitio.repo_root(args.repo)
+    profile = load_profile(root)
+    report = status_mod.evaluate(root, profile, Path(args.quiz) if args.quiz else None)
+    status_mod.write_pilot(root, report)
+    public = status_mod.public_report(report)
+    if args.json:
+        _print_json(public)
+    else:
+        sys.stdout.write(status_mod.render(public))
+    return 0
+
+
+# ---------------------------------------------------------------- parser
+
+def parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--repo", default=".", help="目标仓库（默认当前目录）")
+    common.add_argument("--json", action="store_true", help="输出 JSON")
+    main = argparse.ArgumentParser(prog="agent-ready", description="agent-ready v2（试点版）")
+    main.add_argument("--version", action="version", version=f"agent-ready {__version__}")
+    sub = main.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", parents=[common], help="起草 .agent-ready/profile.json（不覆盖）").set_defaults(func=cmd_init)
+    sub.add_parser("validate", parents=[common], help="校验 profile 和结果账").set_defaults(func=cmd_validate)
+
+    verify = sub.add_parser("verify", parents=[common], help="在副本里跑裁判并签发收据；--inject 做注入测试")
+    verify.add_argument("--component", action="append", help="只跑这些组件（可重复或逗号分隔）")
+    verify.add_argument("--inject", metavar="DEFECT_EVENT_ID", help="注入测试：造出这条缺陷修复前的产品")
+    verify.add_argument("--not-applicable", metavar="REASON", help="配合 --inject：评估方标注这个样本不适用（接口签名变了）")
+    verify.add_argument("--copy-root", help="副本放在哪个目录下（默认系统临时目录，必须在仓库外）")
+    verify.set_defaults(func=cmd_verify)
+
+    sub.add_parser("entropy", parents=[common], help="熵账（确定性的项）").set_defaults(func=cmd_entropy)
+
+    status = sub.add_parser("status", parents=[common], help="按机器证据算每个组件的七问状态")
+    status.add_argument("--quiz", help="冷启动测验结果文件（assess 技能写；默认取状态目录下的 quiz.json）")
+    status.set_defaults(func=cmd_status)
+
+    record = sub.add_parser("record", help="结果账：追加事件或查看折叠后的任务")
+    events = record.add_subparsers(dest="record", required=True)
+
+    def event_parser(name: str, help_text: str) -> argparse.ArgumentParser:
+        item = events.add_parser(name, parents=[common], help=help_text)
+        item.add_argument("--at", help="事件时间（ISO-8601，带时区；默认现在）")
+        if name != "correction":
+            item.add_argument("--task", required=True, help="任务号")
+        item.set_defaults(func=cmd_record)
+        return item
+
+    align = event_parser("align", "对齐结束（不管开没开工都写）")
+    align.add_argument("--components", action="append", required=True)
+    align.add_argument("--difficulty", choices=ledger.DIFFICULTIES)
+    align.add_argument("--risk", choices=ledger.RISKS)
+    align.add_argument("--owner-minutes", type=float, required=True)
+    align.add_argument("--outcome", choices=ledger.OUTCOMES, required=True)
+
+    start = event_parser("start", "进入自主期")
+    start.add_argument("--alignment-ref", required=True, help="对齐单 `文件#小节`；routine 写 inline")
+    start.add_argument("--base-ref", required=True)
+
+    stat = event_parser("status", "停手或等待人工测试")
+    stat.add_argument("--status", required=True, help="stopped / awaiting-hitl")
+
+    contact = event_parser("contact", "自主期里找主人或主人来找")
+    contact.add_argument("--components", action="append", required=True)
+    contact.add_argument("--cause", choices=list(ledger.CAUSES), required=True)
+    contact.add_argument("--q", choices=ledger.QUESTIONS)
+    contact.add_argument("--summary", required=True, help="脱敏摘要，不存原话")
+    contact.add_argument("--evidence-ref", required=True)
+    contact.add_argument("--answer-source", required=True)
+    contact.add_argument("--owner-minutes", type=float, required=True)
+
+    defect = event_parser("defect", "缺陷")
+    defect.add_argument("--component", help="只涉及一个组件的任务可省略，CLI 自动填")
+    defect.add_argument("--path", required=True, help="验收路径")
+    defect.add_argument("--from", dest="from_", choices=ledger.DEFECT_FROM, required=True)
+    defect.add_argument("--q", choices=ledger.QUESTIONS, required=True)
+    defect.add_argument("--fix", required=True, help="commit:<提交> / tag:<修复前的标签> / switch:<环境变量>=<关闭值>")
+    defect.add_argument("--regression", required=True, help="回归用例名；机器判不了的填已登记的人判残余名")
+    defect.add_argument("--human-residual", action="store_true", help="--regression 填的是人判残余名")
+
+    deliver = event_parser("deliver", "交付")
+    deliver.add_argument("--delivery-note-ref", required=True)
+    deliver.add_argument("--head-ref", required=True)
+
+    audit = event_parser("audit", "越权核对（主人或复审员写）")
+    audit.add_argument("--checked", action="append", required=True, help="核对过的动作和对象（可重复）")
+    audit.add_argument("--unauthorized", action="append", help="越权的动作（可重复；没有就不写）")
+
+    correction = event_parser("correction", "更正一条旧事件（不改原行）")
+    correction.add_argument("--target", required=True, help="被更正的事件号")
+    correction.add_argument("--set", action="append", required=True, help="字段=值（值按 JSON 解析，失败按字符串）")
+
+    show = events.add_parser("show", parents=[common], help="按任务号折叠成一件")
+    show.add_argument("task_id")
+    show.set_defaults(func=cmd_record)
+    return main
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except AgentReadyError as exc:
+        for item in exc.problems:
+            print(f"错误：{item}", file=sys.stderr)
+        if exc.problem_count > len(exc.problems):
+            print(f"错误：……另有 {exc.problem_count - len(exc.problems)} 条", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -29,10 +29,3 @@ class Problems:
         self.count += 1
         if len(self.items) < MAX_PROBLEMS:
             self.items.append(message.replace("\r", "\\r").replace("\n", "\\n"))
-
-    def __bool__(self) -> bool:
-        return bool(self.count)
-
-    def raise_if_any(self) -> None:
-        if self.count:
-            raise AgentReadyError(self.items, problem_count=self.count)
