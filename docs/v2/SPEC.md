@@ -1,6 +1,6 @@
-# agent-ready v2 规格（草案 v0.5）
+# agent-ready v2 规格（草案 v0.6）
 
-**状态**：council 第 4 轮核对后定稿候选（v0.5）。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
+**状态**：council 第 5 轮核对后定稿候选（v0.6）。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
 
 **作者**：projectRicoh 统筹（Claude Opus 5.5），2026-11-23。
 
@@ -156,7 +156,7 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 1. **副本**：在仓库外用 `git worktree add --detach` 造一份，执行 `setup_cmd`，私有输入按 `env` 只读引用。只有确认裁判和 git 操作的读写、对外访问都符合 §2.6 时，才运行；确认不了，就记待证。
 2. **取样**：按组件取最近 2 个机器可判的缺陷（`regression` 填的是用例名），不挑；不足 2 个就全取。造法按这条缺陷的 `fix` 来定（撤掉修复提交里的非测试路径、检出修复前的标签、或关掉开关），写进收据。
    - **判“被证实”**：至少有 1 个适用样本，而且取到的适用样本**全部拦住**，这个组件的 Q3 和 Q4 才记“被证实”。收据写明取了几个、拦住几个、验过哪些验收路径。
-   - 有一个没拦住，就停在“在用”，并记一条 Q4 发现。
+   - 有一个没拦住，就保留这一问原来的状态（不因此升档），并记一条 Q4 发现。
    - “被证实”只证明收据里列出的验收路径，报告要列出已经证过的路径。
    - 其余五问在 v2.0 里最高只到“在用”。
 3. **“修复前的产品 + 现行测试”**，三条都满足才算拦住：
@@ -167,7 +167,7 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
    以下情况不算拦住：构建或导入失败、哈希或快照对不上、别的用例失败、用例本身不稳定。
 4. **接口签名变了**，导致修复前的产品配不上现行测试：这个样本标“不适用”，顺延取下一个。全部都撤不回时，在现行产品上做一处对应这条缺陷行为的最小改动，当作合成注入。
 5. **没有机器可判的缺陷时**：评估方在一条验收路径经过的产品代码上，改一处用户看得见的行为，记“被证实（合成）”。合成只能证明它验过的那个行为。这个组件在账上出现第一条机器可判的真实缺陷后，合成收据自动失效，要重做。
-6. **收据**绑定：组件、候选提交、裁判入口、环境、用例、断言和结果。做完就删掉副本。做不了的，这一问停在“在用”，在待证里写明原因。
+6. **收据**绑定：组件、候选提交、裁判入口、环境、用例、断言和结果。做完就删掉副本。做不了的，这一问保留原来的状态（不因此升档），在待证里写明原因。
 
 ### 2.6 防凑分和越权
 
@@ -260,7 +260,7 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 
 | 事件 | 字段 |
 | --- | --- |
-| `align` | 对齐结束时写，不管最后开没开工都要写：`task, components, difficulty（routine/standard/hard）, risk, owner_minutes（估计）, outcome（started / declined / withdrawn）`。组件、难度和风险在这一步定下，之后不改。 |
+| `align` | 对齐结束时写，不管最后开没开工都要写：`task, components, difficulty（routine/standard/hard）, risk, owner_minutes（估计）, outcome（started / declined / withdrawn / realigned）`。难度和风险以首次 `align` 为准，之后不改（用于分组）。重新对齐获批后追加一条 `outcome: realigned` 的 `align` 事件，`components` 取批准后的范围，取样和核对都按最新的组件范围。 |
 | `start` | `task, alignment_ref, base_ref` |
 | `status` | `stopped` / `awaiting-hitl` |
 | `contact` | `cause, q, summary, evidence_ref, answer_source, owner_minutes（估计）` |
