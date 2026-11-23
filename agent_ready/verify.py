@@ -1183,6 +1183,7 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
                     "how": "补齐输入、依赖或权限后重做"}
         verdict = _manual(" setup_cmd 阶段", {}, case)
         if environment:  # r11: the manual way forward stays; an environment hint is added, never instead
+            verdict["reason"] += f"；日志里有像环境问题的字样（{environment.group(0)}）"
             verdict["how"] += f"。另外日志里有像环境问题的字样（{environment.group(0)}），也可能是缺输入、依赖或权限，先补齐再重做"
         return verdict
     if not run:
