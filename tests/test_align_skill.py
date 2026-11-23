@@ -5,7 +5,7 @@ import unittest
 
 from support import ROOT
 
-from agent_ready.docs import approval, case_names_by_component, delivery_item_one
+from agent_ready.docs import approvals, delivery_item_one, judge_lines
 from agent_ready.ledger import CAUSES, EVENT_TYPES
 
 SKILL = ROOT / "skills" / "agent-ready-align" / "SKILL.md"
@@ -49,16 +49,18 @@ class AlignSkillTest(unittest.TestCase):
     def test_cross_component_example_parses(self):
         example = next(b for b in fenced_blocks(self.skill) if "[engine]" in b)
         lines = delivery_item_one("# 交付：T1\n" + example + "2. 无\n")
-        names, unattributed = case_names_by_component(lines, ["engine", "host-tools"])
-        self.assertEqual(names, {"engine": ["tests/test_menu.py::test_save"],
-                                 "host-tools": ["tests/test_cli.py::test_export"]})
-        self.assertEqual(unattributed, [])
+        entries = judge_lines(lines, ["engine", "host-tools"])  # the parser status uses (r6 ruling 15)
+        machine = {(e["component"], n) for e in entries if e["kind"] == "machine" for n in e["names"]}
+        self.assertEqual(machine, {("engine", "tests/test_menu.py::test_save"),
+                                   ("host-tools", "tests/test_cli.py::test_export")})
+        self.assertTrue(all(e["kind"] is not None and e["component"] for e in entries), entries)
 
     def test_filled_approval_line_parses(self):
-        found = approval("主人批准：同意（2026-11-23T10:00Z，records/approvals.md#T12）\n")
+        found = approvals("主人批准：同意（2026-11-23T10:00Z，records/approvals.md#T12）\n")["first"]
         self.assertEqual(found["source"], "records/approvals.md#T12")
         self.assertIsNotNone(found["time"])
-        self.assertIsNone(approval("主人批准：____（时间，出处）\n")["time"])
+        self.assertIsNone(found["problem"])
+        self.assertIsNone(approvals("主人批准：____（时间，出处）\n")["first"]["time"])
 
 
 if __name__ == "__main__":

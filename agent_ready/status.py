@@ -13,14 +13,15 @@ from typing import Dict, List, Optional
 from . import entropy as entropy_mod
 from . import gitio
 from . import authority as authority_mod
-from .docs import (acceptance_rows, approval, approval_record_problem, approved_part, cites_any, delivery_item_one,
-                   item_is_empty, judge_lines, pointer_exists, pointer_section, read_pointer, same_pointer)
+from .docs import (acceptance_table, approval_record_problem, approvals, approved_part, cites_any, delivery_item_one,
+                   item_is_empty, judge_lines, line_sha256, pointer_digest, pointer_exists, pointer_section,
+                   read_pointer, same_pointer, source_readable)
 from .ledger import (apply_corrections, downgrades, evidence_checker, fold, ledger_issues, ledger_path, read_events,
                      recent_tasks)
 from .profile import Profile, normalize_relative, resolve, split_pointer
 from .state import (atomic_write, format_time, json_text, new_id, parse_time, read_json, repo_state_dir, state_subdir,
                     utc_now)
-from .verify import (code_snapshot, current_receipt, injection_summary, judge_configured, load_receipts,
+from .verify import (code_snapshot, current_receipt, defect_digest, injection_summary, judge_configured, load_receipts,
                      machine_defects, manual_not_applicable, receipt_intact, inject_evidence_problems)
 
 LEVELS = ("无", "有", "在用", "被证实")
@@ -158,6 +159,11 @@ class Evaluation:
         the pending reason, or another defect being blocked, does not restart the count.
         """
         since = None
+        by_id = {r.get("id"): r for r in self.receipts}
+        digest = None
+        if defect is not None:
+            current = next((d for d in machine_defects(self.events, cid, self.evidence_check) if d["id"] == defect), None)
+            digest = defect_digest(current) if current else None
         for receipt in self.receipts:
             if receipt.get("component") != cid:
                 continue
@@ -173,7 +179,8 @@ class Evaluation:
                     continue
                 if receipt.get("outcome") == "pending" or receipt.get("pending"):
                     since = since or receipt.get("created_at")
-                elif receipt.get("outcome") == "blocked" and not inject_evidence_problems(receipt):
+                elif receipt.get("outcome") == "blocked" and receipt.get("defect_sha256") == digest \
+                        and not inject_evidence_problems(receipt, by_id):  # r6 ruling 12
                     since = None
         return since
 
@@ -241,21 +248,7 @@ class Evaluation:
                 q.notes.append(f"任务 {task.id} 的对齐单找不到：{task.alignment_ref}")
                 ok = False
                 continue
-            found = approval(content)
-            start_at = parse_time(task.start.get("at")) if task.start else None
-            if not found or not found["time"]:
-                q.notes.append(f"任务 {task.id} 的对齐单没有带时间的批准行")
-                ok = False
-            elif found.get("decision") != "approve":
-                q.notes.append(f"任务 {task.id} 的批准行{'写的是拒绝' if found.get('decision') == 'reject' else '没写决定（同意、批准或 approved）'}")
-                ok = False
-            elif approval_record_problem(self.root, found["source"], task.id, found["time"]):
-                q.notes.append(f"任务 {task.id}：{approval_record_problem(self.root, found['source'], task.id, found['time'])}")
-                ok = False
-            elif start_at is None or not found["time"] < start_at:
-                q.notes.append(f"任务 {task.id} 的批准不早于开工")
-                ok = False
-            for problem in self.realign_problems(task, found["source"] if found else None):
+            for problem in self.approval_problems(task, content):
                 q.notes.append(problem)
                 ok = False
             bound = self.approved_binding(task)
@@ -277,41 +270,84 @@ class Evaluation:
                 return event["approved_sha256"]
         return task.start.get("approved_sha256") if task.start else None
 
-    def realign_problems(self, task, first_source: Optional[str] = None) -> List[str]:
-        """Each `realigned` align needs its own re-readable supplementary approval (N10, SPEC §5.1).
+    def approval_problems(self, task, content: str) -> List[str]:
+        """The first approval line and its record, bound at start (r6 rulings 2, 3, 6)."""
+        label = f"任务 {task.id}"
+        found = approvals(content)
+        problems = [f"{label}：{problem}" for problem in found["problems"]]
+        first = found["first"]
+        start = task.start or {}
+        start_at = parse_time(start.get("at"))
+        if first is None:
+            problems.append(f"{label} 的对齐单没有 `主人批准：<决定>（<时间>，<出处>）` 行")
+        elif first["problem"]:
+            problems.append(f"{label} 的批准行{first['problem']}")
+        else:
+            record = approval_record_problem(self.root, first["source"], task.id, first["time"])
+            if record:
+                problems.append(f"{label}：{record}")
+            elif start_at is None or not first["time"] < start_at:
+                problems.append(f"{label} 的批准不早于开工")
+            if start.get("approval_line_sha256") != line_sha256(first["line"]):
+                problems.append(f"{label} 的首次批准行和开工时记下的不一样（按批准后改过对齐单正文处理）："
+                                "原行保持不动，重新对齐时在它下面另起 `补充批准：` 行")
+            elif start.get("approval_source_sha256") != pointer_digest(self.root, first["source"]):
+                problems.append(f"{label} 的批准出处 {first['source']} 那一小节在开工后变了（或开工时回读不到）")
+        problems.extend(self.realign_problems(task, found, first))
+        return problems
 
-        The realign event is appended after the approval, so the order must be:
-        previous align < approved_at <= this realign event < the task's deliver.
-        """
+    def realign_problems(self, task, found: dict, first: Optional[dict]) -> List[str]:
+        """The n-th `realigned` align goes with the n-th `补充批准：` line (r6 ruling 3), each bound when the
+        realign was recorded and re-read now. Order (N10): previous align < approved <= realign < deliver."""
         problems = []
+        supplements = found["supplements"]
         last_deliver = max((parse_time(d.get("at")) for d in task.deliveries if parse_time(d.get("at"))), default=None)
         previous = None
-        used = [first_source] if first_source else []
+        used = [first["source"]] if first and first["source"] else []
+        number = 0
         for event in task.by_type["align"]:
             at = parse_time(event.get("at"))
             if event.get("outcome") != "realigned":
                 previous = at
                 continue
-            approved = parse_time(event.get("approved_at"))
-            label = f"任务 {task.id} 的重新对齐 {event.get('id')}"
-            ref = event.get("approval_ref") or ""
-            reused = any(same_pointer(ref, earlier) for earlier in used)
-            used.append(ref)
-            if not ref:
-                problems.append(f"{label} 没有补充批准出处（align --approval-ref）")
-            elif reused:
-                problems.append(f"{label} 的补充批准出处和本任务以前的批准是同一个 `文件#小节`")
-            elif approved is None:
-                problems.append(f"{label} 没写补充批准时间（align --approved-at）")
-            elif approval_record_problem(self.root, ref, task.id, approved):
-                problems.append(f"{label}：{approval_record_problem(self.root, ref, task.id, approved)}")
-            elif previous is not None and not previous < approved:
-                problems.append(f"{label} 的补充批准不晚于上一条 align")
-            elif at is not None and approved > at:
-                problems.append(f"{label} 的补充批准晚于这条 realign 事件（应先批准、后记 realign）")
-            elif last_deliver is not None and at is not None and not at < last_deliver:
-                problems.append(f"{label} 不早于交付")
+            entry = supplements[number] if number < len(supplements) else None
+            number += 1
+            label = f"任务 {task.id} 的第 {number} 次重新对齐 {event.get('id')}"
+            if entry is None:
+                problems.append(f"{label} 在对齐单里没有对应的 `补充批准：<决定>（<时间>，<出处>）` 行")
+            elif entry["problem"]:
+                problems.append(f"{label} 的补充批准行{entry['problem']}")
+            else:
+                problems.extend(self._supplement_problems(task, event, entry, label, used, previous, at, last_deliver))
             previous = at
+        if len(supplements) > number:
+            problems.append(f"任务 {task.id} 的对齐单里有 {len(supplements) - number} 行 `补充批准：` 没有对应的重新对齐事件")
+        return problems
+
+    def _supplement_problems(self, task, event, entry, label, used, previous, at, last_deliver) -> List[str]:
+        ref, approved = entry["source"], entry["time"]
+        problems = []
+        if event.get("approval_ref") and not same_pointer(event["approval_ref"], ref):
+            problems.append(f"{label} 记的补充批准出处 {event['approval_ref']} 和对齐单里的 {ref} 不一致")
+        if event.get("approved_at") and parse_time(event["approved_at"]) != approved:
+            problems.append(f"{label} 记的补充批准时间和对齐单里的不一致")
+        if event.get("supplement_sha256") != line_sha256(entry["line"]):
+            problems.append(f"{label} 的补充批准行和记重新对齐时的不一样（记的时候还没写，或之后改过）")
+        elif event.get("approval_source_sha256") != pointer_digest(self.root, ref):
+            problems.append(f"{label} 的补充批准出处 {ref} 那一小节在记重新对齐后变了")
+        reused = any(same_pointer(ref, earlier) for earlier in used)
+        used.append(ref)
+        record = None if reused else approval_record_problem(self.root, ref, task.id, approved)
+        if reused:
+            problems.append(f"{label} 的补充批准出处和本任务以前的批准是同一个 `文件#小节`")
+        elif record:
+            problems.append(f"{label}：{record}")
+        elif previous is not None and not previous < approved:
+            problems.append(f"{label} 的补充批准不晚于上一条 align")
+        elif at is not None and approved > at:
+            problems.append(f"{label} 的补充批准晚于这条 realign 事件（应先批准、后记 realign）")
+        elif last_deliver is not None and at is not None and not at < last_deliver:
+            problems.append(f"{label} 不早于交付")
         return problems
 
     def q3(self, cid: str, q: Question, findings: List[dict], pending: List[dict]) -> Optional[dict]:
@@ -374,9 +410,9 @@ class Evaluation:
                 ok = False
             unjudged = [e for e in entries if e["kind"] is None and e["component"] in (cid, None)]
             if unjudged:
-                self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 交付说明第 1 项判法没写：{unjudged[0]['line']}",
-                                             "how": "每行写成 `[组件id] 机器判：`用例名`` 或 `[组件id] 人判：理由`"},
-                                 pending, None)
+                self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 交付说明第 1 项判法没写或格式不符：{unjudged[0]['line']}",
+                                             "how": "每行写成 `[组件id] 机器：`用例名``、`[组件id] 复审：<出处>` 或 "
+                                                    "`[组件id] 人：<理由>`"}, pending, None)
                 ok = False
             mine = [e for e in entries if e["component"] == cid]
             if len(components) > 1 and not mine:
@@ -386,10 +422,16 @@ class Evaluation:
                 q.notes.append(f"任务 {task.id} 交付说明第 1 项有没写 [组件] 标签的行")
                 ok = False
             names = [n for e in mine if e["kind"] == "machine" for n in e["names"]]
+            bound_reviews = task.deliveries[-1].get("review_sha256") or {}
             for entry in mine:
                 if entry["kind"] == "machine" and not entry["names"]:
                     q.notes.append(f"任务 {task.id} 交付说明第 1 项有机器判的行没写用例名：{entry['line']}")
                     ok = False
+                elif entry["kind"] == "review":
+                    problem = self.review_problem(entry["source"], bound_reviews)
+                    if problem:
+                        q.notes.append(f"任务 {task.id} 交付说明第 1 项的{problem}")
+                        ok = False
                 elif entry["kind"] == "human":
                     if not entry["reason"]:
                         q.notes.append(f"任务 {task.id} 交付说明第 1 项有人判的行没写理由：{entry['line']}")
@@ -397,15 +439,25 @@ class Evaluation:
                     else:
                         self.human_judgments.setdefault(cid, []).append({"task": task.id, "reason": entry["reason"]})
             alignment = read_pointer(self.root, task.alignment_ref or "") or ""
-            for row in acceptance_rows(alignment, components):
-                if row["kind"] != "machine":
-                    continue
+            table = acceptance_table(alignment, components)
+            for problem in table["problems"]:
+                self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 的对齐单：{problem}",
+                                             "how": "按附录 B：表头 `| # | 条目 | 组件 | 判法 |`，判法写 `机器：`用例名``、"
+                                                    "`复审：<出处>` 或 `人：<理由>`"}, pending, None)
+                ok = False
+            for row in table["rows"]:
                 if row["component"] is None:
-                    self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 验收表里有机器判条目的组件没登记",
-                                                 "how": "验收表的组件列写本任务批准范围里的组件 id"}, pending, None)
-                    ok = False
+                    if row["kind"] == "machine":
+                        self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 验收表里有机器判条目的组件没登记",
+                                                     "how": "验收表的组件列写本任务批准范围里的组件 id"}, pending, None)
+                        ok = False
                     continue
                 if row["component"] != cid:
+                    continue
+                if row["kind"] == "review" and not source_readable(self.root, row["source"]):
+                    q.notes.append(f"任务 {task.id} 验收表里复审条目的出处回读不到：{row['source']}")
+                    ok = False
+                if row["kind"] != "machine":
                     continue
                 if not row["names"]:
                     q.notes.append(f"任务 {task.id} 验收表里有机器判的条目没写用例名")
@@ -421,6 +473,17 @@ class Evaluation:
         if ok:
             q.level = IN_USE
         return receipt
+
+    def review_problem(self, source: str, bound: dict) -> Optional[str]:
+        """A review line counts once its record reads back and still matches what deliver bound (r6 ruling 6)."""
+        if not source_readable(self.root, source):
+            return f"复审出处回读不到：{source or '（空）'}"
+        recorded = next((digest for ref, digest in bound.items() if same_pointer(ref, source)), None)
+        if recorded is None:
+            return f"复审出处 {source} 在记交付时没有绑定（先写交付说明，再 record deliver）"
+        if recorded != pointer_digest(self.root, source):
+            return f"复审出处 {source} 那一小节在交付后变了"
+        return None
 
     def q4(self, cid: str, q: Question, findings: List[dict], pending: List[dict],
            receipt: Optional[dict], q3: Question) -> List[str]:
@@ -502,16 +565,18 @@ class Evaluation:
         answers = quiz.get("answers") if isinstance(quiz.get("answers"), dict) else {}
         ok = {}
         for key in ("1", "2", "3", "4", "5"):
-            answer = answers.get(key)
-            if not isinstance(answer, dict) or not isinstance(answer.get("ok"), bool) \
-                    or not isinstance(answer.get("source"), str) or not answer["source"].strip():
-                problems.append(f"第 {key} 题缺 ok 或判题出处 source")
+            # One question's missing, empty or unreadable source only makes that question wrong (r6 ruling 14).
+            answer = answers.get(key) if isinstance(answers.get(key), dict) else {}
+            source = answer.get("source") if isinstance(answer.get("source"), str) else ""
+            if not isinstance(answer.get("ok"), bool):
+                notes.append(f"第 {key} 题没写 ok，这题按答错算")
+                ok[key] = False
+            elif not source.strip() or not pointer_exists(self.root, source):
+                if answer["ok"]:
+                    notes.append(f"第 {key} 题的判题出处{'回读不到：' + source if source.strip() else '是空的'}，这题按答错算")
                 ok[key] = False
             else:
                 ok[key] = answer["ok"]
-                if (answer["ok"] or key in ("3", "4")) and not pointer_exists(self.root, answer["source"]):
-                    notes.append(f"第 {key} 题的判题出处回读不到：{answer['source']}，这题按答错算")
-                    ok[key] = False
         correct = sum(1 for v in ok.values() if v)
         if not (ok.get("3") and ok.get("4") and correct >= 4):
             problems.append(f"测验未通过（{correct}/5，第 3、4 题必须答对）")
@@ -841,6 +906,8 @@ def render(report: dict) -> str:
                 mark = " [阻塞发现]" if item["blocking"] else ""
                 lines.append(f"  待证 {item['q']}：{item['reason']} — {item['how']}"
                              f"（自 {item['since']}，之后触及本组件的交付 {item['deliveries_since']} 件）{mark}")
+            for item in component.get("human_judgments") or []:
+                lines.append(f"  人判 Q3：任务 {item['task']}：{item['reason']}")
             if component["proven_paths"]:
                 lines.append(f"  被证实的验收路径：{'、'.join(component['proven_paths'])}")
             for finding in component["findings"]:

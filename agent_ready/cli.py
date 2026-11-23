@@ -443,6 +443,7 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parser().parse_args(argv)
+    verify_mod.clear_log_cache()  # one read per log per command (P3-1)
     try:
         return args.func(args)
     except AgentReadyError as exc:

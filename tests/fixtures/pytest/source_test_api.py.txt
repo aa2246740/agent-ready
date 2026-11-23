@@ -1,0 +1,5 @@
+from app.api import new_name
+
+
+def test_new_name():
+    assert new_name() == 1

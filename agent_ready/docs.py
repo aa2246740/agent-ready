@@ -1,30 +1,40 @@
 """Read alignment records and delivery notes (SPEC §4.2, appendices B and C).
 
-Only existence and shape are checked here: the approval line and its
-re-readable source, exact-section citations above the approval line, and
-the backticked case names in delivery-note item 1 (cross-component lines
-start with `[component-id]`).
+Parsed strictly by the appendix B and C templates (r6 rulings 1-5); a line that does not match the
+template is reported as a format problem (the caller makes it pending), never guessed at:
+
+* the approval separator is a line of its own that starts with `─` and contains 批准线, outside code
+  blocks and quotes; above it is the approved body, below it the delivery notes;
+* `主人批准：<决定>（<时间>，<出处>）` and, per re-alignment, `补充批准：<决定>（<时间>，<出处>）` under it;
+  the decision is one whole value: 同意 / 批准 / approved;
+* the approval record line in the source section names the task, the approval time and `决定：<值>`;
+* the acceptance table has the header `| # | 条目 | 组件 | 判法 |` (`| # | item | component | method |`);
+  the judge cell starts with `机器：` + case name, `复审：` + review record, or `人：` + reason;
+* delivery item 1 lines are `[组件id] 机器：…` / `[组件id] 复审：<出处>` / `[组件id] 人：<理由>`
+  (also `机器判：` / `人判：`, `machine:` / `review:` / `human:`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 from .profile import normalize_relative, resolve, split_pointer
-from .state import find_time, parse_time
+from .state import find_times, parse_time
 
 _BACKTICK = re.compile(r"`([^`\n]+)`")
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
-_APPROVAL = re.compile(r"主人批准\s*[:：]\s*(.*)$")
-_SEPARATOR = re.compile(r"──.*批准线|批准线.*──")
 _DELIVERY = re.compile(r"^#{1,6}\s*交付")
 _HEADING = re.compile(r"^#{1,6}\s")
 _ITEM = re.compile(r"^\s*(\d+)\s*[.、)）]")
 _MARKER = re.compile(r"^\s*(?:\d+\s*[.、)）]|[-*+])\s*")
 _LABEL = re.compile(r"^\[([A-Za-z0-9][A-Za-z0-9._-]*)\]")
+_FENCE = re.compile(r"^\s*(```|~~~)")
 _MARKDOWN = (".md", ".markdown")
+APPROVE = ("同意", "批准", "approved")
+REJECT = ("拒绝", "不同意", "不批准", "rejected")
 
 
 def read_pointer(root: Path, pointer: str) -> Optional[str]:
@@ -97,45 +107,100 @@ def pointer_exists(root: Path, pointer: str) -> bool:
     return not split_pointer(pointer)[1] or section_exists(root, pointer)
 
 
+def plain_lines(content: str) -> Iterator[Tuple[int, str, bool]]:
+    """(index, line, plain): `plain` is False inside fenced code blocks, on fence lines and on quote lines."""
+    fenced = False
+    for index, line in enumerate(content.splitlines()):
+        if _FENCE.match(line):
+            fenced = not fenced
+            yield index, line, False
+            continue
+        yield index, line, not fenced and not line.lstrip().startswith(">")
+
+
+def separator_index(content: str) -> Optional[int]:
+    """Line index of the approval separator (r6 ruling 1), None when there is none."""
+    for index, line, plain in plain_lines(content):
+        stripped = line.strip()
+        if plain and stripped.startswith("─") and "批准线" in stripped:
+            return index
+    return None
+
+
 def approved_part(content: str) -> str:
-    """Text above the approval separator (owner page + technical page)."""
-    lines = []
-    for line in content.splitlines():
-        if _SEPARATOR.search(line) or _DELIVERY.match(line):
-            break
-        lines.append(line)
-    return "\n".join(lines)
+    """The approved body: everything above the separator (without one, above the first delivery heading)."""
+    lines = content.splitlines()
+    cut = separator_index(content)
+    if cut is None:
+        cut = next((i for i, line, plain in plain_lines(content) if plain and _DELIVERY.match(line)), len(lines))
+    return "\n".join(lines[:cut])
 
 
-_REJECT = re.compile(r"拒绝|不同意|不批准|rejected?\b|denied", re.I)
-_APPROVE = re.compile(r"同意|批准|approved?\b", re.I)
-
-
-def decision(text: str) -> Optional[str]:
-    """"reject" / "approve" / None. Rejection words are checked first (不同意 contains 同意)."""
-    if _REJECT.search(text):
-        return "reject"
-    if _APPROVE.search(text):
+def decision_value(value: str) -> Optional[str]:
+    """"approve" / "reject" for an exact decision value (r6 ruling 2), else None (not a decision)."""
+    text = value.strip()
+    if text in APPROVE[:2] or text.lower() == APPROVE[2]:
         return "approve"
+    if text in REJECT[:3] or text.lower() == REJECT[3]:
+        return "reject"
     return None
 
 
-def approval(content: str) -> Optional[dict]:
-    """The owner-approval line above the separator: {time, source, line, decision}."""
-    for line in approved_part(content).splitlines():
-        match = _APPROVAL.search(line)
-        if match:
-            body = match.group(1).strip()
-            inner = re.search(r"[（(](.*)[)）]", body)
-            source = ""
-            when = None
-            if inner:
-                parts = re.split(r"[，,]", inner.group(1), maxsplit=1)
-                when = find_time(parts[0])
-                source = parts[1].strip() if len(parts) > 1 else ""
-            outside = re.sub(r"[（(].*[)）]", "", body)
-            return {"time": when, "source": source, "line": line.strip(), "decision": decision(outside)}
-    return None
+_APPROVAL_LINE = re.compile(r"^(主人批准|补充批准)[:：][ \t]*(.*?)[ \t]*[（(][ \t]*([^，,（）()]*?)[ \t]*[，,][ \t]*"
+                            r"([^（）()]*?)[ \t]*[）)]$")
+
+
+def _approval_entry(line: str) -> dict:
+    stripped = line.strip()
+    match = _APPROVAL_LINE.match(stripped)
+    entry = {"line": stripped, "kind": stripped[:4], "decision": None, "decision_text": "", "time": None,
+             "source": "", "problem": None}
+    if not match:
+        entry["problem"] = "格式不符（应为 `" + stripped[:4] + "：<决定>（<时间>，<出处>）`）"
+        return entry
+    _, decision, when, source = match.groups()
+    entry.update({"decision": decision_value(decision), "decision_text": decision, "time": parse_time(when),
+                  "source": source.strip().strip("`")})
+    if entry["decision"] is None:
+        entry["problem"] = f"决定“{decision}”不是 同意、批准 或 approved"
+    elif entry["decision"] == "reject":
+        entry["problem"] = f"决定是“{decision}”（拒绝）"
+    elif entry["time"] is None:
+        entry["problem"] = f"批准时间“{when}”解析不了（ISO 8601，带时区）"
+    elif not entry["source"]:
+        entry["problem"] = "没写出处"
+    return entry
+
+
+def approvals(content: str) -> dict:
+    """The approval lines above the separator: {first, supplements, problems} (r6 rulings 2-3)."""
+    cut = separator_index(content)
+    first = None
+    supplements: List[dict] = []
+    problems: List[str] = []
+    if cut is None:
+        problems.append("对齐单没有批准线（独占一行、以 ─ 开头、含“批准线”，不在代码块或引用里）")
+    for index, line, plain in plain_lines(content):
+        if cut is not None and index >= cut:
+            break
+        stripped = line.strip()
+        if not plain or not stripped.startswith(("主人批准", "补充批准")):
+            continue
+        entry = _approval_entry(stripped)
+        if entry["kind"] == "主人批准":
+            if first is not None:
+                problems.append("对齐单里有不止一行 `主人批准：`")
+            first = first or entry
+        elif first is None:
+            problems.append("`补充批准：` 行写在 `主人批准：` 行之前")
+            supplements.append(entry)
+        else:
+            supplements.append(entry)
+    return {"first": first, "supplements": supplements, "problems": problems}
+
+
+def line_sha256(line: str) -> str:
+    return hashlib.sha256(line.strip().encode("utf-8")).hexdigest()
 
 
 def references(content: str) -> List[str]:
@@ -160,9 +225,11 @@ def cites_any(content: str, root: Path, pointers: List[str]) -> Tuple[List[str],
 
 
 def delivery_item_one(content: str) -> Optional[List[str]]:
-    """Lines of item 1 in the last delivery note; None when there is no delivery note."""
+    """Lines of item 1 in the last delivery note below the separator; None when there is none."""
     lines = content.splitlines()
-    starts = [i for i, line in enumerate(lines) if _DELIVERY.match(line)]
+    cut = separator_index(content)
+    starts = [i for i, line, plain in plain_lines(content) if plain and _DELIVERY.match(line)
+              and (cut is None or i > cut)]
     if not starts:
         return None
     item: List[str] = []
@@ -189,81 +256,88 @@ def item_is_empty(lines: List[str]) -> bool:
     return not text.strip()
 
 
-def case_names_by_component(lines: List[str], components: List[str]) -> Tuple[Dict[str, List[str]], List[str]]:
-    """Backticked case names per component.
+# ---------------------------------------------------------------- acceptance table (appendix B)
 
-    Single-component tasks need no labels. Cross-component tasks need each line
-    to start with `[component-id]` (after the list marker); names on unlabelled
-    lines are returned as unattributed (that line is not checked).
-    """
-    attributed: Dict[str, List[str]] = {cid: [] for cid in components}
-    unattributed: List[str] = []
-    for line in lines:
-        names = [m.group(1).strip() for m in _BACKTICK.finditer(line)]
-        if not names:
-            continue
-        if len(components) == 1:
-            attributed[components[0]].extend(names)
-            continue
-        label = _LABEL.match(_MARKER.sub("", line, count=1).lstrip())
-        if label and label.group(1) in attributed:
-            attributed[label.group(1)].extend(names)
-        else:
-            unattributed.extend(names)
-    return attributed, unattributed
+HEADER_CELLS = (("#",), ("条目", "item"), ("组件", "component"), ("判法", "method"))
+_TABLE_PREFIX = re.compile(r"^\s*(?:[-*+]\s*)?(?:(?:验收表|acceptance(?: table)?)\s*[:：]\s*)?", re.I)
+_DELIMITER = re.compile(r"^:?-{1,}:?$")
+_JUDGE = (("machine", re.compile(r"^(?:机器判|机器|machine)[ \t]*[:：][ \t]*(.*)$", re.I)),
+          ("review", re.compile(r"^(?:复审判|复审|review)[ \t]*[:：][ \t]*(.*)$", re.I)),
+          ("human", re.compile(r"^(?:人判|人|human)[ \t]*[:：][ \t]*(.*)$", re.I)))
 
 
-_JUDGE_KIND = (("machine", re.compile(r"^(?:机器|machine)", re.I)), ("human", re.compile(r"^(?:人|human)", re.I)),
-               ("review", re.compile(r"^(?:复审|review)", re.I)))
+def _cells(text: str) -> List[str]:
+    return [cell.strip() for cell in text.strip().strip("|").split("|")]
 
 
-def _judge_kind(cell: str) -> Optional[str]:
-    cell = cell.strip()
-    return next((kind for kind, pattern in _JUDGE_KIND if pattern.match(cell)), None)
+def _header_cell(cell: str, names: Tuple[str, ...]) -> bool:
+    folded = cell.lower()
+    return any(folded == name or folded.startswith(name + "（") or folded.startswith(name + "(") for name in names)
 
 
-def acceptance_rows(content: str, components: List[str]) -> List[dict]:
-    """Acceptance-table rows above the approval line: {component (None = not a registered one), kind, names}.
+def is_header(cells: List[str]) -> bool:
+    return len(cells) == 4 and all(_header_cell(cell, names) for cell, names in zip(cells, HEADER_CELLS))
 
-    The 组件 and 判法 columns come from the header row when there is one; otherwise the judge cell is the
-    last non-empty cell and the component is a cell equal to a component id. The judge kind is read from
-    the start of the judge cell (机器/machine, 人/human, 复审/review), never from words elsewhere (P1-5).
+
+def judge_cell(text: str) -> dict:
+    """{kind (machine/review/human/None), names, source, reason} from the start of a judge text."""
+    text = text.strip()
+    for kind, pattern in _JUDGE:
+        match = pattern.match(text)
+        if match:
+            rest = match.group(1).strip()
+            return {"kind": kind, "names": [m.group(1).strip() for m in _BACKTICK.finditer(rest)],
+                    "source": rest.strip("`").strip() if kind == "review" else "", "reason": rest}
+    return {"kind": None, "names": [], "source": "", "reason": ""}
+
+
+def acceptance_table(content: str, components: List[str]) -> dict:
+    """The acceptance table above the separator (r6 ruling 4): {rows, problems}.
+
+    Rows: {component (None = not a registered one), kind, names, source, reason, cell}. Only a header whose
+    cells are #, 条目, 组件, 判法 (or #, item, component, method) starts a table; nothing else is a header.
     """
     rows: List[dict] = []
-    component_col = judge_col = None
-    for line in approved_part(content).splitlines():
-        if "|" not in line:
+    problems: List[str] = []
+    in_table = False
+    tables = loose = 0
+    body = approved_part(content)
+    for _, line, plain in plain_lines(body):
+        if not plain:
+            in_table = False
             continue
-        cells = [cell.strip() for cell in line[line.index("|"):].strip().strip("|").split("|")]
-        if any("判法" in cell for cell in cells):
-            component_col = next((i for i, c in enumerate(cells) if "组件" in c), None)
-            judge_col = next((i for i, c in enumerate(cells) if "判法" in c), None)
+        prefix = _TABLE_PREFIX.match(line)
+        rest = line[prefix.end():] if prefix else line
+        if not rest.startswith("|"):
+            in_table = False
             continue
-        if all(set(cell) <= set("-: ") for cell in cells):
+        cells = _cells(rest)
+        if is_header(cells):
+            in_table, tables = True, tables + 1
             continue
-        filled = [cell for cell in cells if cell]
-        judge = cells[judge_col] if judge_col is not None and judge_col < len(cells) else (filled[-1] if filled else "")
-        kind = _judge_kind(judge)
-        if kind is None:
+        if not in_table:
+            loose += 1
             continue
-        if len(components) == 1:
-            owner: Optional[str] = components[0]
-        elif component_col is not None and component_col < len(cells):
-            owner = cells[component_col] if cells[component_col] in components else None
-        else:
-            owner = next((cell for cell in cells if cell in components), None)
-        rows.append({"component": owner, "kind": kind, "names": [m.group(1).strip() for m in _BACKTICK.finditer(judge)]})
-    return rows
-
-
-_LINE_JUDGE = re.compile(r"^(机器判|machine|人判|human)\s*[:：]\s*(.*)$", re.I)
+        if all(_DELIMITER.match(cell) for cell in cells if cell) and any(cells):
+            continue
+        if len(cells) != 4:
+            problems.append(f"验收表有一行不是 4 列：{line.strip()}")
+            continue
+        parsed = judge_cell(cells[3])
+        owner = cells[2] if cells[2] in components else None
+        if parsed["kind"] is None or (parsed["kind"] != "machine" and not parsed["reason"]):
+            problems.append(f"验收表判法格式不符：{cells[3] or '（空）'}（只认 `机器：用例名`、`复审：出处`、`人：理由`）")
+            continue
+        rows.append(dict(parsed, component=owner, cell=cells[3]))
+    if not tables:
+        problems.append("验收表格式不符：没有 `| # | 条目 | 组件 | 判法 |` 表头" if loose else "对齐单没有验收表")
+    return {"rows": rows, "problems": problems}
 
 
 def judge_lines(lines: List[str], components: List[str]) -> List[dict]:
-    """Delivery item-1 entries (r5 ruling 7): `[组件id] 机器判：…` or `[组件id] 人判：<理由>` (machine:/human:).
+    """Delivery item-1 entries (r6 ruling 5): {component, label, kind, names, source, reason, line}.
 
-    Returns {component, label, kind (machine/human/None), names, reason, line}. Single-component tasks may
-    omit the label. The item heading words (`每条验收：`) are not entries.
+    Single-component tasks may omit the label. The item heading words (`每条验收：`) are not entries.
     """
     entries = []
     for raw in lines:
@@ -275,48 +349,60 @@ def judge_lines(lines: List[str], components: List[str]) -> List[dict]:
         label = label_match.group(1) if label_match else None
         rest = text[label_match.end():].strip() if label_match else text
         component = label if label else (components[0] if len(components) == 1 else None)
-        judge = _LINE_JUDGE.match(rest)
-        kind = None
-        names: List[str] = []
-        reason = ""
-        if judge:
-            kind = "machine" if judge.group(1).lower() in ("机器判", "machine") else "human"
-            body = judge.group(2).strip()
-            names = [m.group(1).strip() for m in _BACKTICK.finditer(body)]
-            reason = body
-        entries.append({"component": component, "label": label, "kind": kind, "names": names, "reason": reason,
-                        "line": text})
+        entries.append(dict(judge_cell(rest), component=component, label=label, line=text))
     return entries
 
 
 def source_readable(root: Path, source: str) -> bool:
-    """An approval source is re-readable when it is a file pointer that exists (section too, if given)."""
+    """A source is re-readable when it is a file pointer that exists (section too, if given)."""
     source = source.strip().strip("`")
     return bool(source) and pointer_exists(root, source)
 
 
-_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})")
+def pointer_digest(root: Path, pointer: str) -> Optional[str]:
+    """sha256 a `file#section` pointer is bound to (r6 ruling 6): the section's own text when an anchor is
+    given (to the next heading of the same or a higher level), the whole file's bytes otherwise."""
+    pointer = (pointer or "").strip().strip("`")
+    path_part, anchor = split_pointer(pointer)
+    if not path_part:
+        return None
+    path = resolve(root, path_part)
+    if not path.is_file():
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not anchor:
+        return hashlib.sha256(data).hexdigest()
+    section = section_text(data.decode("utf-8", "replace"), path_part, anchor)
+    # Blank lines at the edges are layout (appending the next section adds one), not content.
+    return hashlib.sha256(section.strip().encode("utf-8")).hexdigest() if section is not None else None
+
+
+_DECISION_FIELD = re.compile(r"(?:决定|decision)[ \t]*[:：][ \t]*([^，,；;。（）()\n]*)", re.I)
 
 
 def approval_record_problem(root: Path, source: str, task_id: str, when) -> Optional[str]:
-    """The approval source must hold one line naming the task and the approval time to the minute (P1-4)."""
+    """The source section must hold one line naming the task, the approval time (to the minute) and
+    `决定：<值>` with an approving value (r6 ruling 2)."""
     source = source.strip().strip("`")
     if not source_readable(root, source):
         return f"批准出处回读不到：{source or '（空）'}"
     text = pointer_section(root, source) or ""
     token = re.compile(r"(?<![\w.-])" + re.escape(task_id) + r"(?![\w.-])")
     for line in text.splitlines():
-        if not token.search(line):
+        if not token.search(line) or when is None:
             continue
-        for stamp in _STAMP.findall(line):
-            parsed = parse_time(stamp)
-            if parsed is not None and when is not None and \
-                    parsed.replace(second=0, microsecond=0) == when.replace(second=0, microsecond=0):
-                verdict = decision(line.replace(stamp, ""))
-                if verdict != "approve":
-                    return (f"批准出处 {source} 那一行写的是拒绝" if verdict == "reject"
-                            else f"批准出处 {source} 那一行没写决定（同意、批准或 approved）")
-                return None
+        if not any(t.replace(second=0, microsecond=0) == when.replace(second=0, microsecond=0) for t in find_times(line)):
+            continue
+        field = _DECISION_FIELD.search(line)
+        if not field:
+            return f"批准出处 {source} 那一行没写 `决定：<同意/批准/approved>`"
+        verdict = decision_value(field.group(1))
+        if verdict != "approve":
+            return f"批准出处 {source} 那一行的决定是“{field.group(1).strip()}”，不是 同意、批准 或 approved"
+        return None
     return f"批准出处 {source} 里没有一行同时写着任务号 {task_id} 和批准时间 {when:%Y-%m-%dT%H:%MZ}" if when else \
         f"批准出处 {source} 里没有任务号和批准时间"
 

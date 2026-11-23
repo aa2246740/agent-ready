@@ -8,7 +8,11 @@ by substring matching:
   short summary and the `-v` per-test lines; captured test output is never
   read, so a test printing "PASS x" cannot add itself. Node IDs are parsed
   structurally (`path::Class::func[params]`); params may contain spaces,
-  `::` and ` - `. The final count line is the collection evidence.
+  `::` and ` - `. A FAILED / ERROR summary line whose ID could end at more
+  than one `]` is resolved with the `-v` lines or the failure section
+  headers; when that still is not unique the entry is "ambiguous": neither
+  passed nor failed, and pending (r6 ruling 13). The final count line is
+  the collection evidence.
 * pass lines: whole lines `PASS|FAIL|SKIP|ERROR|DESELECTED <name>` plus a
   `COLLECTED <N>` declaration as the collection evidence.
 * unknown: neither protocol recognised. This is not "zero passes".
@@ -60,18 +64,11 @@ def _matching_bracket(text: str, start: int) -> Optional[int]:
     return None
 
 
-def split_nodeid(text: str, message: bool = True) -> Tuple[str, str]:
-    """Split `nodeid<rest>` structurally; rest starts with ' - msg', ' STATUS', '' etc.
-
-    Parameters are matched as balanced brackets (r5 ruling 8), so `t[[a] - b]` stays whole. With
-    `message=False` (PASSED summary lines, `-v` status lines: nothing but a status can follow the ID),
-    the ID runs to the last `]` that is followed only by the end or a status word.
-    """
+def _param_start(text: str) -> Optional[int]:
+    """Index after `path::Class::func` (where a `[params]` block would start); None without `::`."""
     match = re.match(r"[^\s:][^:]*?::", text)
     if not match:
-        # No '::' (e.g. a collection error on a file): the ID ends at ' - ' or a status word.
-        end = re.search(r"\s+-\s|\s+(?:" + "|".join(_WORDS) + r")\b|\s*\[\s*\d+%\]|$", text)
-        return text[:end.start()].strip(), text[end.start():]
+        return None
     pos = match.end()
     while True:
         segment = _SEGMENT.match(text, pos)
@@ -82,6 +79,41 @@ def split_nodeid(text: str, message: bool = True) -> Tuple[str, str]:
             pos += 2
             continue
         break
+    return pos
+
+
+def split_candidates(text: str) -> List[Tuple[str, str]]:
+    """Every structural split of `nodeid - message`: one per `]` that could end the parameter block."""
+    pos = _param_start(text)
+    if pos is None:
+        return [split_nodeid(text)]
+    if text.startswith("[", pos):
+        closes = [i for i in range(pos + 1, len(text)) if text[i] == "]" and _AFTER_ID.match(text, i + 1)]
+        if closes:
+            return [(text[:i + 1], text[i + 1:]) for i in closes]
+    return [(text[:pos], text[pos:])]
+
+
+def short_name(nodeid: str) -> str:
+    """The title pytest prints over a failure: `Class.func[params]` for `path::Class::func[params]`."""
+    rest = nodeid.split("::", 1)[1] if "::" in nodeid else nodeid
+    cut = rest.find("[")
+    head, params = (rest, "") if cut < 0 else (rest[:cut], rest[cut:])
+    return head.replace("::", ".") + params
+
+
+def split_nodeid(text: str, message: bool = True) -> Tuple[str, str]:
+    """Split `nodeid<rest>` structurally; rest starts with ' - msg', ' STATUS', '' etc.
+
+    Parameters are matched as balanced brackets (r5 ruling 8), so `t[[a] - b]` stays whole. With
+    `message=False` (PASSED summary lines, `-v` status lines: nothing but a status can follow the ID),
+    the ID runs to the last `]` that is followed only by the end or a status word.
+    """
+    pos = _param_start(text)
+    if pos is None:
+        # No '::' (e.g. a collection error on a file): the ID ends at ' - ' or a status word.
+        end = re.search(r"\s+-\s|\s+(?:" + "|".join(_WORDS) + r")\b|\s*\[\s*\d+%\]|$", text)
+        return text[:end.start()].strip(), text[end.start():]
     if text.startswith("[", pos):
         closes = [i for i in range(pos + 1, len(text)) if text[i] == "]" and _AFTER_ID.match(text, i + 1)]
         if not message:
@@ -122,6 +154,7 @@ class JudgeOutput:
         self.problems: List[str] = []
         self.fail_aliases: set = set()
         self.names_missing = False
+        self.ambiguous: List[dict] = []
 
     def add_pass(self, name: str) -> None:
         self.passed.append(name)
@@ -165,6 +198,7 @@ class JudgeOutput:
             "final_counts": self.final_counts,
             "problems": self.problems,
             "names_missing": self.names_missing,
+            "ambiguous": self.ambiguous,
         }
 
 
@@ -183,6 +217,41 @@ def _record(result: JudgeOutput, word: str, name: str, message: str, verbose: Di
     verbose.setdefault(name, set()).add(word)
 
 
+_FAILURE_TITLE = re.compile(r"^_{2,} (.+?) _{2,}$")
+
+
+def _known_names(lines: List[str]) -> Tuple[Dict[str, set], set]:
+    """Names to resolve an ambiguous summary line: `-v` lines (name -> status words) and failure titles."""
+    verbose: Dict[str, set] = {}
+    titles = set()
+    section = "start"
+    for line in lines:
+        if _SESSION.match(line):
+            section = "progress"
+        elif _SUMMARY.match(line) or _FINAL.match(line):
+            section = "summary"
+        elif _BANNER.match(line):
+            section = line.strip("= ").strip()
+        elif section in ("start", "progress") and "::" in line and _PERCENT.search(line):
+            name, tail = split_nodeid(_PERCENT.sub("", line), message=False)
+            word = tail.strip().split(" ", 1)[0] if tail.strip() else ""
+            if word in _WORDS:
+                verbose.setdefault(name, set()).add(word)
+        elif section in ("FAILURES", "ERRORS"):
+            title = _FAILURE_TITLE.match(line)
+            if title:
+                titles.add(title.group(1))
+    return verbose, titles
+
+
+def _resolve(word: str, rest: str, verbose: Dict[str, set], titles: set) -> Optional[Tuple[str, str]]:
+    candidates = split_candidates(rest)
+    if len(candidates) == 1:
+        return candidates[0]
+    known = [c for c in candidates if word in verbose.get(c[0], ()) or short_name(c[0]) in titles]
+    return known[0] if len(known) == 1 else None
+
+
 def _is_pytest(lines: List[str]) -> bool:
     return any(_SESSION.match(line) or _SUMMARY.match(line) or _FINAL.match(line) for line in lines)
 
@@ -198,6 +267,7 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
     # Only the LAST short test summary is pytest's own; earlier ones were printed by tests (N13).
     summaries = [index for index, line in enumerate(lines) if _SUMMARY.match(line)]
     last_summary = summaries[-1] if summaries else -1
+    verbose, titles = _known_names(lines)
     for index, line in enumerate(lines):
         if _SESSION.match(line):
             section = "progress"
@@ -234,7 +304,15 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
                 if group:
                     summed_skips += int(group.group(1))
                     continue
-            name, tail = split_nodeid(rest, message=word != "PASSED")
+            if word == "PASSED":
+                name, tail = split_nodeid(rest, message=False)
+            else:
+                chosen = _resolve(word, rest, verbose, titles)
+                if chosen is None:  # r6 ruling 13: not unique even with -v and the failure titles
+                    result.ambiguous.append({"word": word, "line": rest[:300],
+                                             "candidates": [c[0] for c in split_candidates(rest)]})
+                    continue
+                name, tail = chosen
             message = tail.split(" - ", 1)[1] if " - " in tail else ""
             _record(result, word, name, message, statuses)
             continue
@@ -271,7 +349,8 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
         if not result.names_missing and len(passed_names) != counts.get("passed", 0):
             result.problems.append(f"通过名单 {len(passed_names)} 条，和最后计数行的 {counts.get('passed', 0)} passed 不一致")
         failed_names = {n for n, v in result.failed.items() if v["kind"] != "error"}
-        if len(failed_names) != counts.get("failed", 0):
+        unresolved = sum(1 for entry in result.ambiguous if entry["word"] == "FAILED")
+        if len(failed_names) + unresolved != counts.get("failed", 0):
             result.problems.append(f"失败名单 {len(failed_names)} 条，和最后计数行的 {counts.get('failed', 0)} failed 不一致")
 
 

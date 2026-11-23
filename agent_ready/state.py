@@ -13,9 +13,9 @@ import json
 import os
 import re
 import stat
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, List, Optional
 from uuid import uuid4
 
 from . import gitio
@@ -30,29 +30,58 @@ def format_time(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-_ISO = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})")
+_DATETIME = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?"
+                       r"(Z|z|[+-]\d{2}(?::?\d{2})?)")
+_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+
+
+def _zone(text: str) -> Optional[timezone]:
+    if text in ("Z", "z"):
+        return timezone.utc
+    digits = text[1:].replace(":", "")
+    hours, minutes = int(digits[:2]), int(digits[2:4] or 0)
+    if hours > 23 or minutes > 59:
+        return None
+    offset = timedelta(hours=hours, minutes=minutes)
+    return timezone(offset if text[0] == "+" else -offset)
 
 
 def parse_time(value: object) -> Optional[datetime]:
-    """Parse an ISO-8601 timestamp that carries a timezone; None when invalid."""
-    if not isinstance(value, str) or not _ISO.fullmatch(value.strip()):
+    """The one time parser (r6 ruling 7), in UTC; None when it cannot be parsed.
+
+    ISO 8601 date-times need a zone (`Z`, `+08:00`, `+0800`, `+08`) and may carry fractional seconds; a
+    bare date means the end of that day, 23:59:59Z. A date-time without a zone is not guessed.
+    """
+    if not isinstance(value, str):
         return None
-    raw = value.strip().replace(" ", "T")
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    elif re.search(r"[+-]\d{4}$", raw):
-        raw = raw[:-2] + ":" + raw[-2:]
+    text = value.strip()
     try:
-        parsed = datetime.fromisoformat(raw)
+        match = _DATETIME.fullmatch(text)
+        if match:
+            year, month, day, hour, minute, second, fraction, zone = match.groups()
+            tz = _zone(zone)
+            if tz is None:
+                return None
+            micro = int((fraction or "0")[:6].ljust(6, "0"))
+            return datetime(int(year), int(month), int(day), int(hour), int(minute), int(second or 0), micro,
+                            tzinfo=tz).astimezone(timezone.utc)
+        match = _DATE.fullmatch(text)
+        if match:
+            year, month, day = match.groups()
+            return datetime(int(year), int(month), int(day), 23, 59, 59, tzinfo=timezone.utc)
     except ValueError:
         return None
-    return parsed.astimezone(timezone.utc)
+    return None
 
 
-def find_time(value: str) -> Optional[datetime]:
-    """First timezone-qualified ISO-8601 timestamp inside free text."""
-    match = _ISO.search(value or "")
-    return parse_time(match.group(0)) if match else None
+def find_times(value: str) -> List[datetime]:
+    """Every zoned ISO 8601 date-time inside free text, parsed by `parse_time`."""
+    found = []
+    for match in _DATETIME.finditer(value or ""):
+        parsed = parse_time(match.group(0))
+        if parsed is not None:
+            found.append(parsed)
+    return found
 
 
 def read_json(path: Path) -> dict:

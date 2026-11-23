@@ -43,19 +43,22 @@ HITL_CAUSES = ("planned-hitl", "hitl-retest")
 COMMON = ("id", "type", "task", "at")
 FIELDS = {
     "align": {"required": ("components", "owner_minutes", "outcome"),
-              "optional": ("difficulty", "risk", "hitl_plan", "approval_ref", "approved_at", "approved_sha256")},
-    "start": {"required": ("alignment_ref", "base_ref", "base_commit"), "optional": ("approved_sha256",)},
+              "optional": ("difficulty", "risk", "hitl_plan", "approval_ref", "approved_at", "approved_sha256",
+                           "supplement_sha256", "approval_source_sha256")},
+    "start": {"required": ("alignment_ref", "base_ref", "base_commit"),
+              "optional": ("approved_sha256", "approval_line_sha256", "approval_source_sha256")},
     "status": {"required": ("status",), "optional": ()},
     "contact": {"required": ("components", "cause", "summary", "evidence_ref", "answer_source", "owner_minutes"),
                 "optional": ("q", "hitl_item")},
     "defect": {"required": ("component", "path", "from", "q", "fix", "regression", "regression_kind"),
                "optional": ()},
-    "deliver": {"required": ("delivery_note_ref", "head_ref", "head_commit", "computed"), "optional": ()},
+    "deliver": {"required": ("delivery_note_ref", "head_ref", "head_commit", "computed"), "optional": ("review_sha256",)},
     "audit": {"required": ("auditor", "checked_scope", "unauthorized"), "optional": ()},
     "correction": {"required": ("target", "fields"), "optional": ("by", "reason", "evidence_ref", "evidence_sha256")},
 }
 # Facts the CLI derives itself, and identity; a correction cannot overwrite them.
-DERIVED = {"base_commit", "head_commit", "computed", "evidence_sha256", "approved_sha256"}
+DERIVED = {"base_commit", "head_commit", "computed", "evidence_sha256", "approved_sha256", "approval_line_sha256",
+           "approval_source_sha256", "supplement_sha256", "review_sha256"}
 # Identity, and the first align's difficulty and risk (SPEC §5.1: fixed for grouping).
 IMMUTABLE = {"id", "type", "task", "component", "difficulty", "risk"}
 # A switch must not reach the run baseline, the loader or git (N3).
@@ -307,19 +310,18 @@ LOWERING_KINDS = ("unauthorized", "cause", "human", "from", "owner_minutes", "at
 
 
 def evidence_checker(root: Path):
-    """correction -> True when its evidence_ref is readable and (if recorded) its content hash is unchanged."""
-    from .docs import pointer_exists  # local: docs does not depend on the ledger
-    from .profile import resolve, split_pointer
+    """correction -> True when its evidence_ref is readable and (if recorded) the text it points to is unchanged.
+
+    `文件#小节` binds that section only, a bare path the whole file (r6 ruling 6).
+    """
+    from .docs import pointer_digest, pointer_exists  # local: docs does not depend on the ledger
 
     def check(correction: dict) -> bool:
         ref = correction.get("evidence_ref")
         if not _nonempty(ref) or not pointer_exists(root, ref):
             return False
         recorded = correction.get("evidence_sha256")
-        if recorded:
-            path = resolve(root, split_pointer(ref)[0])
-            return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == recorded
-        return True
+        return not recorded or pointer_digest(root, ref) == recorded
     return check
 
 
@@ -331,9 +333,42 @@ def approved_sha256(root: Path, alignment_ref: str) -> Optional[str]:
 
 
 def evidence_sha256(root: Path, ref: str) -> Optional[str]:
-    from .profile import resolve, split_pointer
-    path = resolve(root, split_pointer(ref)[0])
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    from .docs import pointer_digest
+    return pointer_digest(root, ref)
+
+
+def approval_bindings(root: Path, alignment_ref: str, supplement: Optional[int] = None) -> dict:
+    """What a start (first approval) or the n-th realign (supplement index) binds (r6 rulings 3, 6)."""
+    from .docs import approvals, line_sha256, pointer_digest, read_pointer
+    content = read_pointer(root, alignment_ref)
+    if content is None:
+        return {}
+    found = approvals(content)
+    entry = found["first"] if supplement is None else (
+        found["supplements"][supplement] if supplement < len(found["supplements"]) else None)
+    if entry is None:
+        return {}
+    bound = {("approval_line_sha256" if supplement is None else "supplement_sha256"): line_sha256(entry["line"])}
+    digest = pointer_digest(root, entry["source"]) if entry["source"] else None
+    if digest:
+        bound["approval_source_sha256"] = digest
+    if supplement is not None:
+        bound["_entry"] = entry
+    return bound
+
+
+def review_bindings(root: Path, delivery_note_ref: str) -> Dict[str, str]:
+    """Review-record sources named in delivery item 1, each bound to its section's text (r6 ruling 6)."""
+    from .docs import delivery_item_one, judge_lines, pointer_digest, read_pointer
+    content = read_pointer(root, delivery_note_ref)
+    item = delivery_item_one(content) if content is not None else None
+    bound = {}
+    for entry in judge_lines(item or [], ["_"]):
+        if entry["kind"] == "review" and entry["source"]:
+            digest = pointer_digest(root, entry["source"])
+            if digest:
+                bound[entry["source"]] = digest
+    return bound
 
 
 def correction_problems(target: dict, correction: dict, evidence_check=None) -> List[str]:
@@ -898,6 +933,16 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
             digest = approved_sha256(root, task.alignment_ref)
             if digest:
                 fields["approved_sha256"] = digest  # binds the revised body this re-approval covers
+            # The n-th realign goes with the n-th `补充批准：` line (r6 ruling 3).
+            number = sum(1 for a in task.by_type["align"] if a.get("outcome") == "realigned")
+            bound = approval_bindings(root, task.alignment_ref, number)
+            entry = bound.pop("_entry", None)
+            fields.update(bound)
+            if entry is not None:
+                if not fields.get("approval_ref") and entry["source"]:
+                    fields["approval_ref"] = entry["source"]
+                if not fields.get("approved_at") and entry["time"] is not None:
+                    fields["approved_at"] = format_time(entry["time"])
     elif etype == "start":
         if not task or not task.by_type["align"]:
             problems.append(f"任务 {event['task']} 还没有 align 事件；先记对齐结果")
@@ -923,6 +968,7 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
             digest = approved_sha256(root, fields["alignment_ref"])
             if digest:
                 fields["approved_sha256"] = digest  # binds the body that was approved before work started
+            fields.update(approval_bindings(root, fields["alignment_ref"]))  # the first approval line and source
     elif etype == "contact":
         if not task:
             problems.append(f"任务 {event['task']} 还没有任何事件；先记 align")
@@ -957,6 +1003,10 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
             fields["computed"] = compute_delivery(root, task.start, when, commit)
         else:
             fields["computed"] = None
+        if fields.get("delivery_note_ref"):
+            reviews = review_bindings(root, fields["delivery_note_ref"])
+            if reviews:
+                fields["review_sha256"] = reviews
     elif etype in ("status", "audit"):
         if not task:
             problems.append(f"任务 {event['task']} 还没有任何事件")

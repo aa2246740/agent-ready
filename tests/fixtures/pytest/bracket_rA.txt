@@ -1,0 +1,27 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 2 items
+
+tests/test_bracket.py .F                                                 [100%]
+
+=================================== FAILURES ===================================
+______________________________ test_case[x] - y] _______________________________
+
+value = 'x] - y'
+
+    @pytest.mark.parametrize("value", ["ok", "x] - y"])
+    def test_case(value):
+>       assert value == "ok"
+E       AssertionError: assert 'x] - y' == 'ok'
+E         
+E         - ok
+E         + x] - y
+
+tests/test_bracket.py:6: AssertionError
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/test_bracket.py::test_case[ok]
+FAILED tests/test_bracket.py::test_case[x] - y] - AssertionError: assert 'x] ...
+========================= 1 failed, 1 passed in 0.02s ==========================

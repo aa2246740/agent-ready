@@ -32,9 +32,10 @@ from typing import Dict, List, Optional, Tuple
 
 from . import gitio
 from .errors import AgentReadyError
+from .docs import pointer_digest
 from .ledger import apply_corrections, evidence_checker, ledger_path, parse_fix, read_events
 from .passlist import function_of, parse_output, path_of
-from .profile import Profile, _is_todo, normalize_relative
+from .profile import Profile, _is_todo, normalize_relative, split_pointer
 from .runner import run_shell
 from .state import (atomic_write, ensure_outside, format_time, json_text, new_id, open_write, parse_time,
                     read_json, repo_state_dir, state_subdir, utc_now, write_file)
@@ -199,6 +200,10 @@ def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict
         elif not any(profile.inside_component(cid, path) for path in located):
             findings.append({"q": "Q3", "blacklist": True,
                              "text": "产品组件的裁判只跑了组件路径以外的测试（拿别处的测试冒充产品行为验收）"})
+    if parsed.get("ambiguous"):
+        lines = "；".join(entry["line"] for entry in parsed["ambiguous"][:3])
+        pending.append((f"pytest 摘要里有用例名拆不出唯一结果，既不算通过也不算失败：{lines}",
+                        "加 -v，或保留失败详情（不要 --tb=no）后重跑 verify"))
     if parsed.get("conflicting"):
         findings.append({"q": "Q3", "blacklist": False,
                          "text": f"同一用例报了两种结果，不算通过：{', '.join(parsed['conflicting'][:5])}"})
@@ -388,7 +393,7 @@ def _missing_cases(root: Path, commit: str, names: List[str]) -> List[str]:
 
 
 RESULT_KEYS = ("protocol", "passed", "failed", "errors", "skipped", "skipped_count", "other", "conflicting",
-               "collected", "final_counts", "problems", "names_missing", "not_in_code")
+               "collected", "final_counts", "problems", "names_missing", "not_in_code", "ambiguous")
 
 
 def structured_result(root: Path, commit: str, text: str) -> dict:
@@ -404,14 +409,37 @@ def structured_result(root: Path, commit: str, text: str) -> dict:
     return result
 
 
+_LOG_CACHE: Dict[tuple, bytes] = {}
+
+
+def clear_log_cache() -> None:
+    """Forget cached log bytes (each CLI command starts empty)."""
+    _LOG_CACHE.clear()
+
+
 def _log_bytes(entry: Optional[dict]) -> Optional[bytes]:
-    """The log's bytes when it exists and matches its recorded hash; read once, used for hash and parse (P3-1)."""
+    """The log's bytes when it exists and matches its recorded hash (P3-1, r6 ruling 15).
+
+    One read per log per command: the bytes are cached by (path, device, inode, size, mtime), so the hash
+    check and every parse reuse the same read, and a changed or replaced file is read again.
+    """
     if not isinstance(entry, dict) or not entry.get("log") or not entry.get("log_sha256"):
         return None
     path = Path(entry["log"])
-    if not path.is_file():
+    try:
+        info = os.stat(path)
+    except OSError:
         return None
-    data = path.read_bytes()
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    data = _LOG_CACHE.get(key)
+    if data is None:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        _LOG_CACHE[key] = data
     return data if hashlib.sha256(data).hexdigest() == entry["log_sha256"] else None
 
 
@@ -455,7 +483,7 @@ def receipt_intact(root: Path, receipt: dict) -> bool:
 def evidence_problems(result: dict, exit_code: int) -> List[str]:
     """Contradictions that void the whole run as evidence (P1-1)."""
     problems = list(result.get("problems") or [])
-    failures = bool(result["failed"] or result["errors"])
+    failures = bool(result["failed"] or result["errors"] or result.get("ambiguous"))
     if result["passed"] and not failures and exit_code != 0:
         problems.append(f"名单全通过但退出码是 {exit_code}")
     if failures and exit_code == 0:
@@ -567,10 +595,9 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
             problems.append(f"收据缺 result.{key}")
     if problems:
         return problems
-    log = Path(run["log"])
-    if not log.is_file():
+    if not Path(run["log"]).is_file():
         problems.append("原始运行日志不见了")
-    elif hashlib.sha256(log.read_bytes()).hexdigest() != run["log_sha256"]:
+    elif _log_bytes(run) is None:  # the same cached read raw_log_problems parses (P3-1)
         problems.append("原始运行日志的哈希对不上")
     if receipt["commit"] != (head or gitio.head(root)):
         problems.append("提交变了")
@@ -633,63 +660,99 @@ def _rejudge(receipt: dict) -> Optional[str]:
     return None
 
 
-def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = None) -> List[str]:
-    """Re-read everything an injection receipt relies on (P1-2, r5 ruling 4); [] when it still holds.
+def _reparsed(entry: dict) -> Optional[dict]:
+    """The result of a stored run re-parsed from its own log (names missing from the commit dropped as stored)."""
+    data = _log_bytes(entry.get("run"))
+    if data is None:
+        return None
+    result = parse_output(data.decode("utf-8", "replace")).as_dict()
+    dropped = set((entry.get("result") or {}).get("not_in_code") or [])
+    result["passed"] = [name for name in result["passed"] if name not in dropped]
+    return result
 
-    With `by_id`, a reused current-suite receipt must still have its setup and judge logs intact.
+
+def _current_side_problems(receipt: dict, by_id: Dict[str, dict]) -> List[str]:
+    """Re-read the current-version evidence an injection relied on (r6 rulings 9, 10, 12)."""
+    case = receipt.get("case", "")
+    if receipt.get("current_receipt"):
+        reused = by_id.get(receipt["current_receipt"])
+        if reused is None:
+            return ["引用的现行套件收据不见了"]
+        problems = []
+        if reused.get("setup") and not _log_ok(reused["setup"]):
+            problems.append("引用的现行套件收据的 setup 日志不见了或哈希不对")
+        again = _reparsed(reused)
+        if again is None:
+            problems.append("引用的现行套件收据的 judge 日志不见了或哈希不对")
+        elif case not in again["passed"] or evidence_problems(again, (reused.get("run") or {}).get("exit_code")):
+            problems.append("引用的现行套件收据按原始日志重新核对，这条用例没有干净地通过")
+        if reused.get("outcome") != "ran" or not (reused.get("cleanup") or {}).get("ok") \
+                or any(f.get("blacklist") for f in reused.get("findings") or []):
+            problems.append("引用的现行套件收据没跑通、清理失败或命中黑名单")
+        return problems
+    current = receipt.get("current_run") or {}
+    if not current:
+        return ["缺现行版本通过的证据"]
+    problems = []
+    if current.get("setup") and not _log_ok(current["setup"]):
+        problems.append("现行版本运行的 setup 日志不见了或哈希不对")
+    again = _reparsed(current)
+    if again is None:
+        problems.append("现行版本运行的 judge 日志不见了或哈希不对")
+    else:
+        contradictions = run_problems(dict(current, result=again), case)
+        if contradictions or case not in again["passed"]:
+            problems.append("现行版本的定向运行按原始日志重新核对不成立：" + "；".join(contradictions or ["用例没通过"]))
+    if not (current.get("cleanup") or {}).get("ok"):
+        problems.append("现行版本运行的副本清理失败")
+    return problems
+
+
+def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = None) -> List[str]:
+    """Re-read everything an injection receipt relies on; [] when it still holds.
+
+    blocked, not-blocked and the tool's not-applicable all re-read both runs (setup and judge logs), both
+    cleanups and the verdict re-derived from the logs (r6 rulings 9, 10); a reused current-suite receipt
+    is re-read in full (r6 ruling 12). Manual not-applicable re-reads its `file#section` evidence.
     """
+    by_id = by_id or {}
     outcome = receipt.get("outcome")
-    problems: List[str] = []
-    if outcome in ("blocked", "not-blocked"):
-        current = receipt.get("current_run") or {}
-        if receipt.get("current_receipt") and by_id is not None:
-            reused = by_id.get(receipt["current_receipt"])
-            if reused is None or not _log_ok(reused.get("run")) or (reused.get("setup") and not _log_ok(reused["setup"])):
-                problems.append("引用的现行套件收据不见了，或它的 setup / judge 日志不在了")
-        if current:
-            for part in ("setup", "run"):
-                if current.get(part) and not _log_ok(current[part]):
-                    problems.append(f"现行版本运行的 {part} 日志不见了或哈希不对")
-            if not (current.get("cleanup") or {}).get("ok"):
-                problems.append("现行版本运行的副本清理失败")
-        elif not receipt.get("current_receipt"):
-            problems.append("缺现行版本通过的证据")
-        prefix = receipt.get("prefix") or {}
-        if not prefix.get("run"):
-            problems.append("缺修复前产品的运行记录")
-        for part in ("setup", "run"):
-            if prefix.get(part) and not _log_ok(prefix[part]):
-                problems.append(f"修复前产品运行的 {part} 日志不见了或哈希不对")
-        if not (prefix.get("cleanup") or {}).get("ok"):
-            problems.append("修复前产品运行的副本清理失败")
-        construction = receipt.get("construction") or {}
-        if construction.get("method") == "switch":
-            if not construction.get("product_readers"):
-                problems.append("缺开关影响产品行为的证据")
-        elif not (construction.get("diff_stat") or "").strip():
-            problems.append("缺修复前产品与现行产品的差异证据")
-        if not problems:
-            problem = _rejudge(receipt)
-            if problem:
-                problems.append(problem)
-    elif outcome == "not-applicable":
-        kind = receipt.get("na_kind")
-        if kind == "manual":
-            evidence = receipt.get("evidence") or {}
-            path = Path(evidence.get("path") or "")
-            if not (receipt.get("by") and receipt.get("na_reason")):
-                problems.append("手工标注的不适用缺 by 或 reason")
-            elif not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != evidence.get("sha256"):
-                problems.append("手工标注的不适用依据不见了或内容变了")
-        elif kind == "tool":
-            if not _log_ok(receipt.get("na_evidence")):
-                problems.append("工具判定的不适用缺日志或日志哈希不对")
-            elif (receipt.get("construction") or {}).get("outcome") != "not-applicable":  # not a patch conflict
-                problem = _rejudge(receipt)
-                if problem:
-                    problems.append(problem)
-        else:
-            problems.append("不适用没有记依据")
+    if outcome == "not-applicable" and receipt.get("na_kind") == "manual":
+        evidence = receipt.get("evidence") or {}
+        pointer = (evidence.get("path") or "") + (f"#{evidence['anchor']}" if evidence.get("anchor") else "")
+        if not (receipt.get("by") and receipt.get("na_reason")):
+            return ["手工标注的不适用缺 by 或 reason"]
+        if not evidence.get("path") or pointer_digest(Path("/"), pointer) != evidence.get("sha256"):
+            return ["手工标注的不适用依据不见了或内容变了"]
+        return []
+    if outcome == "not-applicable" and receipt.get("na_kind") != "tool":
+        return ["不适用没有记依据"]
+    if outcome not in ("blocked", "not-blocked", "not-applicable"):
+        return []
+    problems = _current_side_problems(receipt, by_id)
+    construction = receipt.get("construction") or {}
+    if outcome == "not-applicable" and construction.get("outcome") == "not-applicable":  # patch conflict
+        if not _log_ok(receipt.get("na_evidence")):
+            problems.append("补丁冲突的日志不见了或哈希不对")
+        return problems
+    prefix = receipt.get("prefix") or {}
+    setup_failed = bool(prefix.get("setup")) and prefix["setup"].get("exit_code") != 0
+    if not prefix.get("run") and not setup_failed:
+        problems.append("缺修复前产品的运行记录")
+    for part in ("setup", "run"):
+        if prefix.get(part) and not _log_ok(prefix[part]):
+            problems.append(f"修复前产品运行的 {part} 日志不见了或哈希不对")
+    if not (prefix.get("cleanup") or {}).get("ok"):
+        problems.append("修复前产品运行的副本清理失败")
+    if construction.get("method") == "switch":
+        if not construction.get("product_readers"):
+            problems.append("缺开关影响产品行为的证据")
+    elif not (construction.get("diff_stat") or "").strip():
+        problems.append("缺修复前产品与现行产品的差异证据")
+    if not problems:
+        problem = _rejudge(receipt)
+        if problem:
+            problems.append(problem)
     return problems
 
 
@@ -700,7 +763,8 @@ def manual_not_applicable(receipts: List[dict]) -> List[dict]:
         if receipt.get("kind") == "inject" and receipt.get("na_kind") == "manual":
             latest[receipt.get("defect")] = receipt
     return [{"defect": r.get("defect"), "receipt": r.get("id"), "component": r.get("component"), "by": r.get("by"),
-             "reason": r.get("na_reason"), "evidence": (r.get("evidence") or {}).get("path"),
+             "reason": r.get("na_reason"), "evidence": (r.get("evidence") or {}).get("path", "") + (
+                 f"#{r['evidence']['anchor']}" if (r.get("evidence") or {}).get("anchor") else ""),
              "valid": not inject_evidence_problems(r, {x.get("id"): x for x in receipts})} for r in latest.values()]
 
 
@@ -846,8 +910,11 @@ def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect:
 
 
 def _targeted_problem(result: dict, case: str) -> Optional[str]:
+    """Other cases ran; a collection error of the case's own file is not another case (r6 ruling 11)."""
+    own_file = path_of(case)
     others = [name for name in (list(result["passed"]) + list(result["failed"]) + result["errors"]
-                                + result["skipped"] + result["other"] + result["conflicting"]) if name != case]
+                                + result["skipped"] + result["other"] + result["conflicting"])
+              if name != case and not (own_file and name == own_file)]
     if others:
         return f"裁判不支持定向运行：除了 {case} 还跑了 {', '.join(sorted(set(others))[:3])}"
     return None
@@ -904,9 +971,12 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     members, _ = injection_sample(machine_defects(events, cid, check), receipts, head, snapshot, judge_key(judge), env_fp)
     if defect_id not in [m["id"] for m in members]:
         raise AgentReadyError(f"取样不挑：组件 {cid} 当前应取 {[m['id'] for m in members]}，不是 {defect_id}")
-    if not_applicable is not None and (not evidence or not Path(evidence).is_file() or not (by or "").strip()
-                                       or not not_applicable.strip()):
-        raise AgentReadyError("手工标“不适用”必须带 --by（谁）、原因和 --evidence（能回读的证据文件）")
+    evidence_path, evidence_anchor = split_pointer(evidence or "")
+    evidence_file = Path(evidence_path).expanduser().resolve() if evidence_path else None
+    evidence_sha = pointer_digest(Path("/"), f"{evidence_file}#{evidence_anchor}" if evidence_anchor else str(evidence_file)) \
+        if evidence_file is not None else None
+    if not_applicable is not None and (evidence_sha is None or not (by or "").strip() or not not_applicable.strip()):
+        raise AgentReadyError("手工标“不适用”必须带 --by（谁）、原因和 --evidence（能回读的证据文件，或 `文件#小节`）")
     if not_applicable is not None:
         latest = _latest_inject(receipts, defect, head, snapshot, judge_key(judge), env_fp)
         if latest is not None and latest.get("outcome") == "not-blocked":
@@ -920,8 +990,8 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     if not_applicable is not None:
         receipt.update({"outcome": "not-applicable", "reason": f"评估方标注：{not_applicable}", "na_kind": "manual",
                         "by": by.strip(), "na_reason": not_applicable.strip(),
-                        "evidence": {"path": str(Path(evidence).resolve()),
-                                     "sha256": hashlib.sha256(Path(evidence).read_bytes()).hexdigest()}})
+                        "evidence": {"path": str(evidence_file), "anchor": evidence_anchor,
+                                     "sha256": evidence_sha}})  # a `#section` binds that section only (r6 ruling 6)
     else:
         blocked = _preflight(profile, cid)
         if blocked:
@@ -947,6 +1017,25 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     return receipt
 
 
+def run_problems(ran: dict, case: str) -> List[str]:
+    """Contradictions in one targeted run (r6 ruling 9): result, exit code, collection and timeout must agree.
+
+    The same check runs when a receipt is issued and when it is re-read from the logs.
+    """
+    run = ran.get("run")
+    result = ran.get("result") or {}
+    if not run:
+        return ["没有运行记录"]
+    if run.get("timed_out"):
+        return ["定向运行超时"]
+    if result.get("protocol") == "unknown":
+        return ["识别不了通过名单协议"]
+    problems = evidence_problems(result, run.get("exit_code"))
+    if result.get("ambiguous"):
+        problems.append("pytest 摘要里有用例名拆不出唯一结果")
+    return problems
+
+
 def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id):
     """Does the case pass on the current version? (None = cannot tell, details)."""
     current, problems = current_receipt(root, profile, cid, receipts, snapshot, head)
@@ -955,14 +1044,21 @@ def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_roo
         return case in current["result"]["passed"], {"receipt": current["id"]}
     ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-current")
     result = ran.get("result")
+    if ran.get("setup") and ran["setup"].get("exit_code") != 0:
+        return None, {"run": ran, "reason": "现行版本的 setup 没过"}
     if not result:
         return None, {"run": ran, "reason": "现行版本的定向运行没跑起来"}
+    contradictions = run_problems(ran, case)
+    if contradictions:
+        return None, {"run": ran, "reason": "现行版本的定向运行自相矛盾：" + "；".join(contradictions)}
     problem = _targeted_problem(result, case)
     if problem:
         return None, {"run": ran, "reason": problem}
     return case in result["passed"], {"run": ran}
 
 
+_CANNOT_IMPORT = re.compile(r"ImportError: cannot import name")
+_NO_MODULE = re.compile(r"No module named")
 _ENVIRONMENT = re.compile(r"No such file or directory|not found|找不到|缺少|Permission denied|权限|EACCES|ENOENT|"
                           r"command not found|No module named|Could not resolve|Connection refused|network", re.I)
 
@@ -1001,18 +1097,28 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
                 "stage": "setup"}
     if not run:
         return {"outcome": "pending", "reason": "缺修复前产品的运行记录", "how": "重做注入"}
-    if run.get("timed_out"):
-        return {"outcome": "pending", "reason": "注入运行超时", "how": "调大 judge.timeout_s 后重做"}
-    if result.get("protocol") == "unknown":
-        return {"outcome": "pending", "reason": "识别不了通过名单协议", "how": "修好裁判输出后重做"}
+    contradictions = run_problems({"run": run, "result": result}, case)
+    if contradictions:  # decided when issuing, with the same check the re-read uses (r6 ruling 9)
+        return {"outcome": "pending", "reason": "修复前产品的定向运行自相矛盾：" + "；".join(contradictions),
+                "how": "让裁判的结果、退出码和收集一致后重做注入"}
     problem = _targeted_problem(result, case)
     if problem:
         return {"outcome": "pending", "reason": problem, "how": "让裁判按 AGENT_READY_CASE 只跑这一条（或把其他用例标 DESELECTED）"}
-    file_errors = [name for name in result.get("errors", []) if "::" not in name]
+    own_file = path_of(case)
+    collection = [name for name in result.get("errors", []) if own_file and name == own_file]
+    if collection:  # the case's own file did not collect (r6 ruling 11)
+        if _NO_MODULE.search(log_text) or environment:
+            found = _NO_MODULE.search(log_text) or environment
+            return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品收集失败（{found.group(0)}）",
+                    "how": "补齐依赖或输入后重做"}
+        if _CANNOT_IMPORT.search(log_text) or _INCOMPATIBLE.search(log_text):
+            return {"outcome": "not-applicable", "stage": "run",
+                    "reason": "修复前的产品收集失败（导入不到现行测试要的名字），现行版本在同一环境收集并通过（接口不兼容）"}
+        return {"outcome": "pending", "reason": "修复前的产品收集失败，原因判不了", "how": "核对收集错误后重做"}
     failure = result.get("failed", {}).get(case)
-    if file_errors or (failure and (failure["kind"] == "error" or _INCOMPATIBLE.search(failure["message"]))):
+    if failure and (failure["kind"] == "error" or _INCOMPATIBLE.search(failure["message"])):
         if environment:
-            return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品导入或收集失败（{environment.group(0)}）",
+            return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品导入或运行失败（{environment.group(0)}）",
                     "how": "补齐依赖或输入后重做"}
         return {"outcome": "not-applicable", "reason": "修复前的产品导入或收集失败，现行版本能收集并通过（接口不兼容）",
                 "stage": "run"}

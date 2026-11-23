@@ -1,0 +1,6 @@
+import pytest
+
+
+@pytest.mark.parametrize("value", ["ok", "x] - y"])
+def test_case(value):
+    assert value == "ok"

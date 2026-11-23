@@ -17,7 +17,8 @@ ALIGNMENT = """# 对齐单：负数加法　（任务号 {task}，难度 standar
 2. 我的判断：能做，依据 `docs/CONSTRAINTS.md#只用标准库`。
 
 ## 技术附页
-- 验收表：| 1 | 负数加法 | app | 机器：`{case}` |
+- 验收表：| # | 条目 | 组件 | 判法 |
+| 1 | 负数加法 | app | 机器：`{case}` |
 
 主人批准：同意（{approved}，records/approvals.md#{task}）
 ────────── 批准线（线下只追加交付说明）──────────
@@ -41,8 +42,9 @@ class StatusTestCase(RepoTestCase):
         self.write(path, ALIGNMENT.format(task=task, case=case, approved=approved))
         approvals = self.root / "records/approvals.md"
         previous = approvals.read_text(encoding="utf-8") if approvals.exists() else "# 批准记录\n"
-        # Since impl r4 the approval record must name the task and the approval time (P1-4).
-        approvals.write_text(previous + f"\n## {task}\n\n- {task} {approved} 主人在会话里同意了对齐单。\n",
+        # Since impl r4 the approval record must name the task and the approval time (P1-4); since r6 it
+        # carries the decision as a `决定：` field (r6 ruling 2).
+        approvals.write_text(previous + f"\n## {task}\n\n- {task} {approved} 决定：同意（主人在会话里同意了对齐单）\n",
                              encoding="utf-8")
         self.record("align", "--task", task, "--components", components, "--difficulty", "standard",
                     "--risk", risk, "--owner-minutes", "5", "--outcome", "started", "--at", at)
@@ -58,6 +60,22 @@ class StatusTestCase(RepoTestCase):
             for item in unauthorized or []:
                 args += ["--unauthorized", item]
             self.record(*args)
+
+    def supplement(self, task, approved_at, realign_at="2026-11-20T10:30:00Z", section=None, record=True):
+        """A re-alignment the r6 way: an approval record, a `补充批准：` line under the first approval line
+        (which stays as it was) and the `realigned` align event (r6 ruling 3)."""
+        section = section or f"{task}-realign"
+        with (self.root / "records/approvals.md").open("a", encoding="utf-8") as stream:
+            stream.write(f"\n## {section}\n\n- {task} {approved_at} 决定：同意（主人同意缩小范围）\n")
+        doc = self.root / f"records/{task}.md"
+        lines = doc.read_text(encoding="utf-8").split("\n")
+        index = max(i for i, line in enumerate(lines) if line.startswith(("主人批准：", "补充批准：")))
+        lines.insert(index + 1, f"补充批准：同意（{approved_at}，records/approvals.md#{section}）")
+        doc.write_text("\n".join(lines), encoding="utf-8")
+        if record:
+            self.record("align", "--task", task, "--components", "app", "--owner-minutes", "1", "--outcome",
+                        "realigned", "--at", realign_at, "--approval-ref", f"records/approvals.md#{section}",
+                        "--approved-at", approved_at)
 
     def quiz(self, answers=None, **extra):
         agents = (self.root / "AGENTS.md").read_bytes()

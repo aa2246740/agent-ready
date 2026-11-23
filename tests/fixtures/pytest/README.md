@@ -33,3 +33,27 @@ brackets, ` - ` after an inner `]`, `::`, a skip and one failure):
 | `nested_q_rA.txt` | `-q -rA` | 1 |
 | `nested_rA.txt` | `-rA` | 1 |
 | `nested_v.txt` | `-v` | 1 |
+
+Added in impl r6, with `COLUMNS=80`. From `source_test_bracket.py.txt` (a
+parameter id `x] - y`, so a `] - ` sits inside the id; saved as
+`tests/test_bracket.py`):
+
+| file | options | exit |
+| --- | --- | --- |
+| `bracket_rA.txt` | `-rA` | 1 |
+| `bracket_q_rA.txt` | `-q -rA` | 1 |
+| `bracket_v.txt` | `-v` | 1 |
+| `bracket_rA_tbno.txt` | `-rA --tb=no` (no failure section: the summary line cannot be split uniquely) | 1 |
+
+From `source_test_api.py.txt` (saved as `app/tests/test_api.py`, with
+`app/__init__.py`, `app/tests/__init__.py` and `app/api.py`), each run as
+`-rA app/tests/test_api.py::test_new_name`:
+
+| file | `app/api.py` | exit |
+| --- | --- | --- |
+| `import_pass_rA.txt` | defines `new_name` | 0 |
+| `import_error_rA.txt` | defines only `old_name` (`ImportError: cannot import name`) | 4 |
+| `import_nomodule_rA.txt` | missing (`ModuleNotFoundError: No module named`) | 4 |
+
+The project directory in `rootdir:` and in the traceback paths was replaced
+by `/tmp/proj`; nothing else was edited.

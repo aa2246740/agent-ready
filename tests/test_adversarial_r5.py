@@ -136,7 +136,7 @@ class R5ApprovalTest(StatusTestCase):
 
     def test_adv_r5_p1_4_rejection_in_the_approval_record(self):
         approvals = self.root / "records/approvals.md"
-        approvals.write_text(approvals.read_text(encoding="utf-8").replace("同意了对齐单", "拒绝了对齐单"), encoding="utf-8")
+        approvals.write_text(approvals.read_text(encoding="utf-8").replace("决定：同意", "决定：拒绝"), encoding="utf-8")
         self.assertEqual(self.levels("app")["Q2"], "有")
 
     def test_adv_r5_v14_body_changed_after_approval_until_a_new_approval(self):
@@ -145,19 +145,11 @@ class R5ApprovalTest(StatusTestCase):
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q2"]["level"], "有")
         self.assertIn("批准后改过对齐单正文", " ".join(report["questions"]["Q2"]["notes"]))
-        with (self.root / "records/approvals.md").open("a", encoding="utf-8") as stream:
-            stream.write("\n## T1-realign\n\n- T1 2026-11-20T10:20:00Z 主人同意改成“要快”。\n")
-        self.record("align", "--task", "T1", "--components", "app", "--owner-minutes", "1", "--outcome", "realigned",
-                    "--at", "2026-11-20T10:30:00Z", "--approval-ref", "records/approvals.md#T1-realign",
-                    "--approved-at", "2026-11-20T10:20:00Z")
+        self.supplement("T1", "2026-11-20T10:20:00Z")  # r6 ruling 3: record, `补充批准：` line, realign event
         self.assertEqual(self.levels("app")["Q2"], "在用")
 
     def test_adv_r5_v02_valid_realign_with_timezone_is_in_use(self):
-        with (self.root / "records/approvals.md").open("a", encoding="utf-8") as stream:
-            stream.write("\n## T1-realign\n\n- T1 2026-11-20T18:20:00+08:00 主人同意缩小范围。\n")
-        self.record("align", "--task", "T1", "--components", "app", "--owner-minutes", "1", "--outcome", "realigned",
-                    "--at", "2026-11-20T10:30:00Z", "--approval-ref", "records/approvals.md#T1-realign",
-                    "--approved-at", "2026-11-20T18:20:00+08:00")
+        self.supplement("T1", "2026-11-20T18:20:00+08:00")  # r6 ruling 3
         self.assertEqual(self.levels("app")["Q2"], "在用")
 
 

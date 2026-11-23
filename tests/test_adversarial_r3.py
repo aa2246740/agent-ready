@@ -246,11 +246,8 @@ class N4To10LedgerAndStatusTest(StatusTestCase):
         self.assertIn("重新对齐", " ".join(report["questions"]["Q2"]["notes"]))
 
     def realign(self, task, approved_at, realign_at="2026-11-20T10:30:00Z"):
-        with (self.root / "records/approvals.md").open("a", encoding="utf-8") as stream:
-            stream.write(f"\n## {task}-realign\n\n- {task} {approved_at} 主人同意缩小范围。\n")
-        self.record("align", "--task", task, "--components", "app", "--owner-minutes", "1", "--outcome", "realigned",
-                    "--at", realign_at, "--approval-ref", f"records/approvals.md#{task}-realign",
-                    "--approved-at", approved_at)
+        # Since impl r6 a re-alignment also writes its `补充批准：` line in the alignment record (r6 ruling 3).
+        self.supplement(task, approved_at, realign_at)
 
     def test_adv_n10_approval_before_realign_record_passes(self):
         # align 10:00 < approved 10:20 <= realign recorded 10:30 < deliver 11:00

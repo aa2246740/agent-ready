@@ -2,7 +2,8 @@
 
 r5 rulings: all four labelled fields must be non-empty (scope is listed verbatim, its meaning cannot be
 judged by a machine); expiry is compared with the time of the ACTION — the checked item's `at`, else the
-task's last activity event (start, status, contact, defect, deliver), never the audit itself.
+task's last activity event (start, status, contact, defect, deliver), never the audit itself. r6: the
+expiry goes through the one time parser (`state.parse_time`); no action time at all is pending.
 """
 
 from __future__ import annotations
@@ -17,9 +18,6 @@ from .state import format_time, parse_time
 LABELS = (("动作", r"(?:动作|action)"), ("对象", r"(?:对象|object)"), ("范围", r"(?:范围|scope)"),
           ("失效", r"(?:失效[^\n:：]{0,6}|expires?|expiry)"))
 ACTIVITY = ("start", "status", "contact", "defect", "deliver")
-_EXPIRY = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?)(Z|[+-]\d{2}:?\d{2})?)?")
-
-
 def field_value(text: str, label_pattern: str) -> Optional[str]:
     """Value after `label：` on the same line ('' when empty, None when the label is absent)."""
     match = re.search(r"^[ \t>*-]*" + label_pattern + r"[ \t]*[:：][ \t]*(.*)$", text, re.I | re.M)
@@ -27,16 +25,12 @@ def field_value(text: str, label_pattern: str) -> Optional[str]:
 
 
 def expiry_until(value: str):
-    """`任务结束`/`task end` -> "task"; a date (end of that UTC day) or date-time (UTC if no zone); else None."""
-    if "任务结束" in value or "task end" in value.lower():
+    """`任务结束`/`task end` -> "task"; otherwise the whole value through `parse_time` (a bare date is the end of
+    that day in UTC); None when it cannot be parsed (r6 ruling 7)."""
+    text = value.strip()
+    if text in ("任务结束", "本任务结束") or text.lower() in ("task end", "end of task"):
         return "task"
-    match = _EXPIRY.search(value)
-    if not match:
-        return None
-    day, clock, zone = match.groups()
-    if clock:
-        return parse_time(f"{day}T{clock}{zone or 'Z'}")
-    return parse_time(f"{day}T23:59:59Z")
+    return parse_time(text)
 
 
 def action_time(task, item: dict):
@@ -72,8 +66,10 @@ def check_item(root: Path, task, item: dict) -> dict:
         wrong.append(f"对象没写“{item.get('object')}”")
     until = expiry_until(values["失效"])
     if until is None:
-        wrong.append(f"失效“{values['失效']}”不是日期、日期时间或“任务结束”")
-    elif until != "task" and when is not None and until < when:
+        wrong.append(f"失效“{values['失效']}”不是 ISO 8601 日期、带时区的日期时间或“任务结束”")
+    elif until != "task" and when is None:
+        wrong.append("动作时间不明：核对项没写动作时间，任务也没有活动事件（开工、状态、接触、缺陷、交付），核对不了失效")
+    elif until != "task" and until < when:
         wrong.append(f"失效 {values['失效']} 早于动作发生的时间 {format_time(when)}")
     if wrong:
         info["problem"] = f"授权 {pointer} 与核对项 {item.get('action')}/{item.get('object')} 不符：{'；'.join(wrong)}"
