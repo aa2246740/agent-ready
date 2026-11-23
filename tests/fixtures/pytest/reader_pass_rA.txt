@@ -1,0 +1,12 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 1 item
+
+app/tests/test_reader.py .                                               [100%]
+
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED app/tests/test_reader.py::test_reader
+============================== 1 passed in 0.01s ===============================

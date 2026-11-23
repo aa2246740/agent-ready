@@ -414,6 +414,61 @@ def parse_output(text: str) -> JudgeOutput:
     return result
 
 
+_TB_ERROR = re.compile(r"^E\s+([A-Za-z_][\w.]*)(?::[ \t]?(.*))?$")
+_TYPED_MESSAGE = re.compile(r"^([A-Za-z_][\w.]*)(?::[ \t]?(.*))?$")
+_CAPTURED = re.compile(r"^-{2,} Captured .+ -{2,}$")
+
+
+def target_error(text: str, nodeid: str) -> Tuple[Optional[str], str]:
+    """(exception type, message) of one case's own error in real pytest output (r9).
+
+    Read from the case's line in the last short test summary (`FAILED|ERROR <nodeid> - <Type>: <message>`)
+    and from the last `E   <Type>: ...` line of its own traceback block (`<case>`, `ERROR at setup of <case>`,
+    `ERROR collecting <file>`); the block stops at its "Captured stdout/stderr/log" sections, which are never
+    read. The traceback line gives the full message when the summary was cut to the terminal width.
+    (None, "") when the case has no such error.
+    """
+    lines = [strip_ansi(line).rstrip("\r") for line in strip_ansi(text).splitlines()]
+    summaries = [index for index, line in enumerate(lines) if _SUMMARY.match(line)]
+    summary_type, summary_message = None, ""
+    for line in lines[summaries[-1] + 1:] if summaries else []:
+        match = _SUMMARY_LINE.match(line)
+        if not match or match.group(1) not in ("FAILED", "ERROR"):
+            if _BANNER.match(line) or _FINAL.match(line):
+                break
+            continue
+        for name, tail in split_candidates(match.group(2)):
+            if name == nodeid:
+                typed = _TYPED_MESSAGE.match(tail.split(" - ", 1)[1].strip()) if " - " in tail else None
+                if typed:
+                    summary_type, summary_message = typed.group(1), typed.group(2) or ""
+    short = short_name(nodeid) if "::" in nodeid else nodeid
+    titles = {short, f"ERROR at setup of {short}", f"ERROR at teardown of {short}", f"ERROR collecting {nodeid}"}
+    section, mine, capturing = None, False, False
+    tb_type, tb_message = None, ""
+    for line in lines:
+        if _BANNER.match(line) or _SUMMARY.match(line) or _SESSION.match(line):
+            section, mine = line.strip("= ").strip(), False
+            continue
+        if section not in ("FAILURES", "ERRORS"):
+            continue
+        title = _FAILURE_TITLE.match(line)
+        if title:
+            mine, capturing = title.group(1) in titles, False
+            continue
+        if not mine or capturing:
+            continue
+        if _CAPTURED.match(line):
+            capturing = True
+            continue
+        error = _TB_ERROR.match(line)
+        if error:
+            tb_type, tb_message = error.group(1), error.group(2) or ""
+    kind = summary_type or tb_type
+    message = tb_message if tb_type and tb_type == kind and tb_message else summary_message
+    return kind, message
+
+
 def path_of(name: str) -> str:
     """File part of a test name (`path::case` -> path); '' when the name carries no path."""
     if "::" in name:

@@ -91,3 +91,20 @@ Added in impl r8, with `COLUMNS=80`:
 
 The project directory was replaced by `/tmp/proj` and the interpreter path
 was removed from the `-v` platform line; nothing else was edited.
+
+Added in impl r9, with `COLUMNS=80`. From `source_test_reader.py.txt` (saved as
+`app/tests/test_reader.py`; its fixture tries an optional import, prints the
+ImportError and then fails with `RuntimeError`, or with a plain `Exception`
+when `PLAIN_EXCEPTION=1`), each run on `app/tests/test_reader.py::test_reader`:
+
+| file | `app/calc.py` | options | exit |
+| --- | --- | --- | --- |
+| `reader_pass_rA.txt` | defines `faster_reader` | `-rA` | 0 |
+| `reader_fallback_rA.txt` | without `faster_reader` | `-rA` | 1 |
+| `reader_fallback_v.txt` | without `faster_reader` | `-v` | 1 |
+| `reader_fallback_nocap_rA.txt` | without `faster_reader` | `-rA --show-capture=no` | 1 |
+| `reader_exception_rA.txt` | without `faster_reader`, `PLAIN_EXCEPTION=1` | `-rA` | 1 |
+
+And `newer_fixture_import_v.txt`: `source_test_newer.py.txt` without `newer`,
+run with `-v` (exit 1). Paths were replaced by `/tmp/proj` and the
+interpreter path was removed from the `-v` platform line, nothing else.

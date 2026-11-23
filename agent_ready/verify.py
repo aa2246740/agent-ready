@@ -35,7 +35,7 @@ from . import gitio
 from .errors import AgentReadyError
 from .docs import pointer_digest
 from .ledger import apply_corrections, evidence_checker, ledger_path, parse_fix, read_events
-from .passlist import function_of, parse_output, path_of
+from .passlist import function_of, parse_output, path_of, target_error
 from .profile import Profile, _is_todo, normalize_relative, split_pointer
 from .runner import run_shell
 from .state import (atomic_write, ensure_outside, format_time, json_text, new_id, open_write, parse_time,
@@ -674,7 +674,7 @@ def _rejudge(receipt: dict) -> Optional[str]:
     result = _log_result(run) if data is not None else {}
     verdict = prefix_verdict(prefix.get("setup"), run, result, receipt.get("case", ""),
                              bool(receipt.get("current_setup_ok", True)),
-                             _log_text(prefix.get("setup")) + (data.decode("utf-8", "replace") if data else ""))
+                             _log_text(prefix.get("setup")), data.decode("utf-8", "replace") if data else "")
     if verdict["outcome"] != receipt.get("outcome"):
         return f"按原始日志重新判定是 {verdict['outcome']}，和收据里的 {receipt.get('outcome')} 不一致"
     return None
@@ -1084,7 +1084,6 @@ def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_roo
 
 
 _CANNOT_IMPORT = re.compile(r"ImportError: cannot import name")
-_ERROR_TYPE = re.compile(r"\b([A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt))\b")
 _NO_MODULE = re.compile(r"No module named")
 _ENVIRONMENT = re.compile(r"No such file or directory|not found|找不到|缺少|Permission denied|权限|EACCES|ENOENT|"
                           r"command not found|No module named|Could not resolve|Connection refused|network", re.I)
@@ -1105,14 +1104,25 @@ def _current_setup_ok(current: dict, receipts: List[dict]) -> bool:
     return not setup or setup.get("exit_code") == 0
 
 
+def _interface_error(result: dict, run_text: str, name: str) -> Tuple[bool, Optional[str]]:
+    """(is an interface change, exception type) from the case's own error only (r9): pytest's structured
+    error for that node id, never captured output or other logs."""
+    if result.get("protocol") != "pytest":
+        return False, None
+    kind, message = target_error(run_text, name)
+    return kind == "ImportError" and "cannot import name" in message, kind
+
+
 def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, case: str, current_setup_ok: bool,
-                   log_text: str) -> dict:
+                   setup_text: str, run_text: str) -> dict:
     """Outcome of the pre-fix run, stage by stage (r5 ruling 5). Used to decide and to re-check receipts.
 
     not-applicable only when the current version got through the same stage in the same environment and the
     pre-fix failure does not look like a missing input, dependency or permission; not-blocked only when the
-    pre-fix product really ran the case and it passed.
+    pre-fix product really ran the case and it passed. An interface change is read only from the case's own
+    error (`_interface_error`), and from the setup log only when setup itself failed (r9).
     """
+    log_text = setup_text + run_text
     environment = _ENVIRONMENT.search(log_text)
     if setup and setup.get("exit_code") != 0:
         if setup.get("timed_out"):
@@ -1120,7 +1130,7 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
         if not current_setup_ok or environment:
             return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品 setup 失败（{environment.group(0) if environment else '现行版本也没过 setup'}）",
                     "how": "补齐输入、依赖或权限后重做；只有现行版本能过、修复前的过不了才算接口不兼容"}
-        if not _CANNOT_IMPORT.search(log_text):  # r7 ruling 12: only a missing name is an interface change
+        if not _CANNOT_IMPORT.search(setup_text):  # r7 ruling 12: only a missing name is an interface change
             return {"outcome": "pending", "reason": "修复前的产品 setup 失败，但不是导入不到现行代码要的名字，不算接口不兼容",
                     "how": "核对 setup 日志；确是接口变化的，按 `ImportError: cannot import name` 或补丁冲突判"}
         return {"outcome": "not-applicable", "stage": "setup",
@@ -1137,7 +1147,7 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
             found = _NO_MODULE.search(log_text) or environment
             return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品收集失败（{found.group(0)}）",
                     "how": "补齐依赖或输入后重做"}
-        if _CANNOT_IMPORT.search(log_text):
+        if _interface_error(result, run_text, own_file)[0]:
             return {"outcome": "not-applicable", "stage": "run",
                     "reason": "修复前的产品收集失败（导入不到现行测试要的名字），现行版本在同一环境收集并通过（接口不兼容）"}
         return {"outcome": "pending", "reason": "修复前的产品收集失败，但不是导入不到名字，不算接口不兼容",
@@ -1150,17 +1160,17 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
     if failure and failure["kind"] == "error":
         # The target case's own error (collection, setup or fixture) naming a missing name is an interface
         # change (r8 item 3); any other fixture or setup error stays pending, with the way forward.
-        if _CANNOT_IMPORT.search(failure["message"]) or _CANNOT_IMPORT.search(log_text):
+        interface, kind = _interface_error(result, run_text, case)
+        if interface:
             return {"outcome": "not-applicable", "stage": "run",
                     "reason": "修复前的产品上这条用例在 fixture 或 setup 阶段导入不到现行代码要的名字，"
                               "现行版本同一条用例通过（接口不兼容）"}
-        kind = _ERROR_TYPE.search(failure["message"]) or _ERROR_TYPE.search(log_text)
         return {"outcome": "pending",
-                "reason": f"修复前的产品在 fixture 或 setup 阶段出错（错误类型 {kind.group(1) if kind else '未知'}），"
+                "reason": f"修复前的产品在 fixture 或 setup 阶段出错（错误类型 {kind or '未知'}），"
                           "工具判断不了是不是接口变化",
                 "how": "可以用 `verify --inject <缺陷事件号> --not-applicable <原因> --evidence <文件#小节> --by <谁>` "
                        "手工标注，或者换一条缺陷样本"}
-    if failure and _CANNOT_IMPORT.search(failure["message"]):
+    if failure and _interface_error(result, run_text, case)[0]:
         return {"outcome": "not-applicable", "stage": "run",
                 "reason": "修复前的产品导入不到现行测试要的名字，现行版本能收集并通过（接口不兼容）"}
     if case in result.get("passed", []):
@@ -1207,7 +1217,7 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
     current_setup_ok = _current_setup_ok(current, receipts)
     out["current_setup_ok"] = current_setup_ok
     verdict = prefix_verdict(ran.get("setup"), ran.get("run"), ran.get("result") or {}, case, current_setup_ok,
-                             _log_text(ran.get("setup")) + _log_text(ran.get("run")))
+                             _log_text(ran.get("setup")), _log_text(ran.get("run")))
     out.update({"outcome": verdict["outcome"], "reason": verdict["reason"]})
     if verdict["outcome"] == "pending":
         return pending(verdict["reason"], verdict.get("how") or "核对后重做注入")

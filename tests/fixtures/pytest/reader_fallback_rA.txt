@@ -1,0 +1,38 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 1 item
+
+app/tests/test_reader.py E                                               [100%]
+
+==================================== ERRORS ====================================
+________________________ ERROR at setup of test_reader _________________________
+
+    @pytest.fixture
+    def reader():
+        try:
+>           from app.calc import faster_reader
+E           ImportError: cannot import name 'faster_reader' from 'app.calc' (/tmp/proj/app/calc.py)
+
+app/tests/test_reader.py:9: ImportError
+
+During handling of the above exception, another exception occurred:
+
+    @pytest.fixture
+    def reader():
+        try:
+            from app.calc import faster_reader
+        except ImportError as exc:
+            print(f"falling back to the slow reader: ImportError: {exc}")
+            if os.environ.get("PLAIN_EXCEPTION"):
+                raise Exception("fixture input broke")
+>           raise RuntimeError("fixture input timed out")
+E           RuntimeError: fixture input timed out
+
+app/tests/test_reader.py:14: RuntimeError
+---------------------------- Captured stdout setup -----------------------------
+falling back to the slow reader: ImportError: cannot import name 'faster_reader' from 'app.calc' (/tmp/proj/app/calc.py)
+=========================== short test summary info ============================
+ERROR app/tests/test_reader.py::test_reader - RuntimeError: fixture input tim...
+=============================== 1 error in 0.02s ===============================

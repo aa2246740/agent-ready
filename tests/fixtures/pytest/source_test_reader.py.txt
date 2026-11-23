@@ -1,0 +1,19 @@
+import os
+
+import pytest
+
+
+@pytest.fixture
+def reader():
+    try:
+        from app.calc import faster_reader
+    except ImportError as exc:
+        print(f"falling back to the slow reader: ImportError: {exc}")
+        if os.environ.get("PLAIN_EXCEPTION"):
+            raise Exception("fixture input broke")
+        raise RuntimeError("fixture input timed out")
+    return faster_reader
+
+
+def test_reader(reader):
+    assert reader("x") == "x"

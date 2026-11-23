@@ -1,0 +1,20 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collecting ... collected 1 item
+
+app/tests/test_newer.py::test_newer ERROR                                [100%]
+
+==================================== ERRORS ====================================
+_________________________ ERROR at setup of test_newer _________________________
+
+    @pytest.fixture
+    def newer_api():
+>       from app.calc import newer
+E       ImportError: cannot import name 'newer' from 'app.calc' (/tmp/proj/app/calc.py)
+
+app/tests/test_newer.py:6: ImportError
+=========================== short test summary info ============================
+ERROR app/tests/test_newer.py::test_newer - ImportError: cannot import name '...
+=============================== 1 error in 0.02s ===============================
