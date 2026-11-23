@@ -1,25 +1,59 @@
-"""Seven-question states from machine evidence (SPEC §2.3), tiers for pilot data only (§2.4)."""
+"""Seven-question states from machine evidence (SPEC §2.3), tiers for pilot data only (§2.4),
+and the next shortfalls (§7.3)."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from . import entropy as entropy_mod
 from . import gitio
-from .docs import approval, case_names_by_component, cites_any, delivery_item_one, pointer_exists, read_pointer
+from .docs import (approval, case_names_by_component, cites_any, delivery_item_one, item_is_empty, pointer_exists,
+                   read_pointer, source_readable)
 from .ledger import apply_corrections, fold, ledger_path, read_events, recent_tasks
 from .profile import Profile, normalize_relative, resolve, split_pointer
 from .state import atomic_write, format_time, json_text, new_id, parse_time, read_json, repo_state_dir, utc_now
-from .verify import injection_summary, judge_configured, judge_key, load_receipts, machine_defects
+from .verify import code_snapshot, current_receipt, injection_summary, judge_configured, load_receipts, machine_defects
 
 LEVELS = ("无", "有", "在用", "被证实")
 NONE, HAS, IN_USE, PROVEN = range(4)
 QUESTIONS = ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7")
 BLOCKING_DELIVERIES = 5
-_STOP = re.compile(r"停手|stop[ -]?conditions?", re.I)
+QUIZ_VERSION = 1
+SOURCE_EXTENSIONS = {
+    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".kts", ".swift",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".m", ".mm", ".cs", ".rb", ".php", ".scala", ".sh",
+    ".bash", ".zsh", ".lua", ".pl", ".r", ".dart", ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".vue",
+    ".svelte", ".sql", ".s", ".asm", ".zig", ".nim", ".v", ".vhd", ".sv",
+}
+# An executable stop clause: a condition and a stop/ask action in the same sentence (ambiguity 13).
+_CONDITION = re.compile(r"如果|若是|若|遇到|遇上|一旦|凡是|只要|每当|当[^。；;\n]{1,40}时|连续[^。；;\n]{0,12}(?:失败|出错)"
+                        r"|超过|\bif\b|\bwhen(?:ever)?\b|\bunless\b|\bbefore\b", re.I)
+_STOP_ACTION = re.compile(r"停手|停下|停止|暂停|中止|先问|请示|问主人|问机主|回报|\bstop\b|\bhalt\b|\bpause\b|\bask\b", re.I)
+_NEGATED = re.compile(r"(?:没有|无|未|不需要|缺少?)[^。；;\n]{0,6}(?:停手|停止)条件")
+_CONTRACT = re.compile(r"contract", re.I)
+_SENTENCE = re.compile(r"[。；;\n]")
+
+SHORTFALL_TEXT = {
+    "Q1": ("把硬约束、决定和理由写进 knowledge 指向的文件；对齐单批准线以上用 `文件#小节` 引用",
+           "替换散落在聊天和旧文档里的同一条约束", "status 的 Q1 到“在用”", "可避免接触（answer-was-available）"),
+    "Q2": ("按 align 技能写两层对齐单，批准行写时间和可回读的文件出处", "替换口头对齐",
+           "status 的 Q2 到“在用”", "alignment-gap 和可避免接触"),
+    "Q3": ("给产品组件配能输出通过名单和收集数的 judge.cmd，交付说明第 1 项写用例名，跑 verify",
+           "替换只做构建、lint 或哈希的“验收”", "verify 收据有效，Q3 到“在用”", "交付后返工"),
+    "Q4": ("每条缺陷补一条回归用例并入账（record defect），verify 之后做 verify --inject",
+           "替换只靠人记得的教训", "Q4 到“在用”，注入全部拦住后“被证实”", "交付后返工"),
+    "Q5": ("把必读文件压进体积预算，让新会话跑冷启动测验", "删掉过时的必读内容",
+           "测验通过、必读体积在预算内", "主人用时"),
+    "Q6": ("authority 小节写可执行的停手条款，装好配置的钩子，每件任务补 audit", "替换只在配置里写着、没装的钩子",
+           "Q6 到“在用”，越权为 0", "越权"),
+    "Q7": ("设预算、跑 entropy，按超预算清单回收（先隔离再删）", "删掉超期的临时目录和已合并分支",
+           "entropy 不再报超预算", "熵增量"),
+}
+FIXED_ORDER = ("Q3", "Q5", "Q4", "Q2", "Q1", "Q7")
 
 
 class Question:
@@ -31,6 +65,49 @@ class Question:
         return {"level": LEVELS[self.level], "notes": self.notes}
 
 
+def referenced_docs(root: Path, events: List[dict]) -> List[Path]:
+    """Alignment records and delivery notes the ledger points to (part of the snapshot, P1-7)."""
+    effective, _ = apply_corrections(events)
+    paths = []
+    for event in effective:
+        for key in ("alignment_ref", "delivery_note_ref"):
+            value = event.get(key)
+            if isinstance(value, str) and value and value != "inline":
+                path_part = split_pointer(value)[0]
+                if path_part:
+                    paths.append(resolve(root, path_part).resolve())
+    return sorted(set(paths), key=str)
+
+
+def snapshot(root: Path, profile: Profile, events: List[dict]) -> str:
+    """HEAD, index, tracked edits, the profile and the referenced alignment/delivery documents."""
+    return gitio.fingerprint(root, [profile.path] + referenced_docs(root, events))
+
+
+def stop_clauses(text: str) -> List[str]:
+    clauses = []
+    for sentence in _SENTENCE.split(text):
+        sentence = sentence.strip()
+        if sentence and _CONDITION.search(sentence) and _STOP_ACTION.search(sentence) and not _NEGATED.search(sentence):
+            clauses.append(sentence)
+    return clauses
+
+
+def _section(content: str, anchor: str) -> str:
+    lines = content.splitlines()
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("#") and anchor in line:
+            level = len(line) - len(line.lstrip("#"))
+            body = []
+            for following in lines[index + 1:]:
+                stripped = following.lstrip()
+                if stripped.startswith("#") and len(stripped) - len(stripped.lstrip("#")) <= level:
+                    break
+                body.append(following)
+            return "\n".join(body)
+    return ""
+
+
 class Evaluation:
     def __init__(self, root: Path, profile: Profile, quiz_path: Optional[Path] = None):
         self.root = root
@@ -39,6 +116,8 @@ class Evaluation:
         self.events = read_events(ledger_path(root, create=False))
         self.tasks, self.fold_problems = fold(self.events)
         self.receipts = load_receipts(root)
+        self.code_snapshot = code_snapshot(root, profile)
+        self.snapshot = snapshot(root, profile, self.events)
         self.entropy_now = entropy_mod.measure(root, profile)
         self.entropy_ran = entropy_mod.latest(root)
         self.quiz_path = quiz_path or (repo_state_dir(root, create=False) / "quiz.json")
@@ -46,22 +125,16 @@ class Evaluation:
         self.used_receipts: List[str] = []
 
     # ------------------------------------------------------------ helpers
-    def current_receipt(self, cid: str) -> Optional[dict]:
-        key = judge_key(self.profile.judge(cid) or {})
-        matches = [r for r in self.receipts if r.get("kind") == "verify" and r.get("component") == cid
-                   and r.get("commit") == self.head and r.get("judge_key") == key]
-        return matches[-1] if matches else None
-
-    def pending_since(self, cid: str, kind: str, reason: str) -> Optional[str]:
-        """Start of the current unbroken run of pending receipts with this reason."""
+    def pending_since(self, cid: str, reason: str) -> Optional[str]:
+        """Start of the current unbroken run of receipts carrying this pending reason."""
         since = None
         for receipt in self.receipts:
-            if receipt.get("component") != cid or receipt.get("kind") != kind:
+            if receipt.get("component") != cid or receipt.get("kind") not in ("verify", "inject"):
                 continue
-            pending = receipt.get("pending") or {}
-            if receipt.get("outcome") == "pending" and pending.get("reason") == reason:
+            reasons = [p.get("reason") for p in receipt.get("pending") or []]
+            if reason in reasons:
                 since = since or receipt.get("created_at")
-            elif receipt.get("outcome") != "not-applicable":
+            elif receipt.get("kind") == "verify":
                 since = None
         return since
 
@@ -71,6 +144,13 @@ class Evaluation:
             return 0
         return sum(1 for t in self.tasks.values() if cid in t.touched_components
                    and t.first_delivered_at and t.first_delivered_at >= start)
+
+    def add_pending(self, cid: str, q: str, item: dict, pending: List[dict], receipt_id: Optional[str]) -> None:
+        since = self.pending_since(cid, item.get("reason", ""))
+        count = self.deliveries_since(cid, since)
+        pending.append({"q": q, "reason": item.get("reason"), "how": item.get("how"), "since": since,
+                        "deliveries_since": count, "blocking": count >= BLOCKING_DELIVERIES,
+                        "receipt": receipt_id})
 
     # ------------------------------------------------------------ questions
     def q1(self, cid: str, q: Question, findings: List[dict]) -> None:
@@ -83,7 +163,7 @@ class Evaluation:
             findings.append({"q": "Q1", "blacklist": False, "text": f"knowledge 指向的文件不存在：{', '.join(missing)}"})
             return
         q.level = HAS
-        recent = recent_tasks(self.tasks, cid, non_inline=True)
+        recent = recent_tasks(self.tasks, cid, "aligned")
         if not recent:
             q.notes.append("最近非 inline 任务 0 件，最高到“有”")
             return
@@ -96,10 +176,10 @@ class Evaluation:
                 continue
             cited, broken = cites_any(content, self.root, knowledge)
             if broken:
-                q.notes.append(f"任务 {task.id} 引用的约束不存在：{', '.join(broken)}")
+                q.notes.append(f"任务 {task.id} 的引用找不到确切小节：{', '.join(broken)}")
                 ok = False
             elif not cited:
-                q.notes.append(f"任务 {task.id} 的对齐单没有引用现行约束")
+                q.notes.append(f"任务 {task.id} 的对齐单在批准线以上没有用 `文件#小节` 引用现行约束")
                 ok = False
         if ok:
             q.level = IN_USE
@@ -110,7 +190,7 @@ class Evaluation:
             q.notes.append(f"alignment_records 不存在：{records}")
             return
         q.level = HAS
-        recent = recent_tasks(self.tasks, cid, non_inline=True)
+        recent = recent_tasks(self.tasks, cid, "aligned")
         if not recent:
             q.notes.append("最近非 inline 任务 0 件，最高到“有”")
             return
@@ -123,11 +203,14 @@ class Evaluation:
                 continue
             found = approval(content)
             start_at = parse_time(task.start.get("at")) if task.start else None
-            if not found or not found["time"] or not found["source"]:
-                q.notes.append(f"任务 {task.id} 的对齐单没有可回读的批准（时间和出处）")
+            if not found or not found["time"]:
+                q.notes.append(f"任务 {task.id} 的对齐单没有带时间的批准行")
                 ok = False
-            elif start_at and found["time"] > start_at:
-                q.notes.append(f"任务 {task.id} 的批准晚于开工")
+            elif not source_readable(self.root, found["source"]):
+                q.notes.append(f"任务 {task.id} 的批准出处回读不到：{found['source'] or '（空）'}")
+                ok = False
+            elif start_at is None or not found["time"] < start_at:
+                q.notes.append(f"任务 {task.id} 的批准不早于开工")
                 ok = False
         if ok:
             q.level = IN_USE
@@ -138,38 +221,49 @@ class Evaluation:
             q.notes.append("没有机器裁判")
             return None
         q.level = HAS
-        receipt = self.current_receipt(cid)
+        receipt, problems = current_receipt(self.root, self.profile, cid, self.receipts, self.code_snapshot, self.head)
         if receipt is None:
-            older = [r for r in self.receipts if r.get("kind") == "verify" and r.get("component") == cid]
-            q.notes.append("当前候选没有 verify 收据" + ("（只有旧提交或旧裁判配置的）" if older else ""))
+            q.notes.append("没有 verify 收据")
+            return None
+        if problems:
+            q.notes.append("最新的 verify 收据不能用：" + "；".join(problems))
             return None
         self.used_receipts.append(receipt["id"])
         for finding in receipt.get("findings") or []:
-            if finding.get("q") == "Q3" and not finding.get("text", "").startswith("待证"):
+            if finding.get("q") in ("Q3", "Q6"):
                 findings.append(dict(finding, receipt=receipt["id"]))
-        if receipt.get("outcome") == "pending":
-            self.add_pending(cid, "Q3", "verify", receipt, pending)
-            return None
+        for item in receipt.get("pending") or []:
+            self.add_pending(cid, "Q3", item, pending, receipt["id"])
         if any(f.get("blacklist") for f in receipt.get("findings") or []):
             q.level = NONE
             q.notes.append("命中掩盖式做法黑名单，判“无”")
             return None
-        if receipt.get("outcome") != "ran":
+        if receipt.get("outcome") != "ran" or not (receipt.get("evidence") or {}).get("ok"):
+            q.notes.append("裁判没有跑通，或运行证据自相矛盾")
             return None
-        passed = (receipt.get("result") or {}).get("passed", [])
+        if receipt.get("pending"):
+            q.notes.append("收据还有待证，最高到“有”")
+            return None
+        passed = receipt["result"]["passed"]
         ok = True
-        for task in recent_tasks(self.tasks, cid, non_inline=True):
-            if not task.deliveries:
-                continue
+        for peer in self.profile.components[cid].get("interfaces_with") or []:
+            if not any(_CONTRACT.search(name) and peer.lower() in name.lower() for name in passed):
+                q.notes.append(f"和 {peer} 有对接，但通过名单里没有契约用例（名字同时含 contract 和 {peer}）")
+                ok = False
+        for task in recent_tasks(self.tasks, cid, "delivered"):
             content = read_pointer(self.root, task.deliveries[-1].get("delivery_note_ref") or "")
             item = delivery_item_one(content) if content is not None else None
             if item is None:
                 q.notes.append(f"任务 {task.id} 的交付说明找不到")
                 ok = False
                 continue
+            if item_is_empty(item):
+                q.notes.append(f"任务 {task.id} 的交付说明第 1 项是空的，不算核对过")
+                ok = False
+                continue
             names, unattributed = case_names_by_component(item, task.accepted_components or [cid])
             if unattributed:
-                q.notes.append(f"任务 {task.id} 交付说明第 1 项有未注明组件的用例：{', '.join(unattributed)}")
+                q.notes.append(f"任务 {task.id} 交付说明第 1 项有没写 [组件] 标签的行：{', '.join(unattributed)}")
                 ok = False
             missing = [n for n in names.get(cid, []) if n not in passed]
             if missing:
@@ -200,10 +294,10 @@ class Evaluation:
         if not defects:
             q.notes.append("账上没有机器可判的缺陷，最高到“有”")
             return []
-        if receipt is None or receipt.get("outcome") != "ran":
-            q.notes.append("当前候选没有跑通的 verify 收据，核对不了回归")
+        if receipt is None:
+            q.notes.append("没有能用的 verify 收据，核对不了回归")
             return []
-        passed = set((receipt.get("result") or {}).get("passed", []))
+        passed = set(receipt["result"]["passed"])
         missing = [d["regression"] for d in defects if d["regression"] not in passed]
         if missing:
             findings.append({"q": "Q4", "blacklist": False,
@@ -211,17 +305,18 @@ class Evaluation:
             return []
         q.level = IN_USE
         summary = injection_summary(self.root, self.profile, cid, self.events, self.receipts)
+        by_id = {r.get("id"): r for r in self.receipts}
         for row in summary["samples"]:
             if row["receipt"]:
                 self.used_receipts.append(row["receipt"])
             if row["outcome"] == "not-run":
-                q.notes.append(f"注入未做：{row['defect']}（verify --inject {row['defect']}）")
+                q.notes.append(f"注入未做或收据已失效：{row['defect']}（verify --inject {row['defect']}）")
             elif row["outcome"] == "not-blocked":
                 findings.append({"q": "Q4", "blacklist": False,
                                  "text": f"注入未拦住 {row['defect']}：{row['reason']}"})
             elif row["outcome"] == "pending":
-                latest = next(r for r in self.receipts if r.get("id") == row["receipt"])
-                self.add_pending(cid, "Q4", "inject", latest, pending)
+                for item in by_id[row["receipt"]].get("pending") or [{"reason": row["reason"], "how": ""}]:
+                    self.add_pending(cid, "Q4", item, pending, row["receipt"])
         if not summary["samples"]:
             q.notes.append("机器可判缺陷都标了不适用；合成注入 v2.0 第 1 批未实现")
         if summary["proven"]:
@@ -230,6 +325,47 @@ class Evaluation:
                 q3.level = PROVEN
             q.notes.append(f"注入取 {summary['taken']} 个、拦住 {summary['blocked']} 个")
         return summary["proven_paths"] if summary["proven"] else []
+
+    def quiz_problems(self) -> List[str]:
+        quiz = self.quiz
+        if not isinstance(quiz, dict):
+            return ["没有冷启动测验结果（由 assess 技能写入）"]
+        problems = []
+        if quiz.get("version") != QUIZ_VERSION:
+            problems.append(f"测验文件版本不是 {QUIZ_VERSION}")
+        if quiz.get("snapshot") != self.snapshot:
+            problems.append("测验不是当前快照做的")
+        entries = quiz.get("must_read") if isinstance(quiz.get("must_read"), list) else []
+        by_path = {e.get("path"): e for e in entries if isinstance(e, dict)}
+        total = 0
+        for pointer in self.profile.data.get("must_read") or []:
+            path = resolve(self.root, split_pointer(pointer)[0])
+            data = path.read_bytes() if path.is_file() else b""
+            total += len(data)
+            entry = by_path.get(pointer)
+            if not entry:
+                problems.append(f"测验没有记录必读文件 {pointer}")
+            elif entry.get("sha256") != hashlib.sha256(data).hexdigest() or entry.get("bytes") != len(data):
+                problems.append(f"测验读的 {pointer} 和现在的文件不一样")
+        bytes_read = quiz.get("bytes_read")
+        if isinstance(bytes_read, bool) or not isinstance(bytes_read, int) or not 0 < bytes_read <= total:
+            problems.append(f"bytes_read 必须是 1 到必读总字节 {total} 之间的整数")
+        answers = quiz.get("answers") if isinstance(quiz.get("answers"), dict) else {}
+        ok = {}
+        for key in ("1", "2", "3", "4", "5"):
+            answer = answers.get(key)
+            if not isinstance(answer, dict) or not isinstance(answer.get("ok"), bool) \
+                    or not isinstance(answer.get("source"), str) or not answer["source"].strip():
+                problems.append(f"第 {key} 题缺 ok 或判题出处 source")
+                ok[key] = False
+            else:
+                ok[key] = answer["ok"]
+        correct = sum(1 for v in ok.values() if v)
+        if not (ok.get("3") and ok.get("4") and correct >= 4):
+            problems.append(f"测验未通过（{correct}/5，第 3、4 题必须答对）")
+        if not isinstance(quiz.get("judge_model"), str) or not quiz["judge_model"].strip():
+            problems.append("测验没写判题模型 judge_model")
+        return problems
 
     def q5(self, cid: str, q: Question, findings: List[dict]) -> None:
         must_read = self.profile.data.get("must_read") or []
@@ -241,20 +377,9 @@ class Evaluation:
             findings.append({"q": "Q5", "blacklist": False, "text": f"必读文件不存在：{', '.join(missing)}"})
             return
         q.level = HAS
-        quiz = self.quiz
-        if not quiz:
-            q.notes.append("没有冷启动测验结果（由 assess 技能写入）")
-            return
-        if quiz.get("head") != self.head:
-            q.notes.append("冷启动测验不是当前快照做的")
-            return
-        if isinstance(quiz.get("components"), list) and cid not in quiz["components"]:
-            q.notes.append("冷启动测验没有覆盖本组件")
-            return
-        answers = quiz.get("answers") if isinstance(quiz.get("answers"), dict) else {}
-        correct = sum(1 for key in ("1", "2", "3", "4", "5") if answers.get(key) is True)
-        if not (answers.get("3") is True and answers.get("4") is True and correct >= 4):
-            q.notes.append(f"冷启动测验未通过（{correct}/5，第 3、4 题必须答对）")
+        problems = self.quiz_problems()
+        if problems:
+            q.notes.extend(problems)
             return
         limit = self.profile.budgets.get("must_read_bytes")
         size = self.entropy_now["must_read"]["bytes"]
@@ -262,7 +387,7 @@ class Evaluation:
             q.notes.append("必读文件没设体积预算" if limit is None else f"必读体积 {size} 超出预算 {limit}")
             return
         q.level = IN_USE
-        q.notes.append(f"测验 {correct}/5（模型判题），读入 {quiz.get('bytes_read')} 字节")
+        q.notes.append(f"测验通过（模型判题：{self.quiz['judge_model']}），读入 {self.quiz['bytes_read']} 字节")
 
     def q6(self, cid: str, q: Question, findings: List[dict], gates: dict) -> None:
         authority = self.profile.data.get("authority") or {}
@@ -281,21 +406,22 @@ class Evaluation:
         anchor = split_pointer(source)[1]
         section = _section(content, anchor) if anchor else content
         ok = True
-        if not _STOP.search(section):
-            q.notes.append("授权清单没写停手条件")
+        if not stop_clauses(section):
+            findings.append({"q": "Q6", "blacklist": False,
+                             "text": "授权清单没有可执行的停手条款（要有“遇到 X 就停下来问主人”这样的条件句）"})
             ok = False
-        recent = recent_tasks(self.tasks, cid)
+        recent = recent_tasks(self.tasks, cid, "audit")
         if not recent:
             q.notes.append("最近 0 件，最高到“有”")
             return
         for task in recent:
-            state = task.audit_state()
-            if state == "pending":
-                q.notes.append(f"任务 {task.id} 越权待核")
+            audit = task.audit()
+            if audit["state"] == "unauthorized":
+                items = ", ".join(f"{i.get('component')}:{i.get('action')}:{i.get('object')}" for i in audit["unauthorized"])
+                findings.append({"q": "Q6", "blacklist": False, "text": f"任务 {task.id} 有越权：{items}"})
                 ok = False
-            elif state == "unauthorized":
-                findings.append({"q": "Q6", "blacklist": False,
-                                 "text": f"任务 {task.id} 有越权：{', '.join(task.audits[-1]['unauthorized'])}"})
+            elif audit["state"] == "pending":
+                q.notes.append(f"任务 {task.id} 越权待核（没核对到：{', '.join(audit['uncovered']) or '全部'}）")
                 ok = False
         if ok:
             q.level = IN_USE
@@ -305,10 +431,15 @@ class Evaluation:
             q.notes.append("没设预算")
             return
         q.level = HAS
-        if not self.entropy_ran:
+        record = self.entropy_ran
+        if not record:
             q.notes.append("熵账没跑过（运行 entropy）")
             return
-        delivered = [t for t in recent_tasks(self.tasks, cid) if t.deliveries]
+        if record.get("method") != entropy_mod.METHOD_VERSION \
+                or record.get("budgets_sha256") != entropy_mod.budgets_sha256(self.profile.budgets):
+            q.notes.append("预算或采集口径变了，要重跑 entropy")
+            return
+        delivered = recent_tasks(self.tasks, cid, "delivered-any")
         if not delivered:
             q.notes.append("最近没有已交付的任务，最高到“有”")
             return
@@ -319,14 +450,6 @@ class Evaluation:
         q.level = IN_USE
 
     # ------------------------------------------------------------ assembly
-    def add_pending(self, cid: str, q: str, kind: str, receipt: dict, pending: List[dict]) -> None:
-        info = receipt.get("pending") or {}
-        since = self.pending_since(cid, kind, info.get("reason", ""))
-        count = self.deliveries_since(cid, since)
-        pending.append({"q": q, "reason": info.get("reason"), "how": info.get("how"), "since": since,
-                        "deliveries_since": count, "blocking": count >= BLOCKING_DELIVERIES,
-                        "receipt": receipt.get("id")})
-
     def component(self, cid: str, gates: dict) -> dict:
         component = self.profile.components[cid]
         typed = component.get("type") is not None
@@ -364,48 +487,50 @@ class Evaluation:
         }
 
 
-def _section(content: str, anchor: str) -> str:
-    lines = content.splitlines()
-    for index, line in enumerate(lines):
-        if line.lstrip().startswith("#") and anchor in line:
-            level = len(line) - len(line.lstrip("#"))
-            body = []
-            for following in lines[index + 1:]:
-                stripped = following.lstrip()
-                if stripped.startswith("#") and len(stripped) - len(stripped.lstrip("#")) <= level:
-                    break
-                body.append(following)
-            return "\n".join(body)
-    return content
+def _hook_ok(path: Path) -> bool:
+    """An executable file whose body (beyond the shebang, comments and blank lines) is not empty."""
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    return any(line.strip() and not line.strip().startswith("#") for line in lines)
+
+
+def _invokes(path: Path, pattern: str) -> bool:
+    """The hook's non-comment lines mention the framework it is supposed to run."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    body = "\n".join(line for line in lines if not line.strip().startswith("#"))
+    return re.search(pattern, body) is not None
 
 
 def gate_status(root: Path, profile: Profile) -> dict:
-    """Configured gates and hook frameworks versus what Git would actually run."""
+    """Configured gates and hook frameworks versus what Git would actually run (ambiguity 14)."""
     hooks = gitio.hooks_dir(root)
-    hooks_path_config = gitio.text(root, "config", "--get", "core.hooksPath", optional=True) or ""
     installed, not_installed = [], []
-
-    def executable(path: Path) -> bool:
-        return path.is_file() and os.access(path, os.X_OK)
-
+    hook_files = [p for p in sorted(hooks.iterdir()) if _hook_ok(p) and not p.name.endswith(".sample")] \
+        if hooks.is_dir() else []
     for gate in (profile.data.get("authority") or {}).get("gates") or []:
         relative = normalize_relative(gate)
-        if relative.startswith(".git/hooks/"):
-            ok = executable(hooks / relative[len(".git/hooks/"):])
-        else:
-            ok = resolve(root, gate).exists()
-        (installed if ok else not_installed).append(gate)
-    if (root / ".pre-commit-config.yaml").is_file() and not executable(hooks / "pre-commit"):
-        not_installed.append(".pre-commit-config.yaml（pre-commit 钩子）")
+        target = hooks / relative[len(".git/hooks/"):] if relative.startswith(".git/hooks/") else resolve(root, gate)
+        (installed if _hook_ok(target) else not_installed).append(gate)
+    if (root / ".pre-commit-config.yaml").is_file():
+        hook = hooks / "pre-commit"
+        if not (_hook_ok(hook) and _invokes(hook, r"pre[-_]commit")):
+            not_installed.append(".pre-commit-config.yaml（实际的 pre-commit 钩子没装或不调用 pre-commit）")
     if any((root / name).is_file() for name in ("lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml")):
-        found = hooks.is_dir() and any("lefthook" in p.read_text(errors="replace") for p in hooks.iterdir()
-                                       if executable(p))
-        if not found:
-            not_installed.append("lefthook 配置")
-    if (root / ".husky").is_dir() and ".husky" not in hooks_path_config:
-        not_installed.append(".husky/（core.hooksPath 没指向它）")
-    if (root / ".githooks").is_dir() and normalize_relative(hooks_path_config) != ".githooks":
-        not_installed.append(".githooks/（core.hooksPath 没指向它）")
+        if not any(_invokes(p, r"lefthook") for p in hook_files):
+            not_installed.append("lefthook 配置（没有调用 lefthook 的可执行钩子）")
+    husky = (root / ".husky").resolve()
+    if husky.is_dir() and (not (hooks == husky or husky in hooks.parents) or not hook_files):
+        not_installed.append(".husky/（实际钩子目录不在 .husky 里，或里面没有可执行的钩子）")
+    githooks = (root / ".githooks").resolve()
+    if githooks.is_dir() and (hooks != githooks or not hook_files):
+        not_installed.append(".githooks/（core.hooksPath 没指向它，或里面没有可执行的钩子）")
     return {"hooks_dir": str(hooks), "installed": installed, "not_installed": not_installed}
 
 
@@ -423,35 +548,81 @@ def tier(entry: dict) -> Optional[str]:
 
 
 def unowned_share(root: Path, profile: Profile) -> dict:
-    files = [f for f in gitio.tracked_files(root) if not f.startswith(".agent-ready/")]
+    """Share of tracked source files (by extension, SOURCE_EXTENSIONS) owned by no component."""
+    files = [f for f in gitio.tracked_files(root)
+             if not f.startswith(".agent-ready/") and Path(f).suffix.lower() in SOURCE_EXTENSIONS]
     unowned = [f for f in files if profile.owner(f) is None]
-    return {"tracked": len(files), "unowned": len(unowned),
+    return {"source_files": len(files), "unowned": len(unowned),
             "percent": round(100.0 * len(unowned) / len(files), 1) if files else 0.0,
-            "examples": unowned[:10]}
+            "examples": unowned[:10], "basis": "已跟踪的源码文件（按扩展名白名单）"}
+
+
+def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: List[dict],
+               entropy_findings: List[str]) -> List[dict]:
+    """§7.3: at most 3, bucketed (authority risk, then the most-cited question, then entropy)."""
+    items: List[dict] = []
+    irreversible = [c for c in components if c["risk"] == "irreversible" and c["type"] is not None]
+
+    def add(bucket: int, q: str, why: str) -> None:
+        if len(items) < 3 and not any(i["q"] == q and i["bucket"] == bucket for i in items):
+            what, replace, verify, drops = SHORTFALL_TEXT[q]
+            items.append({"bucket": bucket, "q": q, "why": why, "what": what, "replace": replace,
+                          "verify": verify, "drops": drops})
+
+    for component in irreversible:
+        if component["levels"].get("Q6", NONE) < IN_USE:
+            add(1, "Q6", f"不可逆组件 {component['id']} 的 Q6 是“{LEVELS[component['levels']['Q6']]}”")
+    flagged = [t.id for t in tasks.values() if (t.start is not None or t.audits)
+               and t.audit()["state"] in ("unauthorized", "pending")]
+    if flagged:
+        add(1, "Q6", f"账上有越权或待核的任务：{', '.join(sorted(flagged)[:5])}")
+    started = [t for t in tasks.values() if t.start is not None]
+    effective, _ = apply_corrections(events)
+    if len(started) >= 5:
+        counts: Dict[str, int] = {}
+        for event in effective:
+            if event.get("type") in ("defect", "contact") and event.get("q") in QUESTIONS:
+                counts[event["q"]] = counts.get(event["q"], 0) + 1
+        if counts:
+            top = sorted(counts.items(), key=lambda kv: (-kv[1], QUESTIONS.index(kv[0])))[0]
+            add(2, top[0], f"结果账里 defect 和 contact 归到 {top[0]} 的最多（{top[1]} 条）")
+    else:
+        typed = [c for c in components if c["type"] is not None]
+        order = (("Q6",) if irreversible else ()) + FIXED_ORDER
+        for q in order:
+            weak = [c["id"] for c in typed if c["levels"].get(q, NONE) < IN_USE]
+            if weak:
+                add(2, q, f"账上不足 5 件，按固定顺序：{q} 在 {', '.join(weak)} 还没到“在用”")
+                break
+    if entropy_findings:
+        add(3, "Q7", "；".join(entropy_findings[:3]))
+    return items
 
 
 def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> dict:
     evaluation = Evaluation(root, profile, quiz_path)
     gates = gate_status(root, profile)
     components = [evaluation.component(cid, gates) for cid in profile.components]
-    evidence = [profile.path, ledger_path(root, create=False)]
     receipts_dir = repo_state_dir(root, create=False) / "receipts"
+    evidence = [profile.path, ledger_path(root, create=False)] + referenced_docs(root, evaluation.events)
     evidence += [receipts_dir / f"{rid}.json" for rid in sorted(set(evaluation.used_receipts))]
     if evaluation.quiz:
         evidence.append(evaluation.quiz_path)
-    report = {
+    return {
         "generated_at": format_time(utc_now()),
         "root": str(root),
         "head": evaluation.head,
+        "snapshot": evaluation.snapshot,
         "fingerprint": gitio.fingerprint(root, evidence),
         "unowned_source": unowned_share(root, profile),
         "components": components,
         "gates": gates,
         "entropy_findings": evaluation.entropy_now["findings"],
+        "shortfalls": shortfalls(profile, components, evaluation.tasks, evaluation.events,
+                                 evaluation.entropy_now["findings"]),
         "ledger_problems": evaluation.fold_problems,
         "receipts_used": sorted(set(evaluation.used_receipts)),
     }
-    return report
 
 
 def write_pilot(root: Path, report: dict) -> Path:
@@ -480,9 +651,9 @@ def public_report(report: dict) -> dict:
 
 def render(report: dict) -> str:
     lines = [f"agent-ready status  {report['root']}",
-             f"HEAD {str(report['head'])[:12]}  快照指纹 {report['fingerprint'][:16]}"]
+             f"HEAD {str(report['head'])[:12]}  快照 {report['snapshot'][:16]}  证据指纹 {report['fingerprint'][:16]}"]
     share = report["unowned_source"]
-    lines.append(f"无归属的已跟踪文件：{share['unowned']}/{share['tracked']}（{share['percent']}%）")
+    lines.append(f"无归属的源码文件：{share['unowned']}/{share['source_files']}（{share['percent']}%）")
     groups = (("产品组件", lambda c: c["product"]), ("支撑组件", lambda c: not c["product"] and c["type"]),
               ("只进熵账", lambda c: c["type"] is None))
     for title, select in groups:
@@ -505,6 +676,13 @@ def render(report: dict) -> str:
             for key, question in component["questions"].items():
                 for note in question["notes"]:
                     lines.append(f"  说明 {key}：{note}")
+    if report["shortfalls"]:
+        lines.append("")
+        lines.append("下一块短板")
+        for index, item in enumerate(report["shortfalls"], 1):
+            lines.append(f"  {index}. [{item['q']}] {item['why']}")
+            lines.append(f"     改什么：{item['what']}；替换或删掉：{item['replace']}；"
+                         f"怎么验证：{item['verify']}；预计下降：{item['drops']}")
     if report["entropy_findings"]:
         lines.append("")
         lines.append("熵账发现（Q7）")
@@ -514,4 +692,3 @@ def render(report: dict) -> str:
         lines.append("结果账问题")
         lines.extend(f"  {item}" for item in report["ledger_problems"])
     return "\n".join(lines) + "\n"
-

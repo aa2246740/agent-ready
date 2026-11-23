@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from pathlib import Path
 from typing import List, Optional
@@ -11,6 +13,12 @@ from .profile import Profile, resolve, split_pointer
 from .state import atomic_write, format_time, json_text, new_id, read_json, repo_state_dir, utc_now
 
 DAY = 86400.0
+# Bump when what is measured or how changes; older records then need a re-run (ambiguity 18).
+METHOD_VERSION = 2
+
+
+def budgets_sha256(budgets: dict) -> str:
+    return hashlib.sha256(json.dumps(budgets or {}, sort_keys=True).encode()).hexdigest()
 
 
 def _age_days(mtime: float, now: float) -> float:
@@ -44,12 +52,14 @@ def measure(root: Path, profile: Profile) -> dict:
     if base:
         merged_set = set((gitio.text(root, "branch", "--format=%(refname:short)", "--merged", base,
                                      optional=True) or "").splitlines())
+        base_local = base.split("/", 1)[1] if base.startswith("origin/") else base
         for name in branches:
-            if name == base:
+            if name in (base, base_local):
                 continue
             (merged if name in merged_set else unmerged).append(name)
     else:
         unmerged = list(branches)
+        findings.append("取不到默认分支（origin/HEAD、init.defaultBranch、main、master 都没有），分支全按未合并计")
 
     temp = []
     for item in profile.data.get("temp_roots") or []:
@@ -86,6 +96,8 @@ def measure(root: Path, profile: Profile) -> dict:
     for item in over:
         findings.append(f"超出预算：{item['label']} {item['value']} > {item['limit']}")
     return {
+        "method": METHOD_VERSION,
+        "budgets_sha256": budgets_sha256(budgets),
         "measured_at": format_time(utc_now()),
         "head": gitio.head(root),
         "must_read": {"files": must_read, "bytes": total},

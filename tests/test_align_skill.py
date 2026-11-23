@@ -47,7 +47,7 @@ class AlignSkillTest(unittest.TestCase):
             self.assertIsNone(re.search(pattern, self.skill), pattern)
 
     def test_cross_component_example_parses(self):
-        example = next(b for b in fenced_blocks(self.skill) if "engine：" in b)
+        example = next(b for b in fenced_blocks(self.skill) if "[engine]" in b)
         lines = delivery_item_one("# 交付：T1\n" + example + "2. 无\n")
         names, unattributed = case_names_by_component(lines, ["engine", "host-tools"])
         self.assertEqual(names, {"engine": ["tests/test_menu.py::test_save"],
@@ -55,8 +55,8 @@ class AlignSkillTest(unittest.TestCase):
         self.assertEqual(unattributed, [])
 
     def test_filled_approval_line_parses(self):
-        found = approval("主人批准：同意（2026-11-23T10:00Z，T3 thread 632a#12）\n")
-        self.assertEqual(found["source"], "T3 thread 632a#12")
+        found = approval("主人批准：同意（2026-11-23T10:00Z，records/approvals.md#T12）\n")
+        self.assertEqual(found["source"], "records/approvals.md#T12")
         self.assertIsNotNone(found["time"])
         self.assertIsNone(approval("主人批准：____（时间，出处）\n")["time"])
 

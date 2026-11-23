@@ -51,17 +51,24 @@ def add_negative():
 
 
 only = os.environ.get("AGENT_READY_CASE", "")
+selected = [n for n in CASES if not only or "app/tests/run_checks.py::" + n == only]
+print("COLLECTED %d" % len(selected))
+failed = False
 for name, function in CASES.items():
     full = "app/tests/run_checks.py::" + name
-    if only and full != only:
+    if name not in selected:
+        print("DESELECTED " + full)
         continue
     try:
         function()
         print("PASS " + full)
     except AssertionError:
         print("FAIL " + full)
+        failed = True
     except Exception:
         print("ERROR " + full)
+        failed = True
+sys.exit(1 if failed else 0)
 '''
 
 CALC_BUGGY = "def add(a, b):\n    return a + b if a >= 0 else a - b\n"

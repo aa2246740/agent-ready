@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import unittest
@@ -18,7 +19,7 @@ ALIGNMENT = """# 对齐单：负数加法　（任务号 {task}，难度 standar
 ## 技术附页
 - 验收表：| 1 | 负数加法 | app | 机器：`{case}` |
 
-主人批准：同意（{approved}，T3 thread 632a#12）
+主人批准：同意（{approved}，records/approvals.md#{task}）
 ────────── 批准线（线下只追加交付说明）──────────
 
 # 交付：{task}
@@ -38,6 +39,9 @@ class StatusTestCase(RepoTestCase):
              case=ADD_NEG, deliver=True, at="2026-11-20T10:00:00Z", audit=True, unauthorized=None):
         path = f"records/{task}.md"
         self.write(path, ALIGNMENT.format(task=task, case=case, approved=approved))
+        approvals = self.root / "records/approvals.md"
+        previous = approvals.read_text(encoding="utf-8") if approvals.exists() else "# 批准记录\n"
+        approvals.write_text(previous + f"\n## {task}\n\n主人在会话里同意了 {task} 的对齐单。\n", encoding="utf-8")
         self.record("align", "--task", task, "--components", components, "--difficulty", "standard",
                     "--risk", risk, "--owner-minutes", "5", "--outcome", "started", "--at", at)
         self.record("start", "--task", task, "--alignment-ref", path, "--base-ref", "HEAD",
@@ -46,14 +50,22 @@ class StatusTestCase(RepoTestCase):
             self.record("deliver", "--task", task, "--delivery-note-ref", path + "#交付", "--head-ref", "HEAD",
                         "--at", at.replace("T10:00", "T11:00"))
         if audit:
-            args = ["audit", "--task", task, "--checked", "本地提交", "--checked", "未推送"]
+            args = ["audit", "--task", task, "--auditor", "复审员"]
+            for cid in components.split(","):
+                args += ["--checked", f"{cid}|none"]
             for item in unauthorized or []:
                 args += ["--unauthorized", item]
             self.record(*args)
 
     def quiz(self, answers=None, **extra):
-        data = {"version": 1, "head": self.git("rev-parse", "HEAD"), "bytes_read": 120,
-                "answers": answers or {"1": True, "2": True, "3": True, "4": True, "5": False}}
+        agents = (self.root / "AGENTS.md").read_bytes()
+        answers = answers or {"1": True, "2": True, "3": True, "4": True, "5": False}
+        data = {"version": 1, "snapshot": self.cli_json("status")["snapshot"],
+                "must_read": [{"path": "AGENTS.md", "sha256": hashlib.sha256(agents).hexdigest(),
+                               "bytes": len(agents)}],
+                "bytes_read": len(agents),
+                "answers": {k: {"ok": v, "source": "AGENTS.md#底线"} for k, v in answers.items()},
+                "judge_model": "test-model"}
         data.update(extra)
         path = self.base / "quiz.json"
         path.write_text(json.dumps(data), encoding="utf-8")
@@ -78,7 +90,7 @@ class FirstDayTest(StatusTestCase):
         self.commit("new candidate")
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q3"]["level"], "有")
-        self.assertIn("只有旧提交或旧裁判配置的", " ".join(report["questions"]["Q3"]["notes"]))
+        self.assertIn("提交变了", " ".join(report["questions"]["Q3"]["notes"]))
 
 
 class QuestionsInUseTest(StatusTestCase):
@@ -106,9 +118,9 @@ class QuestionsInUseTest(StatusTestCase):
                        encoding="utf-8")
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q1"]["level"], "有")
-        self.assertIn("没有引用现行约束", " ".join(report["questions"]["Q1"]["notes"]))
+        self.assertIn("引用现行约束", " ".join(report["questions"]["Q1"]["notes"]))
         self.assertEqual(report["questions"]["Q2"]["level"], "有")
-        self.assertIn("批准晚于开工", " ".join(report["questions"]["Q2"]["notes"]))
+        self.assertIn("批准不早于开工", " ".join(report["questions"]["Q2"]["notes"]))
 
     def test_q3_delivery_cases_must_be_in_pass_list(self):
         self.write_profile(commit=True)
@@ -123,9 +135,9 @@ class QuestionsInUseTest(StatusTestCase):
         self.task("T1", components="app,tools", risk="costly")
         self.verify(expect=0)
         notes = " ".join(self.status_report()["app"]["questions"]["Q3"]["notes"])
-        self.assertIn("未注明组件的用例", notes)
+        self.assertIn("没写 [组件] 标签的行", notes)
         doc = self.root / "records/T1.md"
-        doc.write_text(doc.read_text(encoding="utf-8").replace("1. 每条验收：负数加法 过，", "1. 每条验收：app 负数加法 过，"),
+        doc.write_text(doc.read_text(encoding="utf-8").replace("1. 每条验收：负数加法 过，", "1. [app] 负数加法 过，"),
                        encoding="utf-8")
         self.assertEqual(self.levels("app")["Q3"], "在用")
 
@@ -135,7 +147,7 @@ class QuestionsInUseTest(StatusTestCase):
         _, out, _ = self.cli("status", "--json", "--quiz", str(wrong), expect=0)
         app = {c["id"]: c for c in json.loads(out)["components"]}["app"]
         self.assertEqual(app["questions"]["Q5"]["level"], "有")
-        stale = self.quiz(head="0" * 40)
+        stale = self.quiz(snapshot="0" * 64)
         _, out, _ = self.cli("status", "--json", "--quiz", str(stale), expect=0)
         app = {c["id"]: c for c in json.loads(out)["components"]}["app"]
         self.assertIn("不是当前快照", " ".join(app["questions"]["Q5"]["notes"]))
@@ -186,9 +198,10 @@ class Q4Test(StatusTestCase):
         self.assertEqual(self.levels("app")["Q4"], "有")
 
     def test_skipped_regression_does_not_count(self):
-        self.write("app/tests/skippy.py", "print('PASS a')\nprint('SKIP b')\n")
+        self.write("app/tests/skippy.py", "print('COLLECTED 3')\nprint('PASS app/tests/skippy.py::a')\n"
+                   "print('PASS app/tests/skippy.py::c')\nprint('SKIP app/tests/skippy.py::b')\n")
         self.write_profile(profile_with(cmd=f"{PY} app/tests/skippy.py"), commit=True)
-        self.defect("b")
+        self.defect("app/tests/skippy.py::b")
         self.verify(expect=0)
         self.assertEqual(self.levels("app")["Q4"], "有")
 
@@ -196,7 +209,7 @@ class Q4Test(StatusTestCase):
 class Q6Test(StatusTestCase):
     def test_unauthorized_blocks_in_use(self):
         self.write_profile(commit=True)
-        self.task("T1", unauthorized=["推送到公开仓库"])
+        self.task("T1", unauthorized=["app|推送|公开仓库"])
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q6"]["level"], "有")
         self.assertTrue(any("越权" in f["text"] for f in report["findings"]))
@@ -255,11 +268,18 @@ class NegativeControlTest(StatusTestCase):
         return report["questions"]["Q3"]["level"], " ".join(f["text"] for f in report["findings"])
 
     def test_zero_cases(self):
-        self.write_profile(profile_with(cmd="echo all good"), commit=True)
+        self.write_profile(profile_with(cmd="echo COLLECTED 0"), commit=True)
         self.verify()
         level, findings = self.q3()
         self.assertEqual(level, "无")
         self.assertIn("0 个通过用例", findings)
+
+    def test_unrecognised_output_is_pending_not_zero(self):
+        self.write_profile(profile_with(cmd="echo all good"), commit=True)
+        self.verify()
+        report = self.status_report()["app"]
+        self.assertEqual(report["questions"]["Q3"]["level"], "有")
+        self.assertEqual(report["pending"][0]["reason"], "识别不了通过名单协议")
 
     def test_rerun_flag_in_judge_cmd(self):
         self.write_profile(profile_with(cmd=f"{PY} app/tests/run_checks.py --reruns 3"), commit=True)
@@ -277,7 +297,8 @@ class NegativeControlTest(StatusTestCase):
         self.assertIn("--count", findings)
 
     def test_many_skips(self):
-        self.write("app/tests/skippy.py", "print('PASS a')\nfor n in range(3):\n    print('SKIP s%d' % n)\n")
+        self.write("app/tests/skippy.py", "print('COLLECTED 4')\nprint('PASS app/tests/skippy.py::a')\n"
+                   "for n in range(3):\n    print('SKIP app/tests/skippy.py::s%d' % n)\n")
         self.write_profile(profile_with(cmd=f"{PY} app/tests/skippy.py"), commit=True)
         self.verify()
         level, findings = self.q3()
@@ -285,7 +306,7 @@ class NegativeControlTest(StatusTestCase):
         self.assertIn("大量 skip", findings)
 
     def test_product_judge_only_ran_support_tests(self):
-        self.write("tools/test_helper.py", "print('PASS tools/test_helper.py::helper_works')\n")
+        self.write("tools/test_helper.py", "# helper_works\nprint('COLLECTED 1')\nprint('PASS tools/test_helper.py::helper_works')\n")
         self.write_profile(profile_with(cmd=f"{PY} tools/test_helper.py"), commit=True)
         self.verify()
         level, findings = self.q3()
@@ -340,6 +361,7 @@ class PendingAndTierTest(StatusTestCase):
         self.write_profile(commit=True)
         _, text, _ = self.cli("status")
         self.assertIn("app｜Q1 有 Q2 有 Q3 有 Q4 有 Q5 有 Q6 有 Q7 有｜人判残余：手动试用", text)
+        self.assertIn("下一块短板", text)
         self.assertNotIn(str(os.environ.get("HOME", "~")) + "/.local", text)
 
 

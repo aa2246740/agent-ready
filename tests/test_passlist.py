@@ -1,82 +1,111 @@
+"""Pass-list parsing against real pytest output (tests/fixtures/pytest) and the PASS line protocol."""
+
 import unittest
+from pathlib import Path
 
 import support  # noqa: F401  (puts the checkout on sys.path)
 
-from agent_ready.passlist import parse_output
+from agent_ready.passlist import function_of, parse_output, split_nodeid
 
-PYTEST = """\
-============================= test session starts ==============================
-platform darwin -- Python 3.9.6, pytest-8.4.2
-collected 6 items
-
-tests/test_a.py .F.sx                                                    [100%]
-
-==================================== PASSES ====================================
-_________________________________ test_prints __________________________________
------------------------------ Captured stdout call -----------------------------
-PASS tests/test_a.py::injected_by_output
-PASSED tests/test_a.py::also_injected
-=================================== FAILURES ===================================
-=========================== short test summary info ============================
-PASSED tests/test_a.py::test_one
-PASSED tests/test_a.py::test_prints
-PASSED tests/test_a.py::test_PASSED_in_name
-FAILED tests/test_a.py::test_two - assert 1 == 2
-FAILED tests/test_a.py::test_PASSED_but_failed - AssertionError: boom
-SKIPPED [2] tests/test_a.py:30: needs hardware
-XFAIL tests/test_a.py::test_known - bug 12
-XPASS tests/test_a.py::test_lucky
-ERROR tests/test_b.py - ImportError: no module named x
-============= 2 failed, 3 passed, 2 skipped, 1 xfailed, 1 xpassed, 1 error in 0.12s =============
-"""
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pytest"
+SAMPLE = "tests/test_sample.py::"
+PASSED = sorted(SAMPLE + name for name in ("test_ok", "test_param[a b]", "test_param[x::y]", "test_param[plain]",
+                                           "TestGroup::test_inner", "test_prints"))
+FAILED = sorted([SAMPLE + "test_fail", SAMPLE + "test_param[p - q]"])
 
 
-class PassListTest(unittest.TestCase):
+def fixture(name):
+    return parse_output((FIXTURES / f"{name}.txt").read_text(encoding="utf-8")).as_dict()
+
+
+class RealPytestTest(unittest.TestCase):
+    def test_all_report_styles_give_the_same_lists(self):
+        for name in ("q_rA", "rA", "v", "v_rA_color"):
+            with self.subTest(name):
+                result = fixture(name)
+                self.assertEqual(result["protocol"], "pytest")
+                self.assertEqual(sorted(result["passed"]), PASSED)
+                self.assertEqual(sorted(result["failed"]), FAILED)
+                self.assertEqual(result["skipped_count"], 1)
+                self.assertEqual(result["conflicting"], [])
+                self.assertEqual(result["problems"], [])
+                self.assertEqual(result["collected"]["count"], 10)
+
+    def test_captured_output_never_counts(self):
+        for name in ("q_rA", "rA", "v_rA_color"):
+            result = fixture(name)
+            self.assertNotIn(SAMPLE + "injected", result["passed"])
+            self.assertNotIn(SAMPLE + "also_injected", result["passed"])
+
+    def test_params_with_space_colons_and_dash(self):
+        result = fixture("q_rA")
+        self.assertIn(SAMPLE + "test_param[a b]", result["passed"])
+        self.assertIn(SAMPLE + "test_param[x::y]", result["passed"])
+        # The failure message after " - " must not cut the node ID.
+        self.assertIn(SAMPLE + "test_param[p - q]", result["failed"])
+        self.assertEqual(result["failed"][SAMPLE + "test_param[p - q]"]["kind"], "assertion")
+
+    def test_skip_and_xfail_are_not_passes(self):
+        result = fixture("v")
+        self.assertIn(SAMPLE + "TestGroup::test_skipped", result["skipped"])
+        self.assertIn(SAMPLE + "TestGroup::test_known", result["other"])
+        self.assertNotIn(SAMPLE + "TestGroup::test_known", result["passed"])
+
+    def test_verbose_names_are_the_collection(self):
+        result = fixture("v")
+        self.assertEqual(len(result["collected"]["names"]), 10)
+
+    def test_quiet_without_rA_cannot_prove_passes(self):
+        result = fixture("q")
+        self.assertEqual(result["passed"], [])
+        self.assertTrue(any("6 passed" in p for p in result["problems"]))
+
+    def test_deselected_run(self):
+        result = fixture("q_rA_deselect")
+        self.assertEqual(sorted(result["passed"]), [SAMPLE + "TestGroup::test_inner", SAMPLE + "test_ok"])
+        self.assertEqual(result["deselected_count"], 8)
+        self.assertEqual(result["problems"], [])
+
+    def test_single_node_run(self):
+        result = fixture("q_rA_node")
+        self.assertEqual(list(result["failed"]), [SAMPLE + "test_param[p - q]"])
+        self.assertEqual(result["passed"], [])
+
+    def test_split_nodeid(self):
+        self.assertEqual(split_nodeid("a.py::T::t[p - q] - assert x"), ("a.py::T::t[p - q]", " - assert x"))
+        self.assertEqual(split_nodeid("a.py::t[x::y] PASSED   [ 40%]")[0], "a.py::t[x::y]")
+        self.assertEqual(split_nodeid("tests/test_b.py - ImportError: x")[0], "tests/test_b.py")
+        self.assertEqual(function_of("a.py::T::t[p - q]"), "t")
+
+
+class LineProtocolTest(unittest.TestCase):
     def test_line_protocol(self):
-        result = parse_output("build ok\nPASS boot_menu\nFAIL save_recipe\nSKIP flash\nPASS  spaced name\n")
-        self.assertEqual(result.protocol, "pass-lines")
-        # Exactly one space after the keyword; anything else is not the protocol.
-        self.assertEqual(result.passed, ["boot_menu"])
-        self.assertNotIn("save_recipe", result.passed)
-        self.assertEqual(result.failed["save_recipe"]["kind"], "assertion")
-        self.assertEqual(result.skipped, 1)
+        result = parse_output("build ok\nCOLLECTED 3\nPASS boot_menu\nFAIL save_recipe\nSKIP flash\n").as_dict()
+        self.assertEqual(result["protocol"], "pass-lines")
+        self.assertEqual(result["passed"], ["boot_menu"])
+        self.assertEqual(result["failed"]["save_recipe"]["kind"], "assertion")
+        self.assertEqual(result["skipped"], ["flash"])
+        self.assertEqual(result["collected"]["count"], 3)
+        self.assertEqual(result["problems"], [])
 
-    def test_pytest_passed_lines_only_from_summary(self):
-        result = parse_output(PYTEST)
-        self.assertEqual(result.protocol, "pytest")
-        self.assertEqual(result.passed, ["tests/test_a.py::test_one", "tests/test_a.py::test_prints",
-                                         "tests/test_a.py::test_PASSED_in_name"])
-        # Captured output that looks like a pass is not a pass.
-        self.assertNotIn("tests/test_a.py::injected_by_output", result.passed)
-        self.assertNotIn("tests/test_a.py::also_injected", result.passed)
+    def test_collected_count_mismatch_is_a_problem(self):
+        result = parse_output("COLLECTED 1\nPASS a\nPASS b\n").as_dict()
+        self.assertTrue(result["problems"])
 
-    def test_skip_xfail_xpass_are_not_passes(self):
-        result = parse_output(PYTEST)
-        for name in ("tests/test_a.py::test_known", "tests/test_a.py::test_lucky"):
-            self.assertNotIn(name, result.passed)
-        self.assertEqual(result.skipped, 2)
+    def test_no_collection_declaration(self):
+        result = parse_output("PASS a\n").as_dict()
+        self.assertIsNone(result["collected"]["count"])
 
-    def test_substring_traps(self):
-        result = parse_output(PYTEST)
-        # PASSED inside a failing test name does not make it pass.
-        self.assertNotIn("tests/test_a.py::test_PASSED_but_failed", result.passed)
-        self.assertEqual(result.failed["tests/test_a.py::test_PASSED_but_failed"]["kind"], "assertion")
-        lines = parse_output("XPASS a\nPASSED b\nNO PASS c\nPASS\nPASSING d\n  PASS e\n")
-        self.assertEqual(lines.passed, [])
+    def test_unrecognised_output(self):
+        self.assertEqual(parse_output("all good\n3 tests ok\n").protocol, "unknown")
 
-    def test_failure_kinds(self):
-        result = parse_output(PYTEST)
-        self.assertEqual(result.failed["tests/test_a.py::test_two"]["kind"], "assertion")
-        self.assertEqual(result.failed["tests/test_b.py"]["kind"], "error")
+    def test_exact_lines_only(self):
+        result = parse_output("XPASS a\nNO PASS c\nPASS\nPASSING d\n  PASS e\nCOLLECTED 0\n").as_dict()
+        self.assertEqual(result["passed"], [])
 
-    def test_conflicting_reports_do_not_pass(self):
-        result = parse_output("PASS a\nFAIL a\nPASS b\n")
-        self.assertEqual(result.passed, ["b"])
-        self.assertEqual(result.as_dict()["conflicting"], ["a"])
-
-    def test_skip_count_from_groups_without_final_line(self):
-        text = "\n".join(line for line in PYTEST.splitlines() if " in 0.12s " not in line)
-        self.assertEqual(parse_output(text).skipped, 2)
+    def test_ansi_is_stripped(self):
+        result = parse_output("\x1b[32mPASS\x1b[0m a\nCOLLECTED 1\n").as_dict()
+        self.assertEqual(result["passed"], ["a"])
 
 
 if __name__ == "__main__":

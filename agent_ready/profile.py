@@ -228,7 +228,8 @@ def _overlaps(components: List[dict], problems: Problems) -> None:
         if not isinstance(component, dict) or not isinstance(component.get("paths"), list):
             continue
         paths = [normalize_relative(p) for p in component["paths"] if isinstance(p, str) and not _is_todo(p)]
-        excludes = [normalize_relative(p) for p in component.get("exclude_paths") or []
+        raw_excludes = component.get("exclude_paths")
+        excludes = [normalize_relative(p) for p in (raw_excludes if isinstance(raw_excludes, list) else [])
                     if isinstance(p, str) and not _is_todo(p)]
         normalized.append((component.get("id"), paths, excludes))
         for exclude in excludes:

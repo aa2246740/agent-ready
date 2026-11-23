@@ -168,14 +168,35 @@ def worktrees(root: Path) -> List[Dict[str, str]]:
     return found
 
 
+def _local_branch(root: Path, name: str) -> bool:
+    return bool(name) and git(root, "show-ref", "--verify", "--quiet", "refs/heads/" + name, optional=True) is not None
+
+
 def default_branch(root: Path) -> Optional[str]:
+    """origin/HEAD, then init.defaultBranch, then main, then master; None when none exists."""
     remote_head = text(root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", optional=True)
     if remote_head:
         return remote_head
-    for name in ("main", "master"):
-        if git(root, "show-ref", "--verify", "--quiet", "refs/heads/" + name, optional=True) is not None:
+    configured = text(root, "config", "--get", "init.defaultBranch", optional=True) or ""
+    for name in (configured, "main", "master"):
+        if _local_branch(root, name):
             return name
     return None
+
+
+def worktree_paths(root: Path) -> List[Path]:
+    return [Path(item["worktree"]).resolve() for item in worktrees(root) if item.get("worktree")]
+
+
+def registry(root: Path) -> Dict[str, str]:
+    """What a copy must never change in the source repository: worktree registry and shared config."""
+    common = common_dir(root)
+    digest = hashlib.sha256()
+    for name in ("config", "config.worktree"):
+        path = common / name
+        _frame(digest, name.encode(), path.read_bytes() if path.is_file() else b"<missing>")
+    return {"worktree_list": text(root, "worktree", "list", "--porcelain") or "",
+            "config_sha256": digest.hexdigest()}
 
 
 def _frame(digest, tag: bytes, content: bytes) -> None:

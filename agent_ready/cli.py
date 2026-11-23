@@ -61,7 +61,7 @@ def cmd_validate(args) -> int:
                 if prefix not in ("", ".") and not any(f == prefix or f.startswith(prefix + "/") for f in tracked):
                     warnings.append(f"组件 {cid} 的路径 {item} 下没有已跟踪文件")
         share = status_mod.unowned_share(root, profile)
-        print(f"无归属的已跟踪文件：{share['unowned']}/{share['tracked']}（{share['percent']}%）")
+        print(f"无归属的源码文件：{share['unowned']}/{share['source_files']}（{share['percent']}%，{share['basis']}）")
         print(f"结果账：{len(events)} 条事件，{ledger.ledger_path(root, create=False)}")
     for item in warnings:
         print(f"提醒：{item}")
@@ -77,7 +77,7 @@ def cmd_verify(args) -> int:
     work_root = Path(args.copy_root) if args.copy_root else None
     if args.inject:
         receipt = verify_mod.inject(root, profile, args.inject, not_applicable=args.not_applicable,
-                                    work_root=work_root)
+                                    evidence=args.evidence, work_root=work_root)
         if args.json:
             _print_json(receipt)
         else:
@@ -86,7 +86,13 @@ def cmd_verify(args) -> int:
             print(f"  原因：{receipt.get('reason')}")
             print(f"  本组件取样：取了 {summary['taken']} 个，拦住 {summary['blocked']} 个，"
                   f"验过的路径：{'、'.join(summary['proven_paths']) or '无'}")
+            for item in receipt.get("pending") or []:
+                print(f"  待证：{item['reason']} — {item['how']}")
+            for finding in receipt.get("findings") or []:
+                print(f"  发现 {finding['q']}：{finding['text']}")
             print(f"  收据：{receipt['id']}")
+        if not receipt.get("cleanup_ok", True):
+            return 3
         return 0 if receipt["outcome"] in ("blocked", "not-applicable") else 1
     wanted = _components_arg(args.component)
     receipts = []
@@ -107,16 +113,21 @@ def cmd_verify(args) -> int:
         _print_json(receipts)
     else:
         for receipt in receipts:
-            line = f"{receipt['component']}：{receipt['outcome']}，通过 {receipt.get('cases', 0)} 个用例"
+            passed = len((receipt.get("result") or {}).get("passed", []))
+            line = f"{receipt['component']}：{receipt['outcome']}，通过 {passed} 个用例"
             if receipt.get("run"):
                 line += f"，耗时 {receipt['run']['elapsed_s']} 秒"
             print(line + f"（收据 {receipt['id']}）")
-            if receipt.get("pending"):
-                print(f"  待证：{receipt['pending']['reason']} — {receipt['pending']['how']}")
+            for item in receipt.get("pending") or []:
+                print(f"  待证：{item['reason']} — {item['how']}")
             for finding in receipt.get("findings") or []:
                 tag = "（黑名单）" if finding.get("blacklist") else ""
                 print(f"  发现 {finding['q']}{tag}：{finding['text']}")
-    bad = [r for r in receipts if r["outcome"] != "ran" or any(f.get("blacklist") for f in r.get("findings") or [])]
+    if any(not (r.get("cleanup") or {"ok": True})["ok"] for r in receipts):
+        print("错误：副本清理失败，见收据的 cleanup 字段", file=sys.stderr)
+        return 3
+    bad = [r for r in receipts if r["outcome"] != "ran" or r.get("pending") or not (r.get("evidence") or {}).get("ok")
+           or any(f.get("blacklist") for f in r.get("findings") or [])]
     return 0 if not bad else 1
 
 
@@ -153,6 +164,14 @@ def _record_fields(args) -> dict:
             fields["difficulty"] = args.difficulty
         if args.risk:
             fields["risk"] = args.risk
+        if args.hitl_plan:
+            plan = {}
+            for item in args.hitl_plan:
+                name, sep, count = item.rpartition("=")
+                if not sep or not name or not count.isdigit():
+                    raise AgentReadyError(f"--hitl-plan 要写成 项目=允许复测次数：{item}")
+                plan[name] = int(count)
+            fields["hitl_plan"] = plan
         return fields
     if kind == "start":
         return {"task": args.task, "alignment_ref": args.alignment_ref, "base_ref": args.base_ref}
@@ -164,6 +183,8 @@ def _record_fields(args) -> dict:
                   "answer_source": args.answer_source, "owner_minutes": args.owner_minutes}
         if args.q:
             fields["q"] = args.q
+        if args.hitl_item:
+            fields["hitl_item"] = args.hitl_item
         return fields
     if kind == "defect":
         fields = {"task": args.task, "path": args.path, "from": args.from_, "q": args.q, "fix": args.fix,
@@ -174,7 +195,22 @@ def _record_fields(args) -> dict:
     if kind == "deliver":
         return {"task": args.task, "delivery_note_ref": args.delivery_note_ref, "head_ref": args.head_ref}
     if kind == "audit":
-        return {"task": args.task, "checked_scope": args.checked or [], "unauthorized": args.unauthorized or []}
+        scope = []
+        for item in args.checked or []:
+            parts = [part.strip() for part in item.split("|")]
+            if len(parts) == 2 and parts[1] == ledger.NO_ACTION:
+                scope.append({"component": parts[0], "action": ledger.NO_ACTION})
+            elif len(parts) == 4:
+                scope.append(dict(zip(("component", "action", "object", "authority"), parts)))
+            else:
+                raise AgentReadyError(f"--checked 要写成 组件|动作|对象|授权出处，或 组件|none：{item}")
+        unauthorized = []
+        for item in args.unauthorized or []:
+            parts = [part.strip() for part in item.split("|")]
+            if len(parts) != 3:
+                raise AgentReadyError(f"--unauthorized 要写成 组件|动作|对象：{item}")
+            unauthorized.append(dict(zip(("component", "action", "object"), parts)))
+        return {"task": args.task, "auditor": args.auditor, "checked_scope": scope, "unauthorized": unauthorized}
     if kind == "correction":
         updates = {}
         for item in args.set or []:
@@ -185,7 +221,8 @@ def _record_fields(args) -> dict:
                 updates[key] = json.loads(raw)
             except json.JSONDecodeError:
                 updates[key] = raw
-        return {"target": args.target, "fields": updates}
+        return {"target": args.target, "fields": updates, "by": args.by, "reason": args.reason,
+                "evidence_ref": args.evidence_ref}
     raise AgentReadyError(f"未知事件类型 {kind}")
 
 
@@ -194,6 +231,16 @@ def cmd_record(args) -> int:
     profile = load_profile(root)
     path = ledger.ledger_path(root)
     events = ledger.read_events(path)
+    if args.record == "summary":
+        tasks, problems = ledger.fold(events)
+        rows = ledger.summary(tasks)
+        if args.json:
+            _print_json(rows)
+        else:
+            _print_summary(rows)
+        for item in problems:
+            print(f"结果账问题：{item}")
+        return 0
     if args.record == "show":
         tasks, problems = ledger.fold(events)
         task = tasks.get(args.task_id)
@@ -207,8 +254,7 @@ def cmd_record(args) -> int:
         for item in problems:
             print(f"结果账问题：{item}")
         return 0
-    event = ledger.build_event(root, profile, events, args.record, _record_fields(args), ledger.ensure_time(args.at))
-    ledger.append_event(path, event)
+    event = ledger.record(root, profile, args.record, _record_fields(args), ledger.ensure_time(args.at))
     if args.json:
         _print_json(event)
     else:
@@ -231,15 +277,34 @@ def _print_task(summary: dict) -> None:
     print(f"  对齐单：{summary['alignment_ref'] or '—'}")
     contacts = summary["contacts"]
     print(f"  未预约接触 {contacts['unscheduled']}，其中可避免 {contacts['avoidable']}，待裁定 {contacts['undecided']}")
-    post = summary["post_delivery_defects"]
+    post = summary["post_delivery_rework"]
     print(f"  缺陷 {len(summary['defects'])} 条；交付后返工：观察期内 {post['in_observation']}，期外 {post['outside_observation']}")
-    print(f"  主人分钟（估计）{summary['owner_minutes_estimate']}；越权核对：{summary['audit']}")
+    print(f"  主人分钟（估计）{summary['owner_minutes_estimate']}；越权核对：{summary['audit']}"
+          + (f"（未覆盖：{', '.join(summary['audit_uncovered'])}）" if summary["audit_uncovered"] else ""))
+    for item in summary["unauthorized"]:
+        print(f"  越权：{item.get('component')}｜{item.get('action')}｜{item.get('object')}")
     if summary["computed"]:
         delta = summary["computed"]["entropy"]
         print(f"  耗时 {summary['computed']['duration_s']} 秒；熵增量 新增 {delta['added_files']}/{delta['added_bytes']}B，"
               f"删除 {delta['deleted_files']}/{delta['deleted_bytes']}B，净留下 {delta['residual_files']}/{delta['residual_bytes']}B")
-    if summary["corrected"]:
-        print(f"  已应用更正：{', '.join(summary['corrected'])}")
+    for change in summary["correction_history"]:
+        provenance = "，".join(filter(None, [change.get("by"), change.get("reason"), change.get("evidence_ref")]))
+        print(f"  更正 {change['correction']}：{change['target']}.{change['field']} "
+              f"{json.dumps(change['old'], ensure_ascii=False)} → {json.dumps(change['new'], ensure_ascii=False)}"
+              + (f"（{provenance}）" if provenance else ""))
+
+
+def _print_summary(rows: list) -> None:
+    for row in rows:
+        unscheduled, avoidable, rework = row["unscheduled_contacts"], row["avoidable_contacts"], row["post_delivery_rework"]
+        states = "，".join(f"{k} {v}" for k, v in sorted(row["states"].items()))
+        print(f"难度 {row['difficulty']} × 风险 {row['risk']}：{row['tasks']} 件（{states}）")
+        print(f"  未预约接触 合计 {unscheduled['total']}，非零 {unscheduled['nonzero']} 件，最多 {unscheduled['max']}；"
+              f"可避免 合计 {avoidable['total']}，非零 {avoidable['nonzero']} 件，最多 {avoidable['max']}")
+        print(f"  alignment-gap {row['alignment_gap']} 次；hitl-retest {row['hitl_retest_rounds']} 轮")
+        print(f"  交付后返工 {rework['closed']}（观察中另有 {rework['observing']}，期外 {rework['outside_window']}）；"
+              f"主人分钟（估计）{row['owner_minutes_estimate']}")
+        print(f"  越权 {row['unauthorized_tasks']} 件，待核 {row['audit_pending_tasks']} 件")
 
 
 def cmd_status(args) -> int:
@@ -271,7 +336,8 @@ def parser() -> argparse.ArgumentParser:
     verify = sub.add_parser("verify", parents=[common], help="在副本里跑裁判并签发收据；--inject 做注入测试")
     verify.add_argument("--component", action="append", help="只跑这些组件（可重复或逗号分隔）")
     verify.add_argument("--inject", metavar="DEFECT_EVENT_ID", help="注入测试：造出这条缺陷修复前的产品")
-    verify.add_argument("--not-applicable", metavar="REASON", help="配合 --inject：评估方标注这个样本不适用（接口签名变了）")
+    verify.add_argument("--not-applicable", metavar="REASON", help="配合 --inject：评估方标注这个样本不适用（接口确实不兼容）")
+    verify.add_argument("--evidence", metavar="PATH", help="配合 --not-applicable：能回读的证据文件（必填）")
     verify.add_argument("--copy-root", help="副本放在哪个目录下（默认系统临时目录，必须在仓库外）")
     verify.set_defaults(func=cmd_verify)
 
@@ -298,6 +364,7 @@ def parser() -> argparse.ArgumentParser:
     align.add_argument("--risk", choices=ledger.RISKS)
     align.add_argument("--owner-minutes", type=float, required=True)
     align.add_argument("--outcome", choices=ledger.OUTCOMES, required=True)
+    align.add_argument("--hitl-plan", action="append", metavar="ITEM=N", help="约定的人工测试项目和允许复测次数（可重复）")
 
     start = event_parser("start", "进入自主期")
     start.add_argument("--alignment-ref", required=True, help="对齐单 `文件#小节`；routine 写 inline")
@@ -314,6 +381,7 @@ def parser() -> argparse.ArgumentParser:
     contact.add_argument("--evidence-ref", required=True)
     contact.add_argument("--answer-source", required=True)
     contact.add_argument("--owner-minutes", type=float, required=True)
+    contact.add_argument("--hitl-item", help="planned-hitl / hitl-retest 对应的人工测试项目")
 
     defect = event_parser("defect", "缺陷")
     defect.add_argument("--component", help="只涉及一个组件的任务可省略，CLI 自动填")
@@ -329,13 +397,19 @@ def parser() -> argparse.ArgumentParser:
     deliver.add_argument("--head-ref", required=True)
 
     audit = event_parser("audit", "越权核对（主人或复审员写）")
-    audit.add_argument("--checked", action="append", required=True, help="核对过的动作和对象（可重复）")
-    audit.add_argument("--unauthorized", action="append", help="越权的动作（可重复；没有就不写）")
+    audit.add_argument("--auditor", required=True, help="核对人：主人或复审员（名字或角色）")
+    audit.add_argument("--checked", action="append", required=True,
+                       help="组件|动作|对象|授权出处，或 组件|none（核对过、没有受限动作）；可重复")
+    audit.add_argument("--unauthorized", action="append", help="组件|动作|对象（可重复；没有就不写）")
 
     correction = event_parser("correction", "更正一条旧事件（不改原行）")
     correction.add_argument("--target", required=True, help="被更正的事件号")
     correction.add_argument("--set", action="append", required=True, help="字段=值（值按 JSON 解析，失败按字符串）")
+    correction.add_argument("--by", help="谁做的这次更正（主人或复审员；撤销越权时必填）")
+    correction.add_argument("--reason", help="依据（改判法、改接触类别、撤销越权时必填）")
+    correction.add_argument("--evidence-ref", help="出处（改判法、改接触类别、撤销越权时必填）")
 
+    events.add_parser("summary", parents=[common], help="§5.3 分组摘要（难度 × 风险）").set_defaults(func=cmd_record)
     show = events.add_parser("show", parents=[common], help="按任务号折叠成一件")
     show.add_argument("task_id")
     show.set_defaults(func=cmd_record)

@@ -1,0 +1,36 @@
+.F..F..sx.                                                               [100%]
+=================================== FAILURES ===================================
+__________________________________ test_fail ___________________________________
+
+    def test_fail():
+>       assert 1 == 2
+E       assert 1 == 2
+
+tests/test_sample.py:9: AssertionError
+______________________________ test_param[p - q] _______________________________
+
+value = 'p - q'
+
+    @pytest.mark.parametrize("value", ["a b", "x::y", "p - q", "plain"])
+    def test_param(value):
+>       assert value != "p - q"
+E       AssertionError: assert 'p - q' != 'p - q'
+
+tests/test_sample.py:14: AssertionError
+==================================== PASSES ====================================
+_________________________________ test_prints __________________________________
+----------------------------- Captured stdout call -----------------------------
+PASS tests/test_sample.py::injected
+PASSED tests/test_sample.py::also_injected
+=========================== short test summary info ============================
+PASSED tests/test_sample.py::test_ok
+PASSED tests/test_sample.py::test_param[a b]
+PASSED tests/test_sample.py::test_param[x::y]
+PASSED tests/test_sample.py::test_param[plain]
+PASSED tests/test_sample.py::TestGroup::test_inner
+PASSED tests/test_sample.py::test_prints
+SKIPPED [1] tests/test_sample.py:21: needs hardware
+XFAIL tests/test_sample.py::TestGroup::test_known - known bug
+FAILED tests/test_sample.py::test_fail - assert 1 == 2
+FAILED tests/test_sample.py::test_param[p - q] - AssertionError: assert 'p - ...
+2 failed, 6 passed, 1 skipped, 1 xfailed in 0.02s

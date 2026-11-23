@@ -100,7 +100,7 @@ class LedgerTest(RepoTestCase):
         before = self.show("T1")
         self.assertEqual(before["contacts"]["undecided"], 1)
         self.record("correction", "--target", contact["id"], "--set", "cause=answer-was-available",
-                    "--set", "owner_minutes=3")
+                    "--set", "owner_minutes=3", "--reason", "README 已写构建入口", "--evidence-ref", "README.md")
         after = self.show("T1")
         self.assertEqual(after["contacts"]["avoidable"], 1)
         self.assertEqual(after["contacts"]["undecided"], 0)
@@ -133,7 +133,7 @@ class LedgerTest(RepoTestCase):
         self.assertEqual(summary["touched_components"], ["app", "tools"])
         self.assertEqual(summary["risk"], "costly")
         tasks, _ = ledger.fold(self.events())
-        self.assertEqual([t.id for t in ledger.recent_tasks(tasks, "tools")], ["T1"])
+        self.assertEqual([t.id for t in ledger.recent_tasks(tasks, "tools", "audit")], ["T1"])
 
     def test_realign_cannot_change_difficulty(self):
         self.align("T1")
@@ -149,7 +149,7 @@ class LedgerTest(RepoTestCase):
                     "--q", "Q6", "--summary", "主人纠正了对 tools 的改动", "--evidence-ref", "thread#4",
                     "--answer-source", "AGENTS.md#底线", "--owner-minutes", "6")
         tasks, _ = ledger.fold(self.events())
-        self.assertIn("T1", [t.id for t in ledger.recent_tasks(tasks, "tools")])
+        self.assertIn("T1", [t.id for t in ledger.recent_tasks(tasks, "tools", "audit")])
 
     def test_defect_component_autofill_and_residual_names(self):
         self.align("T1")
@@ -205,7 +205,7 @@ class LedgerTest(RepoTestCase):
             self.record("defect", "--task", "T1", "--path", "加法", "--from", "post-delivery", "--q", "Q3",
                         "--fix", "commit:HEAD", "--regression", "app/tests/run_checks.py::add_basic", "--at", at)
         summary = self.show("T1")
-        self.assertEqual(summary["post_delivery_defects"], {"in_observation": 1, "outside_observation": 1})
+        self.assertEqual(summary["post_delivery_rework"], {"in_observation": 1, "outside_observation": 1})
         self.assertEqual(summary["observation_end"], "2026-11-27T12:00:00Z")
         self.assertEqual(summary["state"], "delivered")
 

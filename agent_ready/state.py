@@ -117,10 +117,21 @@ def inside(root: Path, path: Path) -> bool:
     return path == root or root in path.parents
 
 
+def repository_areas(root: Path) -> list:
+    """Every worktree of the repository plus its shared Git directory."""
+    areas = [Path(root).resolve(), gitio.common_dir(root)]
+    for path in gitio.worktree_paths(root):
+        if path not in areas:
+            areas.append(path)
+    return areas
+
+
 def ensure_outside(root: Path, path: Path, what: str) -> Path:
+    """Refuse a location inside any worktree of the repository or its shared Git directory."""
     resolved = Path(path).expanduser().resolve()
-    if inside(root, resolved):
-        raise AgentReadyError(f"{what} must be outside the repository: {resolved}")
+    for area in repository_areas(root):
+        if inside(area, resolved):
+            raise AgentReadyError(f"{what}必须在仓库外（落在 {area} 里）：{resolved}")
     return resolved
 
 
@@ -141,7 +152,7 @@ def repo_key(root: Path) -> str:
 
 
 def repo_state_dir(root: Path, create: bool = True) -> Path:
-    directory = ensure_outside(root, state_base() / repo_key(root), "state directory")
+    directory = ensure_outside(root, state_base() / repo_key(root), "状态目录")
     if create:
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(directory, 0o700)

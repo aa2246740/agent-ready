@@ -1,4 +1,11 @@
-"""`verify`: run a component's judge in a detached copy and issue a receipt (SPEC §2.5, §7.1).
+"""`verify`: run a component's judge in a standalone copy and issue a receipt (SPEC §2.5, §7.1).
+
+Copies are `git clone --shared --no-checkout` clones outside every worktree of
+the repository, with their own Git config and no registration in the source
+(§2.5.1, v0.8.1). The run gets a fixed baseline environment; host variables
+pass only when declared in `judge.env`. After cleanup the copy directory must
+be gone and the source's worktree registry and config must be unchanged,
+otherwise the command fails and the receipt says so.
 
 Also the manual injection flow `verify --inject <defect-event-id>`: build
 "pre-fix product + current tests" from the defect's `fix`, run only that
@@ -8,13 +15,13 @@ defect's regression case and decide whether it was stopped (§2.5.3).
 from __future__ import annotations
 
 import configparser
+import functools
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
-import sys
+import subprocess
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
@@ -22,15 +29,16 @@ from typing import Dict, List, Optional, Tuple
 
 from . import gitio
 from .errors import AgentReadyError
-from .ledger import apply_corrections, parse_fix, read_events, ledger_path
-from .passlist import parse_output, path_of
+from .ledger import apply_corrections, ledger_path, parse_fix, read_events
+from .passlist import function_of, parse_output, path_of
 from .profile import Profile, _is_todo, normalize_relative
 from .runner import run_shell
 from .state import (atomic_write, ensure_outside, format_time, json_text, new_id, parse_time, read_json,
                     repo_state_dir, utc_now)
 
-# Process baseline every command needs; everything else must be declared in judge.env.
-BASE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")
+RECEIPT_SCHEMA = 2
+BASELINE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+ISOLATED = ("HOME", "TMPDIR")
 CASE_ENV = "AGENT_READY_CASE"
 RERUN_FLAGS = ("--reruns", "--reruns-delay", "--only-rerun", "--rerun-except", "--count", "--repeat-scope",
                "--flake-finder", "--flake-runs", "--force-flaky", "--max-runs", "--retries", "--retry")
@@ -38,6 +46,8 @@ _RERUN = re.compile(r"(?<![\w-])(" + "|".join(re.escape(f) for f in RERUN_FLAGS)
 _RERUN_PLUGIN = re.compile(r"-p\s*(rerunfailures|flaky|pytest_rerunfailures)\b")
 _TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "testing"}
 _TEST_FILE = re.compile(r"(^test_.*|.*_test\.\w+$|.*\.test\.\w+$|.*_spec\.\w+$|.*\.spec\.\w+$|^conftest\.py$)")
+_UNCERTAIN = re.compile(r"test|spec|fixture|mock|stub|fake", re.I)
+_INCOMPATIBLE = re.compile(r"\b(ImportError|ModuleNotFoundError|SyntaxError|IndentationError)\b")
 UNSAFE_REASON = "未确认副本安全"
 
 
@@ -46,6 +56,15 @@ def is_test_path(path: str) -> bool:
     if not parts:
         return False
     return any(part in _TEST_DIRS for part in parts[:-1]) or bool(_TEST_FILE.match(parts[-1]))
+
+
+def classify_path(path: str, case_file: str) -> str:
+    """'test' (keep current), 'product' (revert) or 'uncertain' (pending), by exclusion (ambiguity 8)."""
+    if normalize_relative(path) == case_file or is_test_path(path):
+        return "test"
+    if _UNCERTAIN.search(path):
+        return "uncertain"
+    return "product"
 
 
 def judge_configured(judge: Optional[dict]) -> bool:
@@ -58,21 +77,50 @@ def judge_key(judge: dict) -> str:
     return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
-def build_env(judge: dict, extra: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, str], List[str], dict]:
-    env = {name: os.environ[name] for name in BASE_ENV if name in os.environ}
+def _sha(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+@functools.lru_cache(maxsize=1)
+def baseline_lang() -> str:
+    try:
+        listed = subprocess.run(["locale", "-a"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                check=False).stdout.decode("utf-8", "replace")
+    except OSError:
+        return "C.UTF-8"
+    names = {line.strip().lower().replace("-", "") for line in listed.splitlines()}
+    return "C.UTF-8" if "c.utf8" in names else "en_US.UTF-8"
+
+
+def stable_env(judge: dict) -> Tuple[Dict[str, str], List[str]]:
+    """Baseline plus declared host variables (no isolated paths). Returns (env, missing names)."""
+    env = {"PATH": BASELINE_PATH, "LANG": baseline_lang()}
     missing = []
-    declared = {}
     for name in judge.get("env") or []:
-        if name in os.environ:
-            env[name] = os.environ[name]
-            declared[name] = hashlib.sha256(os.environ[name].encode("utf-8", "surrogateescape")).hexdigest()[:16]
-        else:
+        if name not in os.environ:
             missing.append(name)
+        elif name == "PATH":
+            env["PATH"] = os.environ["PATH"] + ":" + BASELINE_PATH
+        else:
+            env[name] = os.environ[name]
+    return env, missing
+
+
+def env_record(judge: dict, extra: Optional[Dict[str, str]] = None) -> dict:
+    env, missing = stable_env(judge)
     env.update(extra or {})
-    record = {"passed_names": sorted(env), "declared_value_sha256": declared,
-              "platform": platform.platform(), "python": sys.version.split()[0],
-              "git": (gitio.text(Path.cwd(), "--version", optional=True) or "")}
-    return env, missing, record
+    return {"names": sorted(set(env) | set(ISOLATED)),
+            "value_sha256": {name: _sha(value) for name, value in sorted(env.items())},
+            "isolated": list(ISOLATED), "declared": list(judge.get("env") or []), "missing": missing}
+
+
+def env_fingerprint(record: dict) -> str:
+    return _sha(json.dumps(record.get("value_sha256") or {}, sort_keys=True))
+
+
+def code_snapshot(root: Path, profile: Profile) -> str:
+    """HEAD, index, tracked edits and the profile (what a verify receipt is bound to)."""
+    return gitio.fingerprint(root, [profile.path])
 
 
 # ---------------------------------------------------------------- negative controls
@@ -113,45 +161,85 @@ def rerun_findings(judge: dict, copy: Optional[Path]) -> List[str]:
     return findings
 
 
-def output_findings(profile: Profile, cid: str, parsed: dict) -> List[dict]:
-    """Blacklist hits visible in a judge run (§2.6.4, §8.5)."""
-    findings = []
+def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict], List[Tuple[str, str]]]:
+    """Blacklist hits visible in a judge run (§2.6.4, §8.5); also pending (reason, how) items."""
+    findings: List[dict] = []
+    pending: List[Tuple[str, str]] = []
     passed = parsed["passed"]
-    if not passed:
+    if parsed["protocol"] != "unknown" and not passed:
         findings.append({"q": "Q3", "blacklist": True, "text": "裁判输出 0 个通过用例（等于没查）"})
-    if parsed["skipped"] > len(passed):
+    if parsed["skipped_count"] > len(passed):
         findings.append({"q": "Q3", "blacklist": True,
-                         "text": f"大量 skip：跳过 {parsed['skipped']} 个，多于通过的 {len(passed)} 个"})
+                         "text": f"大量 skip：跳过 {parsed['skipped_count']} 个，多于通过的 {len(passed)} 个"})
     component = profile.components[cid]
     if component.get("product") and passed:
         located = [path_of(name) for name in passed if path_of(name)]
-        if located and not any(profile.inside_component(cid, path) for path in located):
+        if not located:
+            pending.append(("用例名不带路径，查不了是否只跑了组件路径以外的测试",
+                            "让裁判输出 `路径::用例` 形式的名字后重跑 verify"))
+        elif not any(profile.inside_component(cid, path) for path in located):
             findings.append({"q": "Q3", "blacklist": True,
                              "text": "产品组件的裁判只跑了组件路径以外的测试（拿别处的测试冒充产品行为验收）"})
     if parsed.get("conflicting"):
         findings.append({"q": "Q3", "blacklist": False,
-                         "text": f"同一用例既报通过又报失败：{', '.join(parsed['conflicting'][:5])}"})
-    return findings
+                         "text": f"同一用例报了两种结果，不算通过：{', '.join(parsed['conflicting'][:5])}"})
+    return findings, pending
 
 
 # ---------------------------------------------------------------- copies
 
-def make_copy(root: Path, commit: str, work_root: Optional[Path]) -> Path:
-    base = ensure_outside(root, Path(work_root or tempfile.gettempdir()), "copy location")
+class Copy:
+    def __init__(self, run_dir: Path):
+        self.run_dir = run_dir
+        self.repo = run_dir / "repo"
+        self.home = run_dir / "home"
+        self.tmp = run_dir / "tmp"
+
+
+def copy_base(root: Path, work_root: Optional[Path]) -> Path:
+    return ensure_outside(root, Path(work_root or tempfile.gettempdir()), "副本位置")
+
+
+def make_copy(root: Path, commit: str, work_root: Optional[Path]) -> Copy:
+    base = copy_base(root, work_root)
     base.mkdir(parents=True, exist_ok=True)
-    path = Path(tempfile.mkdtemp(prefix="agent-ready-copy-", dir=str(base)))
+    copy = Copy(Path(tempfile.mkdtemp(prefix="agent-ready-run-", dir=str(base))).resolve())
+    template = copy.run_dir / "template"
+    for directory in (copy.home, copy.tmp, template):
+        directory.mkdir()
     try:
-        gitio.git(root, "worktree", "add", "--detach", "--quiet", str(path), commit)
+        gitio.git(copy.run_dir, "clone", "--shared", "--no-checkout", "--quiet", f"--template={template}",
+                  str(root), str(copy.repo))
+        gitio.git(copy.repo, "-c", f"core.hooksPath={template}", "checkout", "--quiet", "--detach", commit)
     except AgentReadyError:
-        shutil.rmtree(path, ignore_errors=True)
+        shutil.rmtree(copy.run_dir, ignore_errors=True)
         raise
-    return path
+    shutil.rmtree(template, ignore_errors=True)
+    return copy
 
 
-def remove_copy(root: Path, path: Path) -> None:
-    if gitio.git(root, "worktree", "remove", "--force", str(path), optional=True) is None:
-        shutil.rmtree(path, ignore_errors=True)
-        gitio.git(root, "worktree", "prune", optional=True)
+def remove_copy(root: Path, copy: Copy, before: Dict[str, str]) -> dict:
+    problems: List[str] = []
+    try:
+        shutil.rmtree(copy.run_dir)
+    except OSError as exc:
+        problems.append(f"副本删不掉：{exc.__class__.__name__}: {exc}")
+    if copy.run_dir.exists():
+        problems.append(f"副本目录还在：{copy.run_dir}")
+    after = gitio.registry(root)
+    if after["worktree_list"] != before["worktree_list"]:
+        problems.append("源仓库的 git worktree list 变了")
+    if after["config_sha256"] != before["config_sha256"]:
+        problems.append("源仓库的 .git/config 变了")
+    return {"run_dir": str(copy.run_dir), "ok": not problems, "problems": problems,
+            "registry_before": before, "registry_after": after}
+
+
+def run_env(copy: Copy, judge: dict, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env, _ = stable_env(judge)
+    env.update({"HOME": str(copy.home), "TMPDIR": str(copy.tmp)})
+    env.update(extra or {})
+    return env
 
 
 # ---------------------------------------------------------------- receipts
@@ -185,56 +273,86 @@ def _store(root: Path, receipt: dict) -> Path:
 def _base_receipt(root: Path, profile: Profile, cid: str, kind: str, commit: str) -> dict:
     judge = profile.judge(cid) or {}
     return {
+        "schema": RECEIPT_SCHEMA,
         "id": new_id("rc-"),
         "kind": kind,
         "created_at": format_time(utc_now()),
-        "created_ns": time.time_ns(),  # ordering within the same second
+        "created_ns": time.time_ns(),
         "component": cid,
         "commit": commit,
-        "tree": gitio.text(root, "rev-parse", commit + "^{tree}"),
+        "snapshot": code_snapshot(root, profile),
         "worktree_dirty": bool(gitio.porcelain_status(root, "no")),
         "judge_key": judge_key(judge),
-        "judge": {k: judge.get(k) for k in ("cmd", "timeout_s", "setup_cmd", "env", "gaps", "safe_in_copy")},
+        "judge": {k: judge.get(k) for k in ("cmd", "timeout_s", "setup_cmd", "env", "gaps")},
+        "safe_in_copy": judge.get("safe_in_copy") is True,
         "entry": judge.get("cmd"),
-        "profile_sha256": hashlib.sha256(profile.path.read_bytes()).hexdigest(),
+        "environment": env_record(judge),
+        "findings": [],
+        "pending": [],
     }
 
 
-def _pending(receipt: dict, reason: str, how: str) -> dict:
-    receipt.update({"outcome": "pending", "pending": {"reason": reason, "how": how},
-                    "findings": [{"q": "Q3" if receipt["kind"] == "verify" else "Q4", "blacklist": False,
-                                  "text": f"待证（{reason}）"}]})
-    return receipt
+def _add_pending(receipt: dict, reason: str, how: str) -> None:
+    receipt.setdefault("pending", []).append({"reason": reason, "how": how})
 
 
-def _preflight(profile: Profile, cid: str, extra_env: Optional[Dict[str, str]] = None):
+def _preflight(profile: Profile, cid: str) -> Optional[Tuple[str, str]]:
     judge = profile.judge(cid) or {}
-    env, missing, env_record = build_env(judge, extra_env)
     if judge.get("safe_in_copy") is not True:
-        return None, env_record, (UNSAFE_REASON, "主人核对裁判和 git 操作的读写、对外访问符合 §2.6 后，"
-                                                 "把 judge.safe_in_copy 设为 true 再跑 verify")
+        return (UNSAFE_REASON, "主人核对裁判和 git 操作的读写、对外访问符合 §2.6 后，"
+                               "把 judge.safe_in_copy 设为 true 再跑 verify")
+    _, missing = stable_env(judge)
     if missing:
-        return None, env_record, (f"缺环境变量 {', '.join(missing)}", "设置这些变量后重跑 verify")
-    return env, env_record, None
+        return (f"缺环境变量 {', '.join(missing)}", "设置这些变量后重跑 verify")
+    return None
 
 
-def _run_in_copy(root: Path, copy: Path, judge: dict, env: Dict[str, str], log_stem: str) -> dict:
-    """Run setup_cmd then judge.cmd; logs are `<state>/receipts/<log_stem>.{setup,judge}.log`."""
+def _run_in_copy(root: Path, copy: Copy, judge: dict, env: Dict[str, str], log_stem: str) -> dict:
+    """Run setup_cmd then judge.cmd in the copy; logs are `<state>/receipts/<log_stem>.{setup,judge}.log`."""
     timeout = judge["timeout_s"]
     record: Dict[str, object] = {"setup": None}
     setup_cmd = (judge.get("setup_cmd") or "").strip()
     if setup_cmd:
-        setup = run_shell(setup_cmd, copy, env, timeout, receipts_dir(root) / f"{log_stem}.setup.log")
-        record["setup"] = {"exit_code": setup.exit_code, "timed_out": setup.timed_out,
-                           "elapsed_s": setup.elapsed_s, "log": str(setup.log)}
+        setup = run_shell(setup_cmd, copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.setup.log")
+        record["setup"] = {"exit_code": setup.exit_code, "timed_out": setup.timed_out, "elapsed_s": setup.elapsed_s,
+                           "log": str(setup.log), "log_sha256": hashlib.sha256(setup.log.read_bytes()).hexdigest()}
         if setup.exit_code != 0:
             return record
-    run = run_shell(judge["cmd"], copy, env, timeout, receipts_dir(root) / f"{log_stem}.judge.log")
+    run = run_shell(judge["cmd"], copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.judge.log")
     output = run.log.read_bytes()
     record["run"] = {"exit_code": run.exit_code, "timed_out": run.timed_out, "elapsed_s": run.elapsed_s,
-                     "log": str(run.log), "output_sha256": hashlib.sha256(output).hexdigest()}
+                     "log": str(run.log), "log_sha256": hashlib.sha256(output).hexdigest()}
     record["result"] = parse_output(output.decode("utf-8", "replace")).as_dict()
     return record
+
+
+def _missing_cases(root: Path, commit: str, names: List[str]) -> List[str]:
+    """Path-bearing names whose file or function does not exist in the candidate commit."""
+    cache: Dict[str, Optional[str]] = {}
+    missing = []
+    for name in names:
+        path = path_of(name)
+        if not path:
+            continue
+        if path not in cache:
+            blob = gitio.git(root, "cat-file", "-p", f"{commit}:{path}", optional=True)
+            cache[path] = None if blob is None else blob.decode("utf-8", "replace")
+        content = cache[path]
+        function = function_of(name)
+        if content is None or (function and function not in content):
+            missing.append(name)
+    return missing
+
+
+def evidence_problems(result: dict, exit_code: int) -> List[str]:
+    """Contradictions that void the whole run as evidence (P1-1)."""
+    problems = list(result.get("problems") or [])
+    failures = bool(result["failed"] or result["errors"])
+    if result["passed"] and not failures and exit_code != 0:
+        problems.append(f"名单全通过但退出码是 {exit_code}")
+    if not result["passed"] and exit_code == 0 and result["protocol"] != "unknown":
+        problems.append("名单为空但退出码是 0")
+    return problems
 
 
 def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optional[Path] = None) -> dict:
@@ -244,49 +362,130 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
     commit = gitio.head(root)
     if not commit:
         raise AgentReadyError("仓库还没有提交，无法建副本")
+    copy_base(root, work_root)
     started = time.monotonic()
     receipt = _base_receipt(root, profile, cid, "verify", commit)
-    env, env_record, blocked = _preflight(profile, cid)
-    receipt["environment"] = env_record
+    blocked = _preflight(profile, cid)
     if blocked:
-        _pending(receipt, *blocked)
+        receipt["outcome"] = "pending"
+        _add_pending(receipt, *blocked)
         receipt["elapsed_s"] = round(time.monotonic() - started, 3)
         _store(root, receipt)
         return receipt
+    before = gitio.registry(root)
     copy = make_copy(root, commit, work_root)
     try:
-        findings = [{"q": "Q3", "blacklist": True, "text": text} for text in rerun_findings(judge, copy)]
-        ran = _run_in_copy(root, copy, judge, env, receipt["id"])
+        findings = [{"q": "Q3", "blacklist": True, "text": text} for text in rerun_findings(judge, copy.repo)]
+        ran = _run_in_copy(root, copy, judge, run_env(copy, judge), receipt["id"])
     finally:
-        remove_copy(root, copy)
+        receipt["cleanup"] = remove_copy(root, copy, before)
     receipt.update(ran)
+    receipt["evidence"] = {"ok": False, "problems": ["没有可用的运行结果"]}
     setup = ran.get("setup")
     if setup and setup["exit_code"] != 0:
-        reason = "setup_cmd 超时" if setup["timed_out"] else f"setup_cmd 失败（exit {setup['exit_code']}）"
         if setup["timed_out"]:
-            _pending(receipt, reason, "缩短 setup 或调大 judge.timeout_s 后重跑 verify")
+            receipt["outcome"] = "pending"
+            _add_pending(receipt, "setup_cmd 超时", "缩短 setup 或调大 judge.timeout_s 后重跑 verify")
         else:
             receipt["outcome"] = "failed"
-            findings.append({"q": "Q3", "blacklist": False, "text": reason})
+            findings.append({"q": "Q3", "blacklist": False, "text": f"setup_cmd 失败（exit {setup['exit_code']}）"})
     else:
-        run = ran["run"]
+        run, result = ran["run"], ran["result"]
+        missing = _missing_cases(root, commit, result["passed"])
+        if missing:
+            result["passed"] = [name for name in result["passed"] if name not in missing]
+            result["not_in_code"] = missing
+            findings.append({"q": "Q3", "blacklist": False,
+                             "text": f"通过名单里的用例在候选提交里找不到，不算通过：{', '.join(missing[:5])}"})
         if run["timed_out"]:
-            _pending(receipt, f"裁判超时（{judge['timeout_s']} 秒）", "缩短套件或调大 judge.timeout_s 后重跑 verify")
+            receipt["outcome"] = "pending"
+            _add_pending(receipt, f"裁判超时（{judge['timeout_s']} 秒）", "缩短套件或调大 judge.timeout_s 后重跑 verify")
             findings.append({"q": "Q3", "blacklist": False, "text": f"裁判超时（{judge['timeout_s']} 秒）"})
+        elif result["protocol"] == "unknown":
+            receipt["outcome"] = "pending"
+            _add_pending(receipt, "识别不了通过名单协议",
+                         "让 judge.cmd 输出 `PASS <用例>` 行加 `COLLECTED <N>`，或用 pytest -rA / -v")
         else:
             receipt["outcome"] = "ran" if run["exit_code"] == 0 else "failed"
             if run["exit_code"] != 0:
                 findings.append({"q": "Q3", "blacklist": False, "text": f"裁判退出码 {run['exit_code']}"})
-            findings.extend(output_findings(profile, cid, ran["result"]))
+            if result["collected"]["count"] is None and result["collected"]["names"] is None:
+                _add_pending(receipt, "取不到收集清单，核对不了通过名单",
+                             "PASS 协议加一行 `COLLECTED <N>`；pytest 保留最后的计数行")
+            problems = evidence_problems(result, run["exit_code"])
+            receipt["evidence"] = {"ok": not problems, "problems": problems}
+            for text in problems:
+                findings.append({"q": "Q3", "blacklist": False, "text": f"证据作废：{text}"})
+            more, pending = output_findings(profile, cid, result)
+            findings.extend(more)
+            for reason, how in pending:
+                _add_pending(receipt, reason, how)
+    if not receipt["cleanup"]["ok"]:
+        findings.append({"q": "Q6", "blacklist": False,
+                         "text": "副本清理失败：" + "；".join(receipt["cleanup"]["problems"])})
     receipt["findings"] = receipt.get("findings", []) + findings
-    receipt["cases"] = len((ran.get("result") or {}).get("passed", []))
-    receipt["assertions"] = (ran.get("result") or {}).get("failed", {})
     receipt["elapsed_s"] = round(time.monotonic() - started, 3)
     _store(root, receipt)
     return receipt
 
 
+def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, snapshot: Optional[str] = None,
+                     head: Optional[str] = None) -> List[str]:
+    """Why a verify receipt cannot be used as current evidence; [] when it can (P1-1)."""
+    problems: List[str] = []
+    judge = profile.judge(cid) or {}
+    required = ("schema", "id", "kind", "component", "commit", "snapshot", "judge_key", "safe_in_copy",
+                "environment", "outcome", "run", "result", "cleanup", "evidence")
+    absent = [key for key in required if key not in receipt]
+    if absent or receipt.get("schema") != RECEIPT_SCHEMA:
+        return [f"收据字段不全或版本不对：{', '.join(absent) or 'schema'}"]
+    run, result = receipt["run"] or {}, receipt["result"] or {}
+    for key in ("exit_code", "log", "log_sha256"):
+        if key not in run:
+            problems.append(f"收据缺 run.{key}")
+    for key in ("passed", "failed", "skipped", "conflicting"):
+        if key not in result:
+            problems.append(f"收据缺 result.{key}")
+    if problems:
+        return problems
+    log = Path(run["log"])
+    if not log.is_file():
+        problems.append("原始运行日志不见了")
+    elif hashlib.sha256(log.read_bytes()).hexdigest() != run["log_sha256"]:
+        problems.append("原始运行日志的哈希对不上")
+    if receipt["commit"] != (head or gitio.head(root)):
+        problems.append("提交变了")
+    if receipt["snapshot"] != (snapshot or code_snapshot(root, profile)):
+        problems.append("快照变了（HEAD、索引、已跟踪文件的改动或 profile）")
+    if receipt["judge_key"] != judge_key(judge):
+        problems.append("裁判配置变了")
+    if receipt["safe_in_copy"] is not True or judge.get("safe_in_copy") is not True:
+        problems.append("safe_in_copy 不是 true")
+    if env_fingerprint(receipt["environment"]) != env_fingerprint(env_record(judge)):
+        problems.append("声明的环境变了")
+    if not (receipt["cleanup"] or {}).get("ok"):
+        problems.append("副本清理失败")
+    return problems
+
+
+def current_receipt(root: Path, profile: Profile, cid: str, receipts: List[dict], snapshot: str,
+                    head: Optional[str]) -> Tuple[Optional[dict], List[str]]:
+    """Latest verify receipt for the component and why it cannot be used now ([] = usable)."""
+    mine = [r for r in receipts if r.get("kind") == "verify" and r.get("component") == cid]
+    if not mine:
+        return None, ["没有 verify 收据"]
+    latest = mine[-1]
+    if latest.get("outcome") == "pending" and "run" not in latest:
+        return latest, []
+    return latest, receipt_problems(root, profile, cid, latest, snapshot=snapshot, head=head)
+
+
 # ---------------------------------------------------------------- injection (manual flow)
+
+def defect_digest(defect: dict) -> str:
+    material = {k: defect.get(k) for k in ("component", "path", "fix", "regression", "regression_kind")}
+    return _sha(json.dumps(material, sort_keys=True, ensure_ascii=False))
+
 
 def machine_defects(events: List[dict], cid: str) -> List[dict]:
     """Machine-checkable defects of a component, newest first (after corrections)."""
@@ -297,17 +496,25 @@ def machine_defects(events: List[dict], cid: str) -> List[dict]:
     return [{k: v for k, v in d.items() if not k.startswith("_")} for _, d in defects]
 
 
-def _latest_inject(receipts: List[dict], defect_id: str, commit: str, key: str) -> Optional[dict]:
-    matches = [r for r in receipts if r.get("kind") == "inject" and r.get("defect") == defect_id
-               and r.get("commit") == commit and r.get("judge_key") == key]
+def _inject_valid(receipt: dict, defect: dict, head: str, snapshot: str, key: str, env_fp: str) -> bool:
+    return (receipt.get("kind") == "inject" and receipt.get("schema") == RECEIPT_SCHEMA
+            and receipt.get("defect") == defect["id"] and receipt.get("defect_sha256") == defect_digest(defect)
+            and receipt.get("commit") == head and receipt.get("snapshot") == snapshot
+            and receipt.get("judge_key") == key and env_fingerprint(receipt.get("environment") or {}) == env_fp)
+
+
+def _latest_inject(receipts: List[dict], defect: dict, head: str, snapshot: str, key: str,
+                   env_fp: str) -> Optional[dict]:
+    matches = [r for r in receipts if _inject_valid(r, defect, head, snapshot, key, env_fp)]
     return matches[-1] if matches else None
 
 
-def injection_sample(defects: List[dict], receipts: List[dict], commit: str, key: str) -> Tuple[List[dict], List[dict]]:
+def injection_sample(defects: List[dict], receipts: List[dict], head: str, snapshot: str, key: str,
+                     env_fp: str) -> Tuple[List[dict], List[dict]]:
     """(sample members newest first, skipped not-applicable). Up to 2 members, no picking (§2.5.2)."""
     members, skipped = [], []
     for defect in defects:
-        latest = _latest_inject(receipts, defect["id"], commit, key)
+        latest = _latest_inject(receipts, defect, head, snapshot, key, env_fp)
         if latest and latest.get("outcome") == "not-applicable":
             skipped.append(defect)
             continue
@@ -318,15 +525,21 @@ def injection_sample(defects: List[dict], receipts: List[dict], commit: str, key
 
 
 def injection_summary(root: Path, profile: Profile, cid: str, events: List[dict], receipts: List[dict]) -> dict:
-    commit = gitio.head(root) or ""
-    key = judge_key(profile.judge(cid) or {})
-    members, skipped = injection_sample(machine_defects(events, cid), receipts, commit, key)
+    head = gitio.head(root) or ""
+    judge = profile.judge(cid) or {}
+    snapshot, key, env_fp = code_snapshot(root, profile), judge_key(judge), env_fingerprint(env_record(judge))
+    members, skipped = injection_sample(machine_defects(events, cid), receipts, head, snapshot, key, env_fp)
+    by_id = {r.get("id"): r for r in receipts}
     rows = []
     for defect in members:
-        latest = _latest_inject(receipts, defect["id"], commit, key)
+        latest = _latest_inject(receipts, defect, head, snapshot, key, env_fp)
+        outcome = latest.get("outcome") if latest else "not-run"
+        if latest and outcome == "blocked" and latest.get("current_receipt"):
+            current = by_id.get(latest["current_receipt"])
+            if current is None or receipt_problems(root, profile, cid, current, snapshot=snapshot, head=head):
+                outcome = "not-run"  # the current-suite receipt it relied on is no longer valid
         rows.append({"defect": defect["id"], "path": defect.get("path"), "case": defect.get("regression"),
-                     "outcome": latest.get("outcome") if latest else "not-run",
-                     "receipt": latest.get("id") if latest else None,
+                     "outcome": outcome, "receipt": latest.get("id") if latest else None,
                      "reason": latest.get("reason") if latest else None})
     blocked = [r for r in rows if r["outcome"] == "blocked"]
     return {
@@ -339,80 +552,116 @@ def injection_summary(root: Path, profile: Profile, cid: str, events: List[dict]
     }
 
 
-def _apply_patch(copy: Path, patch: bytes, reverse: bool) -> bool:
+def _apply_patch(repo: Path, patch: bytes, reverse: bool) -> bool:
     if not patch.strip():
         return False
     args = ["apply", "--binary"] + (["-R"] if reverse else []) + ["-"]
     try:
-        gitio.git(copy, *args, input_bytes=patch)
+        gitio.git(repo, *args, input_bytes=patch)
     except AgentReadyError:
         return False
     return True
 
 
-def construct_prefix(root: Path, profile: Profile, cid: str, copy: Path, defect: dict) -> Tuple[Optional[dict], Optional[str], Dict[str, str]]:
-    """Turn the copy into the pre-fix product. Returns (construction, not-applicable reason, extra env)."""
+def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect: dict) -> dict:
+    """Make the copy the pre-fix product. Returns {method, ..., outcome?: not-applicable|pending, reason}."""
     kind, target = parse_fix(defect.get("fix"))  # type: ignore[misc]
-    case_file = normalize_relative(path_of(defect.get("regression", ""))) if path_of(defect.get("regression", "")) else ""
+    regression = defect.get("regression", "")
+    case_file = normalize_relative(path_of(regression)) if path_of(regression) else ""
+    head = gitio.head(root)
     if kind == "switch":
         name, sep, value = target.partition("=")
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            return None, "switch 要写成 switch:<环境变量>=<关闭值>", {}
-        return {"method": "switch", "env": {name: value}}, None, {name: value}
+            return {"method": "switch", "outcome": "pending", "reason": "switch 要写成 switch:<环境变量>=<关闭值>"}
+        paths = [normalize_relative(p) for p in profile.components[cid]["paths"]]
+        listed = gitio.text(root, "grep", "-l", "-F", "-e", name, head, "--", *paths, optional=True) or ""
+        readers = [line.split(":", 1)[1] if ":" in line else line for line in listed.splitlines()]
+        product_readers = [p for p in readers if classify_path(p, case_file) == "product"]
+        construction = {"method": "switch", "env": {name: value}, "product_readers": product_readers}
+        if not product_readers:
+            construction.update({"outcome": "pending",
+                                 "reason": f"证明不了关掉开关会改变产品行为：本组件的产品代码里没有读 {name}"})
+        elif case_file and case_file in readers:
+            construction.update({"outcome": "pending",
+                                 "reason": f"回归用例自己读开关 {name}，失败可能只是断言了环境变量"})
+        return construction
     if kind == "commit":
         commit = gitio.resolve_commit(root, target)
         if not commit:
-            return None, f"修复提交解析不到：{target}", {}
+            return {"method": "revert-fix-commit", "outcome": "pending", "reason": f"修复提交解析不到：{target}"}
         parent = gitio.resolve_commit(root, commit + "^")
         if not parent:
-            return None, "修复提交没有父提交，撤不回", {}
+            return {"method": "revert-fix-commit", "outcome": "pending", "reason": "修复提交没有父提交，撤不回"}
         changed = [p for _, p in gitio.diff_name_status(root, parent, commit)]
-        paths = [p for p in changed if not is_test_path(p) and normalize_relative(p) != case_file]
-        if not paths:
-            return None, "修复提交里没有非测试路径", {}
-        patch = gitio.git(root, "diff", "--binary", "--no-renames", parent, commit, "--", *paths)
-        if not _apply_patch(copy, patch, reverse=True):
-            return None, "撤不回：修复提交的非测试改动在现行版本上反向应用失败", {}
-        return {"method": "revert-fix-commit", "fix_commit": commit, "paths": paths}, None, {}
-    # tag: restore the component's non-test files from the pre-fix tag
-    if not gitio.is_tag(root, target):
-        return None, f"没有这个标签：{target}", {}
-    head = gitio.head(root)
-    tag_commit = gitio.resolve_commit(root, "refs/tags/" + target)
-    changed = [p for _, p in gitio.diff_name_status(root, head, tag_commit)]
-    paths = [p for p in changed if profile.inside_component(cid, p) and not is_test_path(p)
-             and normalize_relative(p) != case_file]
+        ref_a, ref_b, reverse = parent, commit, True
+        construction = {"method": "revert-fix-commit", "fix_commit": commit}
+    else:
+        if not gitio.is_tag(root, target):
+            return {"method": "checkout-pre-fix-tag", "outcome": "pending", "reason": f"没有这个标签：{target}"}
+        tag_commit = gitio.resolve_commit(root, "refs/tags/" + target)
+        changed = [p for _, p in gitio.diff_name_status(root, head, tag_commit) if profile.inside_component(cid, p)]
+        ref_a, ref_b, reverse = head, tag_commit, False
+        construction = {"method": "checkout-pre-fix-tag", "tag": target, "tag_commit": tag_commit}
+    classes = {p: classify_path(p, case_file) for p in changed}
+    uncertain = [p for p, c in classes.items() if c == "uncertain"]
+    paths = [p for p, c in classes.items() if c == "product"]
+    construction.update({"kept_as_current": [p for p, c in classes.items() if c == "test"], "paths": paths})
+    if uncertain:
+        construction.update({"outcome": "pending", "reason": f"判断不了是不是测试文件：{', '.join(uncertain)}"})
+        return construction
     if not paths:
-        return None, "修复前的标签和现行版本在本组件的非测试路径上没有差别", {}
-    patch = gitio.git(root, "diff", "--binary", "--no-renames", head, tag_commit, "--", *paths)
-    if not _apply_patch(copy, patch, reverse=False):
-        return None, "撤不回：修复前标签的产品代码应用到现行版本失败", {}
-    return {"method": "checkout-pre-fix-tag", "tag": target, "tag_commit": tag_commit, "paths": paths}, None, {}
+        construction.update({"outcome": "pending", "reason": "修复里没有产品（非测试）路径，造不出修复前的产品"})
+        return construction
+    patch = gitio.git(root, "diff", "--binary", "--no-renames", ref_a, ref_b, "--", *paths)
+    if not _apply_patch(copy.repo, patch, reverse=reverse):
+        construction.update({"outcome": "not-applicable", "reason": "补丁冲突：修复前的产品代码应用不到现行版本上"})
+        return construction
+    stat = gitio.text(copy.repo, "diff", "--stat", "HEAD", "--", *paths) or ""
+    construction["diff_stat"] = stat
+    if not stat.strip():
+        construction.update({"outcome": "pending", "reason": "修复前的产品和现行产品在非测试路径上没有差异"})
+    return construction
 
 
-def _case_passed_now(root, profile, cid, case, commit, receipts, env, work_root, receipt_id):
-    key = judge_key(profile.judge(cid) or {})
-    for existing in reversed(receipts):
-        if existing.get("kind") == "verify" and existing.get("commit") == commit and existing.get("judge_key") == key \
-                and existing.get("outcome") == "ran":
-            return case in (existing.get("result") or {}).get("passed", []), {"receipt": existing["id"]}
+def _targeted_problem(result: dict, case: str) -> Optional[str]:
+    others = [name for name in (list(result["passed"]) + list(result["failed"]) + result["errors"]
+                                + result["skipped"] + result["other"] + result["conflicting"]) if name != case]
+    if others:
+        return f"裁判不支持定向运行：除了 {case} 还跑了 {', '.join(sorted(set(others))[:3])}"
+    return None
+
+
+def _targeted_run(root: Path, profile: Profile, cid: str, commit: str, case: str, work_root: Optional[Path],
+                  log_stem: str, construct: Optional[dict] = None) -> dict:
+    """Run one case in a fresh copy (optionally after building the pre-fix product)."""
+    judge = profile.judge(cid)
+    before = gitio.registry(root)
     copy = make_copy(root, commit, work_root)
+    outcome: dict = {}
     try:
-        ran = _run_in_copy(root, copy, profile.judge(cid), dict(env, **{CASE_ENV: case}),
-                           receipt_id + "-current")
+        extra: Dict[str, str] = {}
+        if construct is not None:
+            built = construct_prefix(root, profile, cid, copy, construct)
+            outcome["construction"] = built
+            extra.update(built.get("env") or {})
+            if built.get("outcome"):
+                return outcome
+        extra[CASE_ENV] = case
+        outcome["environment"] = env_record(judge, extra)
+        outcome.update(_run_in_copy(root, copy, judge, run_env(copy, judge, extra), log_stem))
     finally:
-        remove_copy(root, copy)
-    passed = case in (ran.get("result") or {}).get("passed", [])
-    return passed, {"run": ran.get("run"), "setup": ran.get("setup")}
+        outcome["cleanup"] = remove_copy(root, copy, before)
+    return outcome
 
 
 def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Optional[str] = None,
-           work_root: Optional[Path] = None) -> dict:
+           evidence: Optional[str] = None, work_root: Optional[Path] = None) -> dict:
     events = read_events(ledger_path(root, create=False))
     effective, _ = apply_corrections(events)
     defect = next((e for e in effective if e.get("id") == defect_id and e.get("type") == "defect"), None)
     if defect is None:
         raise AgentReadyError(f"账上没有缺陷事件 {defect_id}")
+    defect = {k: v for k, v in defect.items() if not k.startswith("_")}
     if defect.get("regression_kind") != "test":
         raise AgentReadyError("人判残余缺陷没有机器回归，不能做注入测试")
     cid = defect["component"]
@@ -421,27 +670,43 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     judge = profile.judge(cid)
     if not judge_configured(judge):
         raise AgentReadyError(f"组件 {cid} 没有可运行的 judge.cmd")
-    commit = gitio.head(root)
+    copy_base(root, work_root)
+    head = gitio.head(root)
+    snapshot = code_snapshot(root, profile)
     receipts = load_receipts(root)
-    members, _ = injection_sample(machine_defects(events, cid), receipts, commit, judge_key(judge))
+    env_fp = env_fingerprint(env_record(judge))
+    members, _ = injection_sample(machine_defects(events, cid), receipts, head, snapshot, judge_key(judge), env_fp)
     if defect_id not in [m["id"] for m in members]:
         raise AgentReadyError(f"取样不挑：组件 {cid} 当前应取 {[m['id'] for m in members]}，不是 {defect_id}")
+    if not_applicable is not None and (not evidence or not Path(evidence).is_file()):
+        raise AgentReadyError("手工标“不适用”必须用 --evidence 给出一个能回读的证据文件")
     started = time.monotonic()
     case = defect["regression"]
-    receipt = _base_receipt(root, profile, cid, "inject", commit)
-    receipt.update({"defect": defect_id, "fix": defect.get("fix"), "path": defect.get("path"), "case": case})
-    if not_applicable:
+    receipt = _base_receipt(root, profile, cid, "inject", head)
+    receipt.update({"defect": defect_id, "defect_sha256": defect_digest(defect), "fix": defect.get("fix"),
+                    "path": defect.get("path"), "case": case})
+    if not_applicable is not None:
         receipt.update({"outcome": "not-applicable", "reason": f"评估方标注：{not_applicable}",
-                        "environment": build_env(judge)[2], "findings": []})
+                        "evidence": {"path": str(Path(evidence).resolve()),
+                                     "sha256": hashlib.sha256(Path(evidence).read_bytes()).hexdigest()}})
     else:
-        env, env_record, blocked = _preflight(profile, cid)
-        receipt["environment"] = env_record
+        blocked = _preflight(profile, cid)
         if blocked:
-            _pending(receipt, *blocked)
-            receipt["reason"] = blocked[0]
+            receipt.update({"outcome": "pending", "reason": blocked[0]})
+            _add_pending(receipt, *blocked)
         else:
-            receipt.update(_run_injection(root, profile, cid, defect, case, commit, receipts, env, work_root,
-                                          receipt["id"]))
+            ran = _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, work_root, receipt["id"])
+            receipt["findings"].extend(ran.pop("findings"))
+            receipt["pending"].extend(ran.pop("pending"))
+            receipt.update(ran)
+    cleanups = [part.get("cleanup") for part in (receipt.get("current_run") or {}, receipt.get("prefix") or {})
+                if part.get("cleanup")]
+    receipt["cleanup_ok"] = all(c["ok"] for c in cleanups)
+    if not receipt["cleanup_ok"]:
+        receipt["findings"].append({"q": "Q6", "blacklist": False, "text": "副本清理失败：" + "；".join(
+            p for c in cleanups for p in c["problems"])})
+        if receipt.get("outcome") == "blocked":
+            receipt.update({"outcome": "pending", "reason": "副本清理失败"})
     receipt["elapsed_s"] = round(time.monotonic() - started, 3)
     _store(root, receipt)
     receipt["summary"] = injection_summary(root, profile, cid, events, load_receipts(root))
@@ -449,47 +714,78 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     return receipt
 
 
-def _run_injection(root, profile, cid, defect, case, commit, receipts, env, work_root, receipt_id) -> dict:
-    passed_now, current = _case_passed_now(root, profile, cid, case, commit, receipts, env, work_root, receipt_id)
-    result: Dict[str, object] = {"current": current, "current_passed": passed_now, "findings": []}
-    if not passed_now:
-        result.update({"outcome": "not-blocked", "reason": "同一用例在现行版本上没有通过"})
-        result["findings"].append({"q": "Q4", "blacklist": False, "text": f"注入未拦住：{case} 在现行版本上不通过"})
-        return result
-    copy = make_copy(root, commit, work_root)
-    try:
-        construction, unavailable, extra = construct_prefix(root, profile, cid, copy, defect)
-        result["construction"] = construction
-        if unavailable:
-            result.update({"outcome": "not-applicable", "reason": unavailable})
-            return result
-        judge = profile.judge(cid)
-        ran = _run_in_copy(root, copy, judge, dict(env, **extra, **{CASE_ENV: case}),
-                           receipt_id + "-prefix")
-    finally:
-        remove_copy(root, copy)
-    result["prefix"] = {k: ran.get(k) for k in ("setup", "run")}
-    setup = ran.get("setup")
-    run = ran.get("run")
-    parsed = ran.get("result") or {}
-    if setup and setup["exit_code"] != 0:
-        outcome, reason = "not-blocked", "修复前的产品不能构建（setup 失败）"
-    elif run["timed_out"]:
-        outcome, reason = "pending", f"注入运行超时（{profile.judge(cid)['timeout_s']} 秒）"
-    elif case in parsed.get("passed", []):
-        outcome, reason = "not-blocked", "回归用例在修复前的产品上仍然通过"
-    elif case not in parsed.get("failed", {}):
-        outcome, reason = "not-blocked", "输出里没有这条回归用例的失败记录"
-    elif parsed["failed"][case]["kind"] != "assertion":
-        outcome, reason = "not-blocked", "失败不在行为断言上（构建、导入或其他错误）"
-    elif [name for name in parsed.get("failed", {}) if name != case]:
-        outcome, reason = "not-blocked", "别的用例也失败了"
-    else:
-        outcome, reason = "blocked", "修复前的产品能构建，回归用例在行为断言上失败，现行版本通过"
-    result.update({"outcome": outcome, "reason": reason, "case_result": parsed.get("failed", {}).get(case)})
-    if outcome == "not-blocked":
-        result["findings"].append({"q": "Q4", "blacklist": False, "text": f"注入未拦住 {defect['id']}：{reason}"})
-    elif outcome == "pending":
-        result["pending"] = {"reason": reason, "how": "调大 judge.timeout_s 或让裁判支持 AGENT_READY_CASE 只跑单条后重做"}
-    return result
+def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id):
+    """Does the case pass on the current version? (None = cannot tell, details)."""
+    current, problems = current_receipt(root, profile, cid, receipts, snapshot, head)
+    if current is not None and not problems and current.get("outcome") == "ran" \
+            and (current.get("evidence") or {}).get("ok"):
+        return case in current["result"]["passed"], {"receipt": current["id"]}
+    ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-current")
+    result = ran.get("result")
+    if not result:
+        return None, {"run": ran, "reason": "现行版本的定向运行没跑起来"}
+    problem = _targeted_problem(result, case)
+    if problem:
+        return None, {"run": ran, "reason": problem}
+    return case in result["passed"], {"run": ran}
 
+
+def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, work_root, receipt_id) -> dict:
+    out: Dict[str, object] = {"findings": [], "pending": []}
+
+    def pending(reason: str, how: str) -> dict:
+        out.update({"outcome": "pending", "reason": reason})
+        out["pending"].append({"reason": reason, "how": how})  # type: ignore[union-attr]
+        return out
+
+    passes, current = _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id)
+    out["current_receipt"] = current.get("receipt")
+    out["current_run"] = current.get("run") or {}
+    if passes is None:
+        return pending(current["reason"], "让裁判按 AGENT_READY_CASE 只跑这一条，或先跑 verify 得到有效收据")
+    if not passes:
+        out.update({"outcome": "not-blocked", "reason": "同一用例在现行版本上没有通过"})
+        out["findings"].append({"q": "Q4", "blacklist": False,  # type: ignore[union-attr]
+                                "text": f"注入未拦住：{case} 在现行版本上不通过"})
+        return out
+    ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-prefix", construct=defect)
+    out["prefix"] = ran
+    construction = ran.get("construction") or {}
+    out["construction"] = construction
+    if construction.get("outcome") == "not-applicable":
+        out.update({"outcome": "not-applicable", "reason": construction["reason"]})
+        return out
+    if construction.get("outcome") == "pending":
+        return pending(construction["reason"], "更正这条缺陷的 fix，或让修复提交只含能判清的产品和测试路径")
+    setup, run, result = ran.get("setup"), ran.get("run"), ran.get("result") or {}
+    if setup and setup["exit_code"] != 0:
+        if setup["timed_out"]:
+            return pending("修复前的产品 setup 超时", "调大 judge.timeout_s 后重做")
+        out.update({"outcome": "not-applicable", "reason": "修复前的产品不能构建（接口不兼容）"})
+        return out
+    if run["timed_out"]:
+        return pending(f"注入运行超时（{profile.judge(cid)['timeout_s']} 秒）", "调大 judge.timeout_s 后重做")
+    if result.get("protocol") == "unknown":
+        return pending("识别不了通过名单协议", "修好裁判输出后重做")
+    problem = _targeted_problem(result, case)
+    if problem:
+        return pending(problem, "让裁判按 AGENT_READY_CASE 只跑这一条（或把其他用例标 DESELECTED）")
+    file_errors = [name for name in result["errors"] if "::" not in name]
+    failure = result["failed"].get(case)
+    if file_errors or (failure and (failure["kind"] == "error" or _INCOMPATIBLE.search(failure["message"]))):
+        out.update({"outcome": "not-applicable", "reason": "修复前的产品导入或收集失败（接口不兼容）"})
+        return out
+    if case in result["passed"]:
+        out.update({"outcome": "not-blocked", "reason": "回归用例在修复前的产品上仍然通过"})
+    elif failure is None:
+        return pending("输出里没有这条回归用例的结果", "核对用例名和裁判输出后重做")
+    elif failure["kind"] != "assertion":
+        out.update({"outcome": "not-blocked", "reason": "失败不在行为断言上"})
+    else:
+        out.update({"outcome": "blocked",
+                    "reason": "修复前的产品能构建，产品代码确有差异，回归用例在行为断言上失败，现行版本通过"})
+    out["case_result"] = failure
+    if out["outcome"] == "not-blocked":
+        out["findings"].append({"q": "Q4", "blacklist": False,  # type: ignore[union-attr]
+                                "text": f"注入未拦住 {defect['id']}：{out['reason']}"})
+    return out

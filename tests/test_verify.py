@@ -4,7 +4,7 @@ import unittest
 
 from support import CALC_BUGGY, CALC_FIXED, PY, RepoTestCase, base_profile, judge
 
-from agent_ready.verify import BASE_ENV, is_test_path
+from agent_ready.verify import is_test_path
 
 ADD_NEG = "app/tests/run_checks.py::add_negative"
 ADD_BASIC = "app/tests/run_checks.py::add_basic"
@@ -30,7 +30,7 @@ class VerifyTest(RepoTestCase):
         self.assertEqual(receipt["component"], "app")
         self.assertEqual(receipt["entry"], f"{PY} app/tests/run_checks.py")
         self.assertEqual(sorted(receipt["result"]["passed"]), [ADD_BASIC, ADD_NEG])
-        self.assertEqual(receipt["cases"], 2)
+        self.assertEqual(receipt["evidence"], {"ok": True, "problems": []})
         self.assertIn("elapsed_s", receipt["run"])
         self.assertTrue(os.path.isfile(receipt["run"]["log"]))
         self.assertNotIn(str(self.root), receipt["run"]["log"])
@@ -56,8 +56,9 @@ class VerifyTest(RepoTestCase):
 
     def test_only_declared_env_is_passed(self):
         script = ("import os\n"
-                  "print('PASS declared' if os.environ.get('ARV2_DECLARED') == 'yes' else 'FAIL declared')\n"
-                  "print('PASS secret-hidden' if 'ARV2_SECRET' not in os.environ else 'FAIL secret-hidden')\n")
+                  "print('COLLECTED 1')\n"
+                  "print('PASS app/tests/env_probe.py::probe' if os.environ.get('ARV2_DECLARED') == 'yes' "
+                  "and 'ARV2_SECRET' not in os.environ else 'FAIL app/tests/env_probe.py::probe')\n")
         self.write("app/tests/env_probe.py", script)
         self.write_profile(profile_with_judge(cmd=f"{PY} app/tests/env_probe.py", env=["ARV2_DECLARED"]),
                            commit=True)
@@ -65,9 +66,8 @@ class VerifyTest(RepoTestCase):
         self.addCleanup(os.environ.pop, "ARV2_DECLARED", None)
         self.addCleanup(os.environ.pop, "ARV2_SECRET", None)
         receipt = self.receipts()[0]
-        self.assertEqual(sorted(receipt["result"]["passed"]), ["declared", "secret-hidden"])
-        self.assertTrue(set(receipt["environment"]["passed_names"]) <= set(BASE_ENV) | {"ARV2_DECLARED"})
-        self.assertIn("ARV2_DECLARED", receipt["environment"]["declared_value_sha256"])
+        self.assertEqual(receipt["result"]["passed"], ["app/tests/env_probe.py::probe"])
+        self.assertEqual(receipt["environment"]["names"], ["ARV2_DECLARED", "HOME", "LANG", "PATH", "TMPDIR"])
         self.assertNotIn("yes", json.dumps(receipt["environment"]))
 
     def test_missing_declared_env_is_pending(self):
@@ -75,14 +75,16 @@ class VerifyTest(RepoTestCase):
         os.environ.pop("ARV2_NOT_SET_ANYWHERE", None)
         receipt = self.receipts()[0]
         self.assertEqual(receipt["outcome"], "pending")
-        self.assertIn("缺环境变量 ARV2_NOT_SET_ANYWHERE", receipt["pending"]["reason"])
+        self.assertIn("缺环境变量 ARV2_NOT_SET_ANYWHERE", receipt["pending"][0]["reason"])
 
     def test_setup_runs_in_copy_and_timeout_is_pending(self):
-        self.write("app/tests/needs_setup.py", "import os\nprint('PASS setup' if os.path.exists('.ready') else 'FAIL setup')\n")
+        self.write("app/tests/needs_setup.py", "import os\n# setup\nprint('COLLECTED 1')\n"
+                   "print('PASS app/tests/needs_setup.py::setup' if os.path.exists('.ready') "
+                   "else 'FAIL app/tests/needs_setup.py::setup')\n")
         self.write_profile(profile_with_judge(cmd=f"{PY} app/tests/needs_setup.py", setup_cmd="touch .ready"),
                            commit=True)
         receipt = self.receipts()[0]
-        self.assertEqual(receipt["result"]["passed"], ["setup"])
+        self.assertEqual(receipt["result"]["passed"], ["app/tests/needs_setup.py::setup"])
         self.assertFalse((self.root / ".ready").exists())
         self.write_profile(profile_with_judge(cmd="sleep 5", timeout_s=1), commit=True)
         receipt = self.receipts()[0]
@@ -149,13 +151,13 @@ class InjectionTest(RepoTestCase):
         receipt = self.inject(defect["id"])
         self.assertEqual(receipt["outcome"], "blocked", receipt.get("reason"))
         self.assertEqual(receipt["construction"]["method"], "checkout-pre-fix-tag")
-        current_log = receipt["current"]["run"]["log"]
+        current_log = receipt["current_run"]["run"]["log"]
         prefix_log = receipt["prefix"]["run"]["log"]
         self.assertNotEqual(current_log, prefix_log)
         with open(current_log, encoding="utf-8") as stream:
-            self.assertEqual(stream.read().strip(), "PASS " + ADD_NEG)
+            self.assertIn("PASS " + ADD_NEG, stream.read())
         with open(prefix_log, encoding="utf-8") as stream:
-            self.assertEqual(stream.read().strip(), "FAIL " + ADD_NEG)
+            self.assertIn("FAIL " + ADD_NEG, stream.read())
 
     def test_failed_injection_keeps_prior_state(self):
         good = self.defect(f"commit:{self.fix}", "2026-11-20T11:00:00Z")
@@ -178,10 +180,17 @@ class InjectionTest(RepoTestCase):
         newest = self.defect(f"commit:{self.tests_only}", "2026-11-20T13:00:00Z")
         _, _, err = self.cli("verify", "--inject", oldest["id"], "--copy-root", str(self.copies), expect=2)
         self.assertIn("取样不挑", err)
+        # A tests-only fix cannot build a pre-fix product: pending, and the sample does not move on.
         receipt = self.inject(newest["id"])
-        self.assertEqual(receipt["outcome"], "not-applicable")
-        self.assertIn("没有非测试路径", receipt["reason"])
-        # With the newest marked not applicable, the sample moves on to the oldest.
+        self.assertEqual(receipt["outcome"], "pending")
+        self.assertIn("没有产品（非测试）路径", receipt["reason"])
+        _, _, err = self.cli("verify", "--inject", oldest["id"], "--copy-root", str(self.copies), expect=2)
+        self.assertIn("取样不挑", err)
+        # Only an evidenced not-applicable mark moves the sample on to the oldest.
+        evidence = self.base / "na-evidence.txt"
+        evidence.write_text("修复只改了测试，产品接口已重写，见提交说明\n", encoding="utf-8")
+        self.assertEqual(self.inject(newest["id"], "--not-applicable", "只改了测试", "--evidence",
+                                     str(evidence))["outcome"], "not-applicable")
         self.assertEqual(self.inject(oldest["id"])["outcome"], "blocked")
         receipt = self.inject(middle["id"])
         self.assertEqual(receipt["summary"]["not_applicable"], [newest["id"]])
@@ -196,15 +205,20 @@ class InjectionTest(RepoTestCase):
 
     def test_manual_not_applicable_and_unsafe_copy(self):
         defect = self.defect(f"commit:{self.fix}", "2026-11-20T11:00:00Z")
-        receipt = self.inject(defect["id"], "--not-applicable", "接口签名变了")
+        _, _, err = self.cli("verify", "--inject", defect["id"], "--not-applicable", "接口签名变了", expect=2)
+        self.assertIn("--evidence", err)
+        evidence = self.base / "na-evidence.txt"
+        evidence.write_text("构建日志：接口不兼容\n", encoding="utf-8")
+        receipt = self.inject(defect["id"], "--not-applicable", "接口签名变了", "--evidence", str(evidence))
         self.assertEqual(receipt["outcome"], "not-applicable")
+        self.assertEqual(receipt["evidence"]["path"], str(evidence.resolve()))
         data = base_profile()
         data["components"][0]["judge"]["safe_in_copy"] = False
         self.write_profile(data)
         other = self.defect(f"commit:{self.fix}", "2026-11-20T12:00:00Z")
         receipt = self.inject(other["id"])
         self.assertEqual(receipt["outcome"], "pending")
-        self.assertEqual(receipt["pending"]["reason"], "未确认副本安全")
+        self.assertEqual(receipt["pending"][0]["reason"], "未确认副本安全")
 
     def test_human_residual_defect_cannot_be_injected(self):
         defect = self.record_json("defect", "--task", "T1", "--path", "手感", "--from", "hitl", "--q", "Q3",

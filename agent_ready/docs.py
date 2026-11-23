@@ -1,7 +1,9 @@
 """Read alignment records and delivery notes (SPEC §4.2, appendices B and C).
 
-Only existence and shape are checked here: the approval line, cited
-references, and the backticked case names in delivery-note item 1.
+Only existence and shape are checked here: the approval line and its
+re-readable source, exact-section citations above the approval line, and
+the backticked case names in delivery-note item 1 (cross-component lines
+start with `[component-id]`).
 """
 
 from __future__ import annotations
@@ -16,10 +18,13 @@ from .state import find_time
 _BACKTICK = re.compile(r"`([^`\n]+)`")
 _LINK = re.compile(r"\]\(([^)\s]+)\)")
 _APPROVAL = re.compile(r"主人批准\s*[:：]\s*(.*)$")
-_APPROVAL_LINE = re.compile(r"批准线")
+_SEPARATOR = re.compile(r"──.*批准线|批准线.*──")
 _DELIVERY = re.compile(r"^#{1,6}\s*交付")
 _HEADING = re.compile(r"^#{1,6}\s")
 _ITEM = re.compile(r"^\s*(\d+)\s*[.、)）]")
+_MARKER = re.compile(r"^\s*(?:\d+\s*[.、)）]|[-*+])\s*")
+_LABEL = re.compile(r"^\[([A-Za-z0-9][A-Za-z0-9._-]*)\]")
+_MARKDOWN = (".md", ".markdown")
 
 
 def read_pointer(root: Path, pointer: str) -> Optional[str]:
@@ -35,32 +40,48 @@ def read_pointer(root: Path, pointer: str) -> Optional[str]:
         return None
 
 
-def pointer_exists(root: Path, pointer: str) -> bool:
-    """File exists; when an anchor is given, its text appears in the file."""
+def section_exists(root: Path, pointer: str) -> bool:
+    """`file#section`: the file exists and the section is found (a heading in Markdown, a line otherwise)."""
+    path_part, anchor = split_pointer(pointer)
     content = read_pointer(root, pointer)
-    if content is None:
+    if content is None or not anchor:
         return False
-    anchor = split_pointer(pointer)[1]
-    return not anchor or anchor in content
+    if path_part.lower().endswith(_MARKDOWN):
+        return any(_HEADING.match(line) and anchor in line for line in content.splitlines())
+    return any(anchor in line for line in content.splitlines())
+
+
+def pointer_exists(root: Path, pointer: str) -> bool:
+    """File exists; when an anchor is given, the section is found."""
+    if read_pointer(root, pointer) is None:
+        return False
+    return not split_pointer(pointer)[1] or section_exists(root, pointer)
+
+
+def approved_part(content: str) -> str:
+    """Text above the approval separator (owner page + technical page)."""
+    lines = []
+    for line in content.splitlines():
+        if _SEPARATOR.search(line) or _DELIVERY.match(line):
+            break
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def approval(content: str) -> Optional[dict]:
-    """First owner-approval line above the approval separator: {time, source, line}."""
-    for line in content.splitlines():
-        if _DELIVERY.match(line):
-            break
+    """The owner-approval line above the separator: {time, source, line}."""
+    for line in approved_part(content).splitlines():
         match = _APPROVAL.search(line)
         if match:
             body = match.group(1).strip()
-            when = find_time(body)
             inner = re.search(r"[（(](.*)[)）]", body)
             source = ""
+            when = None
             if inner:
                 parts = re.split(r"[，,]", inner.group(1), maxsplit=1)
+                when = find_time(parts[0])
                 source = parts[1].strip() if len(parts) > 1 else ""
             return {"time": when, "source": source, "line": line.strip()}
-        if _APPROVAL_LINE.search(line) and "──" in line:
-            break
     return None
 
 
@@ -71,15 +92,18 @@ def references(content: str) -> List[str]:
 
 
 def cites_any(content: str, root: Path, pointers: List[str]) -> Tuple[List[str], List[str]]:
-    """(cited knowledge pointers that exist, cited ones that do not)."""
+    """Citations of knowledge files above the approval line: (valid exact-section ones, broken ones).
+
+    A citation without `#section`, or whose section cannot be found, counts as broken.
+    """
     wanted = {normalize_relative(split_pointer(p)[0]) for p in pointers if split_pointer(p)[0]}
-    ok, missing = [], []
-    for ref in references(content):
+    ok, broken = [], []
+    for ref in references(approved_part(content)):
         path_part = split_pointer(ref)[0]
         if not path_part or normalize_relative(path_part) not in wanted:
             continue
-        (ok if pointer_exists(root, ref) else missing).append(ref)
-    return ok, missing
+        (ok if section_exists(root, ref) else broken).append(ref)
+    return ok, broken
 
 
 def delivery_item_one(content: str) -> Optional[List[str]]:
@@ -106,10 +130,18 @@ def delivery_item_one(content: str) -> Optional[List[str]]:
     return item
 
 
-def case_names_by_component(lines: List[str], components: List[str]) -> Tuple[Dict[str, List[str]], List[str]]:
-    """Backticked case names per component; single-component tasks need no labels.
+def item_is_empty(lines: List[str]) -> bool:
+    """Item 1 with nothing after its marker and heading words."""
+    text = " ".join(_MARKER.sub("", line).replace("每条验收", "").strip(" ：:") for line in lines)
+    return not text.strip()
 
-    Returns ({component: [names]}, unattributed names).
+
+def case_names_by_component(lines: List[str], components: List[str]) -> Tuple[Dict[str, List[str]], List[str]]:
+    """Backticked case names per component.
+
+    Single-component tasks need no labels. Cross-component tasks need each line
+    to start with `[component-id]` (after the list marker); names on unlabelled
+    lines are returned as unattributed (that line is not checked).
     """
     attributed: Dict[str, List[str]] = {cid: [] for cid in components}
     unattributed: List[str] = []
@@ -120,10 +152,16 @@ def case_names_by_component(lines: List[str], components: List[str]) -> Tuple[Di
         if len(components) == 1:
             attributed[components[0]].extend(names)
             continue
-        bare = _BACKTICK.sub(" ", line)
-        mentioned = [cid for cid in components if re.search(r"(?<![\w-])" + re.escape(cid) + r"(?![\w-])", bare)]
-        if not mentioned:
+        label = _LABEL.match(_MARKER.sub("", line, count=1).lstrip())
+        if label and label.group(1) in attributed:
+            attributed[label.group(1)].extend(names)
+        else:
             unattributed.extend(names)
-        for cid in mentioned:
-            attributed[cid].extend(names)
     return attributed, unattributed
+
+
+def source_readable(root: Path, source: str) -> bool:
+    """An approval source is re-readable when it is a file pointer that exists (section too, if given)."""
+    source = source.strip().strip("`")
+    return bool(source) and pointer_exists(root, source)
+

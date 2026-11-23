@@ -82,7 +82,7 @@ class InitValidateTest(RepoTestCase):
         self.write_profile(commit=True)
         code, out, _ = self.cli("validate")
         self.assertEqual(code, 0, out)
-        self.assertIn("无归属的已跟踪文件：3/8", out)
+        self.assertIn("无归属的源码文件：0/4", out)
         self.assertIn("validate: 通过", out)
 
     def test_validate_without_profile(self):

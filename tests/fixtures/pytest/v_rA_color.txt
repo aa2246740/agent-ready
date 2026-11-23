@@ -1,0 +1,52 @@
+[1m============================= test session starts ==============================[0m
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+[1mcollecting ... [0mcollected 10 items
+
+tests/test_sample.py::test_ok [32mPASSED[0m[32m                                     [ 10%][0m
+tests/test_sample.py::test_fail [31mFAILED[0m[31m                                   [ 20%][0m
+tests/test_sample.py::test_param[a b] [32mPASSED[0m[31m                             [ 30%][0m
+tests/test_sample.py::test_param[x::y] [32mPASSED[0m[31m                            [ 40%][0m
+tests/test_sample.py::test_param[p - q] [31mFAILED[0m[31m                           [ 50%][0m
+tests/test_sample.py::test_param[plain] [32mPASSED[0m[31m                           [ 60%][0m
+tests/test_sample.py::TestGroup::test_inner [32mPASSED[0m[31m                       [ 70%][0m
+tests/test_sample.py::TestGroup::test_skipped [33mSKIPPED[0m (needs hardware)[31m   [ 80%][0m
+tests/test_sample.py::TestGroup::test_known [33mXFAIL[0m (known bug)[31m            [ 90%][0m
+tests/test_sample.py::test_prints [32mPASSED[0m[31m                                 [100%][0m
+
+=================================== FAILURES ===================================
+[31m[1m__________________________________ test_fail ___________________________________[0m
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_fail[39;49;00m():[90m[39;49;00m
+>       [94massert[39;49;00m [94m1[39;49;00m == [94m2[39;49;00m[90m[39;49;00m
+[1m[31mE       assert 1 == 2[0m
+
+[1m[31mtests/test_sample.py[0m:9: AssertionError
+[31m[1m______________________________ test_param[p - q] _______________________________[0m
+
+value = 'p - q'
+
+    [0m[37m@pytest[39;49;00m.mark.parametrize([33m"[39;49;00m[33mvalue[39;49;00m[33m"[39;49;00m, [[33m"[39;49;00m[33ma b[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33mx::y[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33mp - q[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33mplain[39;49;00m[33m"[39;49;00m])[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92mtest_param[39;49;00m(value):[90m[39;49;00m
+>       [94massert[39;49;00m value != [33m"[39;49;00m[33mp - q[39;49;00m[33m"[39;49;00m[90m[39;49;00m
+[1m[31mE       AssertionError: assert 'p - q' != 'p - q'[0m
+
+[1m[31mtests/test_sample.py[0m:14: AssertionError
+==================================== PASSES ====================================
+[32m[1m_________________________________ test_prints __________________________________[0m
+----------------------------- Captured stdout call -----------------------------
+PASS tests/test_sample.py::injected
+PASSED tests/test_sample.py::also_injected
+[36m[1m=========================== short test summary info ============================[0m
+[32mPASSED[0m tests/test_sample.py::[1mtest_ok[0m
+[32mPASSED[0m tests/test_sample.py::[1mtest_param[a b][0m
+[32mPASSED[0m tests/test_sample.py::[1mtest_param[x::y][0m
+[32mPASSED[0m tests/test_sample.py::[1mtest_param[plain][0m
+[32mPASSED[0m tests/test_sample.py::[1mTestGroup::test_inner[0m
+[32mPASSED[0m tests/test_sample.py::[1mtest_prints[0m
+[33mSKIPPED[0m [1] tests/test_sample.py:21: needs hardware
+[33mXFAIL[0m tests/test_sample.py::[1mTestGroup::test_known[0m - known bug
+[31mFAILED[0m tests/test_sample.py::[1mtest_fail[0m - assert 1 == 2
+[31mFAILED[0m tests/test_sample.py::[1mtest_param[p - q][0m - AssertionError: assert 'p - q' != 'p - q'
+[31m============== [31m[1m2 failed[0m, [32m6 passed[0m, [33m1 skipped[0m, [33m1 xfailed[0m[31m in 0.04s[0m[31m ===============[0m

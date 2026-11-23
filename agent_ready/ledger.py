@@ -23,6 +23,7 @@ QUESTIONS = tuple(f"Q{n}" for n in range(1, 8))
 DEFECT_FROM = ("review", "hitl", "post-delivery")
 FIX_KINDS = ("commit", "tag", "switch")
 OBSERVATION = timedelta(days=7)
+NO_ACTION = "none"
 
 # cause -> (counts as an unscheduled contact, avoidable: True / False / None = 待裁定)
 CAUSES: Dict[str, Tuple[bool, Optional[bool]]] = {
@@ -37,23 +38,28 @@ CAUSES: Dict[str, Tuple[bool, Optional[bool]]] = {
     "owner-fixed-environment": (True, True),
     "uncertain": (True, None),
 }
+HITL_CAUSES = ("planned-hitl", "hitl-retest")
 
 COMMON = ("id", "type", "task", "at")
 FIELDS = {
-    "align": {"required": ("components", "owner_minutes", "outcome"), "optional": ("difficulty", "risk")},
+    "align": {"required": ("components", "owner_minutes", "outcome"), "optional": ("difficulty", "risk", "hitl_plan")},
     "start": {"required": ("alignment_ref", "base_ref", "base_commit"), "optional": ()},
     "status": {"required": ("status",), "optional": ()},
     "contact": {"required": ("components", "cause", "summary", "evidence_ref", "answer_source", "owner_minutes"),
-                "optional": ("q",)},
+                "optional": ("q", "hitl_item")},
     "defect": {"required": ("component", "path", "from", "q", "fix", "regression", "regression_kind"),
                "optional": ()},
     "deliver": {"required": ("delivery_note_ref", "head_ref", "head_commit", "computed"), "optional": ()},
-    "audit": {"required": ("checked_scope", "unauthorized"), "optional": ()},
-    "correction": {"required": ("target", "fields"), "optional": ()},
+    "audit": {"required": ("auditor", "checked_scope", "unauthorized"), "optional": ()},
+    "correction": {"required": ("target", "fields"), "optional": ("by", "reason", "evidence_ref")},
 }
-# Facts the CLI derives itself; a correction cannot overwrite them.
+# Facts the CLI derives itself, and identity; a correction cannot overwrite them.
 DERIVED = {"base_commit", "head_commit", "computed"}
-IMMUTABLE = {"id", "type"}
+IMMUTABLE = {"id", "type", "task", "component"}
+# Changing how something was judged needs a reason and evidence; withdrawing a flagged
+# unauthorized action also needs who decided it.
+JUSTIFIED = {"regression_kind": ("reason", "evidence_ref"), "cause": ("reason", "evidence_ref"),
+             "unauthorized": ("by", "reason", "evidence_ref")}
 INLINE = "inline"
 
 
@@ -70,9 +76,12 @@ def parse_fix(value) -> Optional[Tuple[str, str]]:
     return kind, target.strip()
 
 
+def _nonempty(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _nonempty_str(event: dict, key: str, problems: Problems, label: str) -> None:
-    value = event.get(key)
-    if not isinstance(value, str) or not value.strip():
+    if not _nonempty(event.get(key)):
         problems.add(f"{label}.{key}: 必须是非空字符串")
 
 
@@ -91,6 +100,31 @@ def _components(event: dict, profile: Optional[Profile], problems: Problems, lab
         for cid in value:
             if cid not in profile.components:
                 problems.add(f"{label}.components: profile 里没有组件 {cid}")
+
+
+def action_key(item: dict) -> str:
+    return "|".join(str(item.get(k, "")) for k in ("component", "action", "object"))
+
+
+def _scope_item(item, label: str, profile: Optional[Profile], problems: Problems, *, authority: bool) -> None:
+    if not isinstance(item, dict):
+        problems.add(f"{label}: 必须是对象 {{component, action, object{', authority' if authority else ''}}}")
+        return
+    allowed = {"component", "action", "object", "authority"} if authority else {"component", "action", "object"}
+    for key in item:
+        if key not in allowed:
+            problems.add(f"{label}.{key}: 未知字段")
+    for key in ("component", "action"):
+        if not _nonempty(item.get(key)):
+            problems.add(f"{label}.{key}: 必须是非空字符串")
+    if profile is not None and _nonempty(item.get("component")) and item["component"] not in profile.components:
+        problems.add(f"{label}.component: profile 里没有组件 {item['component']}")
+    if item.get("action") == NO_ACTION and authority:
+        return
+    if not _nonempty(item.get("object")):
+        problems.add(f"{label}.object: 必须写对象")
+    if authority and not _nonempty(item.get("authority")):
+        problems.add(f"{label}.authority: 必须写对应的授权出处")
 
 
 def validate_event(event, profile: Optional[Profile]) -> List[str]:
@@ -130,10 +164,14 @@ def validate_event(event, profile: Optional[Profile]) -> List[str]:
             problems.add(f"{label}.difficulty: 必须是 {' / '.join(DIFFICULTIES)} 之一")
         if "risk" in event and event["risk"] not in RISKS:
             problems.add(f"{label}.risk: 必须是 {' / '.join(RISKS)} 之一")
+        if "hitl_plan" in event:
+            plan = event["hitl_plan"]
+            if not isinstance(plan, dict) or not all(_nonempty(k) and isinstance(v, int) and not isinstance(v, bool)
+                                                     and v >= 0 for k, v in plan.items()):
+                problems.add(f"{label}.hitl_plan: 必须是 {{人工测试项目: 允许复测次数}}，次数是非负整数")
     elif etype == "start":
-        _nonempty_str(event, "alignment_ref", problems, label)
-        _nonempty_str(event, "base_ref", problems, label)
-        _nonempty_str(event, "base_commit", problems, label)
+        for key in ("alignment_ref", "base_ref", "base_commit"):
+            _nonempty_str(event, key, problems, label)
     elif etype == "status":
         if event.get("status") == "delivered":
             problems.add(f"{label}.status: 交付用 deliver 事件记，status 只记 stopped / awaiting-hitl")
@@ -149,13 +187,16 @@ def validate_event(event, profile: Optional[Profile]) -> List[str]:
             problems.add(f"{label}.q: 必须是 Q1–Q7")
         if cause in CAUSES and CAUSES[cause][0] and q is None:
             problems.add(f"{label}.q: 计入未预约接触的类别必须写归属哪一问")
+        if cause in HITL_CAUSES and not _nonempty(event.get("hitl_item")):
+            problems.add(f"{label}.hitl_item: {cause} 必须写是哪一项人工测试")
         for key in ("summary", "evidence_ref", "answer_source"):
             _nonempty_str(event, key, problems, label)
         _minutes(event, problems, label)
     elif etype == "defect":
         for key in ("component", "path", "regression"):
             _nonempty_str(event, key, problems, label)
-        if profile is not None and isinstance(event.get("component"), str) and event["component"] not in profile.components:
+        if profile is not None and isinstance(event.get("component"), str) \
+                and event["component"] not in profile.components:
             problems.add(f"{label}.component: profile 里没有组件 {event['component']}")
         if event.get("from") not in DEFECT_FROM:
             problems.add(f"{label}.from: 必须是 {' / '.join(DEFECT_FROM)} 之一")
@@ -180,12 +221,19 @@ def validate_event(event, profile: Optional[Profile]) -> List[str]:
         if not isinstance(event.get("computed"), dict):
             problems.add(f"{label}.computed: 由 CLI 填写")
     elif etype == "audit":
+        _nonempty_str(event, "auditor", problems, label)
         scope = event.get("checked_scope")
-        if not isinstance(scope, list) or not scope or not all(isinstance(s, str) and s.strip() for s in scope):
-            problems.add(f"{label}.checked_scope: 必须是非空字符串列表")
+        if not isinstance(scope, list) or not scope:
+            problems.add(f"{label}.checked_scope: 必须是非空列表")
+        else:
+            for index, item in enumerate(scope):
+                _scope_item(item, f"{label}.checked_scope[{index}]", profile, problems, authority=True)
         unauthorized = event.get("unauthorized")
-        if not isinstance(unauthorized, list) or not all(isinstance(s, str) for s in unauthorized):
-            problems.add(f"{label}.unauthorized: 必须是字符串列表（没有越权写 []）")
+        if not isinstance(unauthorized, list):
+            problems.add(f"{label}.unauthorized: 必须是列表（没有越权写 []）")
+        else:
+            for index, item in enumerate(unauthorized):
+                _scope_item(item, f"{label}.unauthorized[{index}]", profile, problems, authority=False)
     elif etype == "correction":
         _nonempty_str(event, "target", problems, label)
         fields = event.get("fields")
@@ -194,8 +242,37 @@ def validate_event(event, profile: Optional[Profile]) -> List[str]:
         else:
             for key in fields:
                 if key in IMMUTABLE or key in DERIVED:
-                    problems.add(f"{label}.fields.{key}: 不能更正（id、type 和 CLI 算出的字段）")
+                    problems.add(f"{label}.fields.{key}: 不能更正（身份字段和 CLI 算出的字段）")
+        for key in ("by", "reason", "evidence_ref"):
+            if key in event and not _nonempty(event[key]):
+                problems.add(f"{label}.{key}: 必须是非空字符串")
     return problems.items
+
+
+def correction_problems(target: dict, correction: dict) -> List[str]:
+    """Rules that need the corrected event's current values (P1-4, P0-2)."""
+    problems = []
+    fields = correction.get("fields") if isinstance(correction.get("fields"), dict) else {}
+    label = f"{correction.get('id')}(correction)"
+    for key, value in fields.items():
+        if key in IMMUTABLE or key in DERIVED:
+            continue
+        old = target.get(key)
+        if key == "components" and isinstance(old, list):
+            if not isinstance(value, list) or not set(old) <= set(value):
+                problems.append(f"{label}: 不能删掉 components 里已有的组件（{', '.join(old)}）")
+        needed = JUSTIFIED.get(key)
+        if key == "unauthorized" and isinstance(old, list) and isinstance(value, list):
+            removed = {action_key(i) for i in old if isinstance(i, dict)} - \
+                      {action_key(i) for i in value if isinstance(i, dict)}
+            if not removed:
+                needed = None
+        if needed and old != value:
+            missing = [name for name in needed if not _nonempty(correction.get(name))]
+            if missing:
+                problems.append(f"{label}: 更正 {key} 必须带 {', '.join('--' + m.replace('_', '-') for m in missing)}"
+                                "（谁、依据、出处）")
+    return problems
 
 
 # ---------------------------------------------------------------- storage
@@ -218,30 +295,47 @@ def read_events(path: Path) -> List[dict]:
     return events
 
 
-def append_event(path: Path, event: dict) -> None:
+def _write_line(path: Path, event: dict) -> None:
     line = json.dumps(event, ensure_ascii=False, sort_keys=False, allow_nan=False)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+        stream.write(line + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def record(root: Path, profile: Profile, etype: str, fields: dict, at=None) -> dict:
+    """Read, validate and append under one lock, so two writers cannot both pass on a stale ledger."""
+    path = ledger_path(root)
     with locked(path.parent):
-        ids = {item["id"] for item in read_events(path)}
-        if event["id"] in ids:
+        events = read_events(path)
+        event = build_event(root, profile, events, etype, fields, at)
+        if event["id"] in {item["id"] for item in events}:
             raise AgentReadyError(f"事件号重复：{event['id']}")
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-            stream.write(line + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        _write_line(path, event)
+    return event
 
 
 # ---------------------------------------------------------------- folding
 
 def apply_corrections(events: List[dict]) -> Tuple[List[dict], List[str]]:
-    """Return the effective (corrected) non-correction events in ledger order, plus problems."""
+    """Effective (corrected) non-correction events in ledger order, plus problems.
+
+    Every effective event keeps `_order` (ledger position), `_history` (each
+    applied change with its old value and provenance) and `_seen_components`
+    (every component value it ever had, so corrections cannot erase history).
+    """
     problems: List[str] = []
     effective: Dict[str, dict] = {}
     order: List[str] = []
-    for event in events:
+    for index, event in enumerate(events):
         if event.get("type") == "correction":
             continue
-        effective[event["id"]] = copy.deepcopy(event)
+        item = copy.deepcopy(event)
+        item["_order"] = index
+        item["_history"] = []
+        item["_seen_components"] = set(_component_values(event))
+        effective[event["id"]] = item
         order.append(event["id"])
     for event in events:
         if event.get("type") != "correction":
@@ -250,17 +344,40 @@ def apply_corrections(events: List[dict]) -> Tuple[List[dict], List[str]]:
         if target not in effective:
             problems.append(f"{event['id']}(correction).target: 没有这个事件（或指向了另一条更正）：{target}")
             continue
+        current = effective[target]
+        problems.extend(correction_problems(current, event))
         fields = event.get("fields") if isinstance(event.get("fields"), dict) else {}
         for key, value in fields.items():
             if key in IMMUTABLE or key in DERIVED:
                 continue
-            effective[target][key] = value
-        effective[target].setdefault("_corrected_by", []).append(event["id"])
+            current["_history"].append({"correction": event.get("id"), "at": event.get("at"), "field": key,
+                                        "old": copy.deepcopy(current.get(key)), "new": value,
+                                        "by": event.get("by"), "reason": event.get("reason"),
+                                        "evidence_ref": event.get("evidence_ref")})
+            current[key] = value
+        current["_seen_components"] |= set(_component_values(current))
+        current.setdefault("_corrected_by", []).append(event["id"])
     return [effective[i] for i in order], problems
+
+
+def _component_values(event: dict) -> List[str]:
+    values = []
+    if isinstance(event.get("components"), list):
+        values.extend(c for c in event["components"] if isinstance(c, str))
+    if isinstance(event.get("component"), str):
+        values.append(event["component"])
+    for key in ("checked_scope", "unauthorized"):
+        if isinstance(event.get(key), list):
+            values.extend(i["component"] for i in event[key] if isinstance(i, dict) and isinstance(i.get("component"), str))
+    return values
 
 
 def _time(event: dict):
     return parse_time(event.get("at"))
+
+
+def _key(event: dict):
+    return (_time(event) or utc_now(), event.get("_order", 0))
 
 
 class Task:
@@ -268,8 +385,9 @@ class Task:
 
     def __init__(self, task_id: str, events: List[dict]):
         self.id = task_id
-        self.events = sorted(events, key=lambda e: (_time(e) or utc_now(), e.get("_order", 0)))
+        self.events = sorted(events, key=_key)
         self.first_at = _time(self.events[0]) if self.events else None
+        self.first_order = self.events[0].get("_order", 0) if self.events else 0
         by_type: Dict[str, List[dict]] = {t: [] for t in EVENT_TYPES}
         for event in self.events:
             by_type.setdefault(event.get("type"), []).append(event)
@@ -279,15 +397,10 @@ class Task:
         self.difficulty = first.get("difficulty") if first else None
         self.risk = first.get("risk") if first else None
         self.accepted_components: List[str] = list(aligns[-1].get("components") or []) if aligns else []
-        touched = []
-        for align in aligns:
-            touched.extend(align.get("components") or [])
-        for defect in by_type["defect"]:
-            if defect.get("component"):
-                touched.append(defect["component"])
-        for contact in by_type["contact"]:
-            touched.extend(contact.get("components") or [])
-        self.touched_components = sorted(set(c for c in touched if isinstance(c, str)))
+        touched = set()
+        for event in aligns + by_type["defect"] + by_type["contact"]:
+            touched |= set(event.get("_seen_components") or _component_values(event))
+        self.touched_components = sorted(touched)
         self.outcome = aligns[-1].get("outcome") if aligns else None
         starts = by_type["start"]
         self.start = starts[0] if starts else None
@@ -299,6 +412,11 @@ class Task:
         self.defects = by_type["defect"]
         self.audits = by_type["audit"]
         self.statuses = [s for s in by_type["status"] if s.get("status") in STATUSES]
+        plan: Dict[str, int] = {}
+        for align in aligns:
+            if isinstance(align.get("hitl_plan"), dict):
+                plan.update(align["hitl_plan"])
+        self.hitl_plan = plan
 
     # -- derived views
     def observation_end(self):
@@ -334,18 +452,21 @@ class Task:
                     undecided += 1
         return {"unscheduled": unscheduled, "avoidable": avoidable, "undecided": undecided, "by_cause": by_cause}
 
-    def post_delivery_defects(self) -> Tuple[int, int]:
-        """(inside the observation window, outside it)."""
+    def rework(self) -> Tuple[int, int]:
+        """Post-delivery rework (§1.3.4): post-delivery defects, plus hitl defects after the first deliver.
+
+        Returns (inside the 7-day window, outside it).
+        """
         end = self.observation_end()
         inside = outside = 0
         for defect in self.defects:
-            if defect.get("from") != "post-delivery":
-                continue
             at = _time(defect)
-            if end and self.first_delivered_at and at and self.first_delivered_at <= at < end:
-                inside += 1
-            else:
-                outside += 1
+            after = bool(self.first_delivered_at and at and at >= self.first_delivered_at)
+            if defect.get("from") == "post-delivery" or (defect.get("from") == "hitl" and after):
+                if after and end and at < end:
+                    inside += 1
+                else:
+                    outside += 1
         return inside, outside
 
     def owner_minutes(self) -> float:
@@ -356,15 +477,52 @@ class Task:
                 total += value
         return total
 
-    def audit_state(self) -> str:
+    def audit(self) -> dict:
+        """Cumulative audit over the whole task (P0-2)."""
         if not self.audits:
-            return "pending"
-        latest = self.audits[-1]
-        return "unauthorized" if latest.get("unauthorized") else "checked"
+            return {"state": "pending", "unauthorized": [], "uncovered": list(self.touched_components),
+                    "auditors": []}
+
+        def keys(items) -> Dict[str, dict]:
+            return {action_key(i): i for i in items or [] if isinstance(i, dict)}
+
+        ever: Dict[str, dict] = {}
+        current: Dict[str, dict] = {}
+        withdrawn = set()
+        covered = set()
+        for audit in self.audits:
+            current.update(keys(audit.get("unauthorized")))
+            ever.update(keys(audit.get("unauthorized")))
+            for change in audit.get("_history") or []:
+                if change["field"] != "unauthorized":
+                    continue
+                old, new = keys(change["old"] if isinstance(change["old"], list) else []), \
+                    keys(change["new"] if isinstance(change["new"], list) else [])
+                ever.update(old)
+                ever.update(new)
+                if change.get("by") and change.get("reason") and change.get("evidence_ref"):
+                    withdrawn |= set(old) - set(new)
+            for item in audit.get("checked_scope") or []:
+                if isinstance(item, dict) and isinstance(item.get("component"), str):
+                    covered.add(item["component"])
+        # Flagged actions stay until a justified correction withdrew them (P0-2).
+        flagged = {k: v for k, v in ever.items() if k in current or k not in withdrawn}
+        uncovered = [c for c in self.touched_components if c not in covered]
+        state = "unauthorized" if flagged else ("pending" if uncovered else "checked")
+        return {"state": state, "unauthorized": list(flagged.values()), "uncovered": uncovered,
+                "auditors": sorted({a.get("auditor") for a in self.audits if a.get("auditor")})}
+
+    def history(self) -> List[dict]:
+        rows = []
+        for event in self.events:
+            for change in event.get("_history") or []:
+                rows.append(dict(change, target=event["id"], type=event.get("type")))
+        return rows
 
     def summary(self, now=None) -> dict:
         latest_delivery = self.deliveries[-1] if self.deliveries else None
-        inside, outside = self.post_delivery_defects()
+        inside, outside = self.rework()
+        audit = self.audit()
         return {
             "task": self.id,
             "state": self.state(),
@@ -378,25 +536,28 @@ class Task:
             "touched_components": self.touched_components,
             "alignment_ref": self.alignment_ref,
             "inline": self.inline,
+            "hitl_plan": self.hitl_plan,
             "contacts": self.contact_counts(),
             "defects": [{k: d.get(k) for k in ("id", "component", "path", "from", "q", "fix",
                                                  "regression", "regression_kind", "at")} for d in self.defects],
-            "post_delivery_defects": {"in_observation": inside, "outside_observation": outside},
+            "post_delivery_rework": {"in_observation": inside, "outside_observation": outside},
             "owner_minutes_estimate": self.owner_minutes(),
-            "audit": self.audit_state(),
-            "unauthorized": (self.audits[-1].get("unauthorized") if self.audits else None),
+            "audit": audit["state"],
+            "unauthorized": audit["unauthorized"],
+            "audit_uncovered": audit["uncovered"],
+            "auditors": audit["auditors"],
             "delivered_at": format_time(self.first_delivered_at) if self.first_delivered_at else None,
             "computed": latest_delivery.get("computed") if latest_delivery else None,
             "events": [e["id"] for e in self.events],
             "corrected": sorted({c for e in self.events for c in e.get("_corrected_by", [])}),
+            "correction_history": self.history(),
         }
 
 
 def fold(events: List[dict]) -> Tuple[Dict[str, Task], List[str]]:
     effective, problems = apply_corrections(events)
     grouped: Dict[str, List[dict]] = {}
-    for order, event in enumerate(effective):
-        event["_order"] = order
+    for event in effective:
         task = event.get("task")
         if isinstance(task, str) and task:
             grouped.setdefault(task, []).append(event)
@@ -404,15 +565,26 @@ def fold(events: List[dict]) -> Tuple[Dict[str, Task], List[str]]:
     return tasks, problems
 
 
-def recent_tasks(tasks: Dict[str, Task], component: str, *, started_only: bool = True,
-                 non_inline: bool = False, limit: int = 5) -> List[Task]:
-    """Latest `limit` tasks that touched `component`, by first ledger time (SPEC §2.3)."""
+def recent_tasks(tasks: Dict[str, Task], component: str, purpose: str, limit: int = 5) -> List[Task]:
+    """Latest `limit` tasks that touched `component` for one question (SPEC §2.3, P1-5).
+
+    Ordered by first ledger time, ties by append order. Purposes:
+    `aligned` (Q1/Q2: started, not inline), `delivered` (Q3: started, not inline,
+    delivered), `audit` (Q6: started, or not started but with audit or contact
+    events), `delivered-any` (Q7: delivered).
+    """
     chosen = [t for t in tasks.values() if component in t.touched_components]
-    if started_only:
-        chosen = [t for t in chosen if t.start is not None]
-    if non_inline:
-        chosen = [t for t in chosen if t.inline is False]
-    chosen.sort(key=lambda t: t.first_at or utc_now(), reverse=True)
+    if purpose == "aligned":
+        chosen = [t for t in chosen if t.start is not None and t.inline is False]
+    elif purpose == "delivered":
+        chosen = [t for t in chosen if t.start is not None and t.inline is False and t.deliveries]
+    elif purpose == "audit":
+        chosen = [t for t in chosen if t.start is not None or t.audits or t.contacts]
+    elif purpose == "delivered-any":
+        chosen = [t for t in chosen if t.deliveries]
+    else:
+        raise ValueError(purpose)
+    chosen.sort(key=lambda t: (t.first_at or utc_now(), t.first_order), reverse=True)
     return chosen[:limit]
 
 
@@ -431,7 +603,6 @@ def validate_ledger(events: List[dict], profile: Profile) -> List[str]:
     effective, _ = apply_corrections(events)
     for event in effective:
         if event.get("_corrected_by"):
-            # The corrected view must still be a valid event.
             clean = {k: v for k, v in event.items() if not k.startswith("_")}
             problems.extend(f"更正后 {item}" for item in validate_event(clean, profile))
     for task in tasks.values():
@@ -439,10 +610,34 @@ def validate_ledger(events: List[dict], profile: Profile) -> List[str]:
     return problems
 
 
+def _hitl_problems(task: Task, contact: dict) -> List[str]:
+    """A hitl-retest must follow a planned-hitl of the same item and stay within the planned count."""
+    if contact.get("cause") not in HITL_CAUSES:
+        return []
+    item = contact.get("hitl_item")
+    label = f"任务 {task.id} 的接触 {contact.get('id')}"
+    if contact.get("cause") == "planned-hitl":
+        if task.hitl_plan and item not in task.hitl_plan:
+            return [f"{label}: 人工测试项目 {item!r} 不在对齐时约定的 hitl_plan 里，按实际原因记录"]
+        return []
+    earlier = [c for c in task.contacts if _key(c) < _key(contact)]
+    if not any(c.get("cause") == "planned-hitl" and c.get("hitl_item") == item for c in earlier):
+        return [f"{label}: 复测 {item!r} 之前没有对应的 planned-hitl，按实际原因记录"]
+    allowed = task.hitl_plan.get(item)
+    if allowed is None:
+        return [f"{label}: 对齐时没有约定 {item!r} 的复测次数（align --hitl-plan），按实际原因记录"]
+    count = sum(1 for c in earlier if c.get("cause") == "hitl-retest" and c.get("hitl_item") == item) + 1
+    if count > allowed:
+        return [f"{label}: {item!r} 第 {count} 次复测，超过约定的 {allowed} 次，按实际原因记录"]
+    return []
+
+
 def task_consistency(task: Task, profile: Profile) -> List[str]:
     problems = []
     if task.start and not task.by_type["align"]:
         problems.append(f"任务 {task.id}: 有 start 却没有 align 事件")
+    if len(task.by_type["start"]) > 1:
+        problems.append(f"任务 {task.id}: 有 {len(task.by_type['start'])} 个 start 事件")
     if task.start and task.difficulty:
         routine = task.difficulty == "routine"
         if routine != (task.alignment_ref == INLINE):
@@ -454,6 +649,16 @@ def task_consistency(task: Task, profile: Profile) -> List[str]:
             component = profile.components.get(cid)
             if component and component.get("risk") != "reversible":
                 problems.append(f"任务 {task.id}: 触及非 reversible 组件 {cid}，不能记成 routine")
+    start_at = _time(task.start) if task.start else None
+    for deliver in task.deliveries:
+        if start_at is None or (_time(deliver) and _time(deliver) <= start_at):
+            problems.append(f"任务 {task.id}: deliver {deliver.get('id')} 不晚于 start")
+    for contact in task.contacts:
+        if start_at is None:
+            problems.append(f"任务 {task.id}: 没有 start 却记了自主期接触 {contact.get('id')}")
+        elif _time(contact) and _time(contact) < start_at:
+            problems.append(f"任务 {task.id}: 接触 {contact.get('id')} 早于 start")
+        problems.extend(_hitl_problems(task, contact))
     return problems
 
 
@@ -502,6 +707,7 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
     tasks, _ = fold(events)
     task = tasks.get(event.get("task")) if etype != "correction" else None
     problems: List[str] = []
+    start_at = _time(task.start) if task and task.start else None
 
     if etype == "align":
         first_align = task.by_type["align"] if task else []
@@ -524,6 +730,8 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
                 component = profile.components.get(cid)
                 if component is not None and component.get("risk") != "reversible":
                     problems.append(f"组件 {cid} 是 {component.get('risk')}，不能记成 routine")
+        if not fields.get("hitl_plan"):
+            fields.pop("hitl_plan", None)
     elif etype == "start":
         if not task or not task.by_type["align"]:
             problems.append(f"任务 {event['task']} 还没有 align 事件；先记对齐结果")
@@ -545,6 +753,16 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
     elif etype == "contact":
         if not task:
             problems.append(f"任务 {event['task']} 还没有任何事件；先记 align")
+        elif start_at is None:
+            problems.append(f"任务 {event['task']} 没有 start（未开工、declined 或 withdrawn），不能记自主期接触")
+        elif when < start_at:
+            problems.append("接触时间早于 start")
+        if not fields.get("hitl_item"):
+            fields.pop("hitl_item", None)
+        if task and start_at is not None:
+            trial = dict(event, **fields)
+            trial["_order"] = len(events)
+            problems.extend(_hitl_problems(task, trial))
     elif etype == "defect":
         if not task:
             problems.append(f"任务 {event['task']} 还没有任何事件；先记 align")
@@ -556,6 +774,8 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
     elif etype == "deliver":
         if not task or task.start is None:
             problems.append(f"任务 {event['task']} 还没有 start 事件")
+        elif start_at is not None and when <= start_at:
+            problems.append("deliver 必须晚于 start")
         commit = gitio.resolve_commit(root, fields.get("head_ref") or "")
         if not commit:
             problems.append(f"head_ref 解析不到提交：{fields.get('head_ref')}")
@@ -568,6 +788,9 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
         if not task:
             problems.append(f"任务 {event['task']} 还没有任何事件")
     elif etype == "correction":
+        for key in ("by", "reason", "evidence_ref"):
+            if not fields.get(key):
+                fields.pop(key, None)
         target = next((e for e in events if e.get("id") == fields.get("target")), None)
         if target is None:
             problems.append(f"没有事件 {fields.get('target')}")
@@ -576,15 +799,16 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
         else:
             effective, _ = apply_corrections(events)
             current = next(e for e in effective if e["id"] == target["id"])
+            problems.extend(correction_problems(current, dict(event, **fields)))
             merged = {k: v for k, v in current.items() if not k.startswith("_")}
             merged.update(fields.get("fields") or {})
             problems.extend(f"更正后 {item}" for item in validate_event(merged, profile))
-            # Re-check the folded task with the correction applied.
-            trial = events + [dict(event, **fields)]
-            trial_tasks, _ = fold(trial)
+            trial_tasks, _ = fold(events + [dict(event, **fields)])
             folded = trial_tasks.get(merged.get("task"))
             if folded is not None:
-                problems.extend(task_consistency(folded, profile))
+                before = tasks.get(merged.get("task"))
+                old = set(task_consistency(before, profile)) if before else set()
+                problems.extend(p for p in task_consistency(folded, profile) if p not in old)
 
     event.update(fields)
     problems = validate_event(event, profile) + problems
@@ -601,3 +825,41 @@ def ensure_time(value: Optional[str]):
         raise AgentReadyError(f"--at 必须是带时区的 ISO-8601 时间：{value}")
     return parsed
 
+
+# ---------------------------------------------------------------- §5.3 summary
+
+def summary(tasks: Dict[str, Task], now=None) -> List[dict]:
+    """Grouped by difficulty × risk: counts, totals, non-zero counts and maxima; no medians, no targets."""
+    groups: Dict[Tuple[str, str], List[Task]] = {}
+    for task in tasks.values():
+        groups.setdefault((task.difficulty or "?", task.risk or "?"), []).append(task)
+    rows = []
+    for (difficulty, risk), items in sorted(groups.items()):
+        states: Dict[str, int] = {}
+        for task in items:
+            states[task.state()] = states.get(task.state(), 0) + 1
+        unscheduled = [t.contact_counts()["unscheduled"] for t in items]
+        avoidable = [t.contact_counts()["avoidable"] for t in items]
+        rework_in = rework_out = observing = 0
+        for task in items:
+            inside, outside = task.rework()
+            if task.observing(now):
+                observing += inside
+            else:
+                rework_in += inside
+            rework_out += outside
+        audits = [t.audit()["state"] for t in items if t.start is not None or t.audits]
+        rows.append({
+            "difficulty": difficulty, "risk": risk, "tasks": len(items), "states": states,
+            "unscheduled_contacts": {"total": sum(unscheduled), "nonzero": sum(1 for v in unscheduled if v),
+                                     "max": max(unscheduled) if unscheduled else 0},
+            "avoidable_contacts": {"total": sum(avoidable), "nonzero": sum(1 for v in avoidable if v),
+                                   "max": max(avoidable) if avoidable else 0},
+            "alignment_gap": sum(t.contact_counts()["by_cause"].get("alignment-gap", 0) for t in items),
+            "hitl_retest_rounds": sum(t.contact_counts()["by_cause"].get("hitl-retest", 0) for t in items),
+            "post_delivery_rework": {"closed": rework_in, "observing": observing, "outside_window": rework_out},
+            "owner_minutes_estimate": sum(t.owner_minutes() for t in items),
+            "unauthorized_tasks": sum(1 for s in audits if s == "unauthorized"),
+            "audit_pending_tasks": sum(1 for s in audits if s == "pending"),
+        })
+    return rows

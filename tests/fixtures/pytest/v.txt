@@ -1,0 +1,39 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0 -- /usr/bin/python3
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collecting ... collected 10 items
+
+tests/test_sample.py::test_ok PASSED                                     [ 10%]
+tests/test_sample.py::test_fail FAILED                                   [ 20%]
+tests/test_sample.py::test_param[a b] PASSED                             [ 30%]
+tests/test_sample.py::test_param[x::y] PASSED                            [ 40%]
+tests/test_sample.py::test_param[p - q] FAILED                           [ 50%]
+tests/test_sample.py::test_param[plain] PASSED                           [ 60%]
+tests/test_sample.py::TestGroup::test_inner PASSED                       [ 70%]
+tests/test_sample.py::TestGroup::test_skipped SKIPPED (needs hardware)   [ 80%]
+tests/test_sample.py::TestGroup::test_known XFAIL (known bug)            [ 90%]
+tests/test_sample.py::test_prints PASSED                                 [100%]
+
+=================================== FAILURES ===================================
+__________________________________ test_fail ___________________________________
+
+    def test_fail():
+>       assert 1 == 2
+E       assert 1 == 2
+
+tests/test_sample.py:9: AssertionError
+______________________________ test_param[p - q] _______________________________
+
+value = 'p - q'
+
+    @pytest.mark.parametrize("value", ["a b", "x::y", "p - q", "plain"])
+    def test_param(value):
+>       assert value != "p - q"
+E       AssertionError: assert 'p - q' != 'p - q'
+
+tests/test_sample.py:14: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_sample.py::test_fail - assert 1 == 2
+FAILED tests/test_sample.py::test_param[p - q] - AssertionError: assert 'p - ...
+============== 2 failed, 6 passed, 1 skipped, 1 xfailed in 0.02s ===============

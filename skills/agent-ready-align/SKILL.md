@@ -72,7 +72,8 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 - **依据**：第 2 项引用现行约束时，用反引号写出 `文件#小节`，让工具能核对出处存在。
 - **验收表**：每条标判法。机器判的写出用例名（反引号括起来），并标所属组件；复审判由没参与实现的会话判；人判的写清楚机器为什么判不了。
 - **要你做的事**：人工测试和授权一次列齐，不要分几次问。授权写清四样：什么动作、对什么对象、多大范围、什么时候失效。
-- **批准**：主人批准后，把时间（带时区的 ISO-8601，比如 `2026-11-23T10:00Z`）和出处（会话或消息的位置）填进“主人批准”那一行。批准的范围包括主人页和技术附页，批准线画在两页之后。
+- **批准**：主人批准后，把时间（带时区的 ISO-8601，比如 `2026-11-23T10:00Z`）和出处填进“主人批准”那一行，例如 `主人批准：同意（2026-11-23T10:00Z，records/approvals.md#T12）`。出处必须是仓库里能回读的文件指针（`文件#小节`），比如把主人的批准原话摘要记进一个批准记录文件；只写“会话第几条”工具核对不了。批准时间必须早于开工（`record start`）。批准的范围包括主人页和技术附页，批准线画在两页之后。
+- **依据的引用**只算批准线以上的：写成 `文件#小节`，小节要是那个文件里真实存在的标题。交付说明里的引用不算。
 - **批准线以下**只追加交付说明（第 8 节），不改上面的内容。改动验收表或停手条件，要按第 6 节重新批准。
 
 批准之前：不改产品组件，不做不可逆的动作。允许在仓库外做只读调查和一次性探针。
@@ -97,6 +98,8 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 4. 补充的决定批准后，再恢复被暂停的工作。
 
 不许私自降低需求。批准后记一条 `--outcome realigned` 的 align 事件（第 9 节）。
+
+为重新对齐去找主人，也要记一条 `contact`：如果触发重新对齐的原因本来就写在项目知识（第 1 节）里，或者对齐时按那些知识就能预见，`cause` 记 `answer-was-available`（可避免）；确实预见不到的才记 `alignment-gap`。
 
 ## 7. 行为准则
 
@@ -126,12 +129,12 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 第 1 项的写法会被工具读取：
 
 - 反引号只用来括用例名，用例名要和裁判输出的名字一字不差；其他证据（文件、复审记录）不要用反引号。
-- 跨组件任务，每一行写明组件 id，一行只写一个组件的条目，例如：
+- 跨组件任务，每一行开头写 `[组件id]`（列表符号之后），一行只写一个组件的条目；没写标签的行不算核对过。例如：
 
 ```markdown
 1. 每条验收：
-   - engine：第 1 条 过，`tests/test_menu.py::test_save`
-   - host-tools：第 2 条 过，`tests/test_cli.py::test_export`
+   - [engine] 第 1 条 过，`tests/test_menu.py::test_save`
+   - [host-tools] 第 2 条 过，`tests/test_cli.py::test_export`
 ```
 
 ## 9. 什么时候记账
@@ -140,21 +143,23 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 
 | 时刻 | 事件 | 命令 |
 | --- | --- | --- |
-| 对齐结束（不管开没开工） | `align` | `record align --task T --components a,b --difficulty routine\|standard\|hard --risk reversible\|costly\|irreversible --owner-minutes N --outcome started\|declined\|withdrawn` |
+| 对齐结束（不管开没开工） | `align` | `record align --task T --components a,b --difficulty routine\|standard\|hard --risk reversible\|costly\|irreversible --owner-minutes N --outcome started\|declined\|withdrawn`；约定了人工测试的，每项加 `--hitl-plan 项目=允许复测次数` |
 | 重新对齐获批 | `align` | `record align --task T --components <批准后的范围> --owner-minutes N --outcome realigned`（难度、风险以第一次为准，不再写） |
 | 开工 | `start` | `record start --task T --alignment-ref <对齐单文件> --base-ref <开工时的提交>`；routine 写 `--alignment-ref inline` |
 | 停手，或等人工测试 | `status` | `record status --task T --status stopped\|awaiting-hitl`（交付不用这条，用 `deliver`） |
-| 自主期里找了主人，或主人来找 | `contact` | `record contact --task T --components <这次涉及的组件> --cause <类别> --q Q1..Q7 --summary <脱敏摘要> --evidence-ref <会话或消息位置> --answer-source <答案在哪> --owner-minutes N` |
+| 自主期里找了主人，或主人来找 | `contact` | `record contact --task T --components <这次涉及的组件> --cause <类别> --q Q1..Q7 --summary <脱敏摘要> --evidence-ref <会话或消息位置> --answer-source <答案在哪> --owner-minutes N`；人工测试和复测加 `--hitl-item <项目>`。只有开工（start）之后才记 |
 | 发现缺陷（复审、人工测试、交付后） | `defect` | `record defect --task T [--component C] --path <验收路径> --from review\|hitl\|post-delivery --q Qn --fix commit:<提交>\|tag:<修复前的标签>\|switch:<变量>=<关闭值> --regression <用例名>`；机器判不了的写已登记的人判残余名，并加 `--human-residual` |
 | 交付 | `deliver` | `record deliver --task T --delivery-note-ref <对齐单文件>#交付 --head-ref <交付的提交>`（工具自动算耗时和留下了多少东西） |
-| 越权核对 | `audit` | 由主人或复审员写：`record audit --task T --checked <核对过的动作和对象> [--unauthorized <越权动作>]` |
-| 记错了 | `correction` | `record correction --target <事件号> --set 字段=值` |
+| 越权核对 | `audit` | 由主人或复审员写：`record audit --task T --auditor <主人或复审员> --checked '组件\|动作\|对象\|授权出处' [--checked '组件\|none'] [--unauthorized '组件\|动作\|对象']`。任务实际触及的每个组件都要核对到（没有受限动作就写 `组件\|none`） |
+| 记错了 | `correction` | `record correction --target <事件号> --set 字段=值`。改判法（`regression_kind`）或接触类别（`cause`）要加 `--reason` 和 `--evidence-ref`；撤销已记的越权还要加 `--by <主人或复审员>`。任务号、组件不能改，`components` 只能加不能删 |
 
 几点说明：
 
 - 接触事件只写脱敏摘要和证据指针，不抄原话。
 - `defect` 只涉及一个组件的任务可以不写 `--component`，工具自动填。
 - routine 任务的越权核对，由之后的评估会话补写 `audit`，不要为这件事去找主人。
+- routine 任务没有对齐单文件，交付说明写在对话里（至少第 1、2、3、7 项），`record deliver --delivery-note-ref` 填那条消息的位置（会话和消息的指针）。想让它以后还能回读，就把同样的内容追加到 `alignment_records` 下的 `<任务号>.md`，指针写这个文件。
+- `hitl-retest` 只用于对齐时约定过的项目和次数之内、而且前面有对应 `planned-hitl` 的复测；超出约定的，按实际原因记。
 - `record show T` 可以看这件任务折叠后的样子。
 
 ### 接触怎么分类
