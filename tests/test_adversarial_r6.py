@@ -453,22 +453,25 @@ class R6InjectionTest(R6InjectionBase):
         self.assertNotEqual(self.levels("app")["Q4"], "被证实")
 
     def test_adv_r6_p1_4_tool_not_applicable_voids_with_the_current_setup_log(self):
-        self.write_profile(profile_with(setup_cmd=f'{PY} -c "from app import VERSION"'))
+        # Since r10 the tool's only not-applicable is a patch conflict: the newer fix's file was rewritten
+        # afterwards, so its revert does not apply. The re-read of the current evidence is what is tested.
+        self.write_profile(profile_with(setup_cmd="echo prepared"))
+        self.write("app/helper.py", "LIMIT = 1\n")
         self.write("app/calc.py", CALC_BUGGY)
         self.commit("buggy")
         self.write("app/calc.py", CALC_FIXED)
         fix_old = self.commit("fix one")
-        self.write("app/calc.py", CALC_BUGGY)
-        self.commit("buggy again")
-        self.write("app/calc.py", CALC_FIXED)
-        self.write("app/__init__.py", "VERSION = 2\n")
-        fix_new = self.commit("fix two, with a new interface")
+        self.write("app/helper.py", "LIMIT = 2\n")
+        fix_new = self.commit("fix two")
+        self.write("app/helper.py", "LIMIT = 3  # rewritten later\n")
+        self.commit("rewrite the helper")
         self.start_task("T1", "2026-11-20")
         older = self.defect(f"commit:{fix_old}", at="2026-11-20T11:00:00Z")
         newer = self.defect(f"commit:{fix_new}", at="2026-11-20T12:00:00Z")
         _, out, _ = self.verify("--json", expect=0)
         _, receipt, _ = self.inject(newer["id"])
         self.assertEqual(receipt["outcome"], "not-applicable", receipt.get("reason"))
+        self.assertIn("补丁冲突", receipt["reason"])
         Path(json.loads(out)[0]["setup"]["log"]).unlink()  # the current setup log is archived
         self.verify(expect=0)
         _, receipt, _ = self.inject(older["id"])
@@ -501,12 +504,17 @@ class R6InjectionTest(R6InjectionBase):
         self.start_task("T1", "2026-11-20")
         return self.defect(f"commit:{fix}", case=API_CASE)
 
-    def test_adv_r6_p1_4_real_pytest_cannot_import_name_is_not_applicable(self):
+    def test_adv_r6_p1_4_real_pytest_cannot_import_name_is_pending_with_the_manual_hint(self):
         defect = self.api_repo(create=False)
         self.verify(expect=0)
         _, receipt, _ = self.inject(defect["id"])
-        self.assertEqual(receipt["outcome"], "not-applicable", receipt.get("reason"))
-        self.assertEqual(receipt.get("na_kind"), "tool")
+        # Since r10 the tool never decides an interface change itself: pending, with the manual way forward.
+        self.assertEqual(receipt["outcome"], "pending", receipt.get("reason"))
+        self.assertIn("工具不自动认定接口变化", receipt["reason"])
+        how = " ".join(p.get("how", "") for p in receipt.get("pending") or [])
+        for words in ("--not-applicable", "--evidence", "--by", "换一条缺陷样本"):
+            self.assertIn(words, how)
+        self.assertIn("收集阶段", receipt["reason"])
 
     def test_adv_r6_ruling11_no_module_named_stays_pending(self):
         defect = self.api_repo(create=True)

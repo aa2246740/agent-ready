@@ -1,0 +1,14 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 2 items
+
+app/tests/test_calc.py .                                                 [ 50%]
+app/tests/test_api_fixture.py .                                          [100%]
+
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED app/tests/test_calc.py::test_negative
+PASSED app/tests/test_api_fixture.py::test_api_newer
+============================== 2 passed in 0.01s ===============================

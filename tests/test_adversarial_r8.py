@@ -136,14 +136,19 @@ class R8InjectionTest(RepoTestCase):
         _, out, err = self.cli("verify", "--inject", defect["id"], "--copy-root", str(self.copies), "--json")
         return json.loads(out) if out.strip() else {"outcome": None, "reason": err}
 
-    def test_adv_r8_3_cannot_import_name_in_a_fixture_is_an_interface_change(self):
+    def test_adv_r8_3_cannot_import_name_in_a_fixture_is_pending_with_the_manual_hint(self):
         receipt = self.prepare("app/calc.py|def newer|absent|newer_fixture_import_rA|1|newer_pass_rA|newer_pass_rA",
                                ("newer_fixture_import_rA", "newer_pass_rA"),
                                (("source_test_newer.py.txt", "app/tests/test_newer.py"),),
                                CALC_FIXED, CALC_FIXED + "\n\ndef newer(x):\n    return x + 1\n",
                                "app/tests/test_newer.py::test_newer")
-        self.assertEqual(receipt["outcome"], "not-applicable", receipt.get("reason"))
-        self.assertEqual(receipt.get("na_kind"), "tool")
+        # Since r10 the tool never decides an interface change itself: pending, with the manual way forward.
+        self.assertEqual(receipt["outcome"], "pending", receipt.get("reason"))
+        self.assertIn("工具不自动认定接口变化", receipt["reason"])
+        how = " ".join(p.get("how", "") for p in receipt.get("pending") or [])
+        for words in ("--not-applicable", "--evidence", "--by", "换一条缺陷样本"):
+            self.assertIn(words, how)
+        self.assertIn("错误类型 ImportError", receipt["reason"])
 
     def test_adv_r8_3_other_fixture_errors_stay_pending_and_say_what_next(self):
         receipt = self.prepare("app/calc.py|a - b|present|negative_fixture_error_rA|1|negative_pass_rA|calc_rA",

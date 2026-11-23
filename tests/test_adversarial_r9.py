@@ -1,8 +1,7 @@
 """Regression tests for the r8 narrow check (Sol, impl_r8_review_sol), impl r9.
 
-An interface change is read only from the target case's own error: its short-summary line, or the last
-`E   <type>: ...` line of its traceback block (captured stdout/stderr/log sections are not read), and the
-setup log only when setup failed. Real pytest 9.1.1 output. Written and run against f075fd8 first.
+Written and run against f075fd8 first, real pytest 9.1.1 output. Since r10 the tool never decides an
+interface change from logs: every one of these is pending (the r9 target-error parser was removed).
 """
 
 import json
@@ -11,8 +10,6 @@ from pathlib import Path
 
 from support import CALC_BUGGY, CALC_FIXED, PY, RepoTestCase, base_profile, judge
 from test_adversarial_r8 import REPLAY
-
-from agent_ready import passlist
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pytest"
 READER = "app/tests/test_reader.py::test_reader"
@@ -75,36 +72,22 @@ class R9InjectionTest(RepoTestCase):
                                setup_cmd="echo \"ImportError: cannot import name 'faster_reader' (probe)\"")
         self.assertPendingAndNotProven(receipt)
 
-    def test_adv_r9_1_real_fixture_import_failure_with_v_is_still_not_applicable(self):
-        # normal use must pass: the fixture really fails on the missing name; `-v` output this time
+    def test_adv_r9_1_real_fixture_import_failure_with_v_is_pending_with_the_manual_hint(self):
+        # The fixture really fails on the missing name (`-v` output). Since r10: pending, marked by hand.
         receipt = self.prepare("app/calc.py|def newer|absent|newer_fixture_import_v|1|newer_pass_rA|newer_pass_rA",
                                ("newer_fixture_import_v", "newer_pass_rA"),
                                (("source_test_newer.py.txt", "app/tests/test_newer.py"),),
                                CALC_FIXED, CALC_FIXED + "\n\ndef newer(x):\n    return x + 1\n",
                                "app/tests/test_newer.py::test_newer")
-        self.assertEqual(receipt["outcome"], "not-applicable", receipt.get("reason"))
+        # Since r10 the tool never decides an interface change itself: pending, with the manual way forward.
+        self.assertEqual(receipt["outcome"], "pending", receipt.get("reason"))
+        self.assertIn("工具不自动认定接口变化", receipt["reason"])
+        how = " ".join(p.get("how", "") for p in receipt.get("pending") or [])
+        for words in ("--not-applicable", "--evidence", "--by", "换一条缺陷样本"):
+            self.assertIn(words, how)
 
     def test_adv_r9_2_plain_exception_names_its_type(self):
         receipt = self.reader("reader_exception_rA")
         self.assertEqual(receipt["outcome"], "pending", receipt.get("reason"))
         self.assertIn("错误类型 Exception", receipt["reason"])
         self.assertNotIn("未知", receipt["reason"])
-
-
-class R9TargetErrorTest(RepoTestCase):
-    def target(self, fixture, nodeid):
-        return passlist.target_error((FIXTURES / f"{fixture}.txt").read_text(encoding="utf-8"), nodeid)
-
-    def test_adv_r9_1_target_error_reads_only_the_case_itself(self):
-        for fixture in ("reader_fallback_rA", "reader_fallback_v", "reader_fallback_nocap_rA"):
-            with self.subTest(fixture):
-                kind, _ = self.target(fixture, READER)
-                self.assertEqual(kind, "RuntimeError")
-        for fixture in ("newer_fixture_import_rA", "newer_fixture_import_v"):
-            with self.subTest(fixture):
-                kind, message = self.target(fixture, "app/tests/test_newer.py::test_newer")
-                self.assertEqual(kind, "ImportError")
-                self.assertIn("cannot import name", message)
-        kind, message = self.target("import_error_rA", "app/tests/test_api.py")  # a collection error
-        self.assertEqual((kind, "cannot import name" in message), ("ImportError", True))
-        self.assertEqual(self.target("reader_exception_rA", READER)[0], "Exception")

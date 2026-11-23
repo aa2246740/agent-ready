@@ -35,7 +35,7 @@ from . import gitio
 from .errors import AgentReadyError
 from .docs import pointer_digest
 from .ledger import apply_corrections, evidence_checker, ledger_path, parse_fix, read_events
-from .passlist import function_of, parse_output, path_of, target_error
+from .passlist import function_of, parse_output, path_of
 from .profile import Profile, _is_todo, normalize_relative, split_pointer
 from .runner import run_shell
 from .state import (atomic_write, ensure_outside, format_time, json_text, new_id, open_write, parse_time,
@@ -750,13 +750,14 @@ def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = N
         return []
     problems = _current_side_problems(receipt, by_id)
     construction = receipt.get("construction") or {}
-    if outcome == "not-applicable" and construction.get("outcome") == "not-applicable":  # patch conflict
-        if not _log_ok(receipt.get("na_evidence")):
+    if outcome == "not-applicable":  # the tool's only not-applicable: a patch conflict (r10)
+        if construction.get("outcome") != "not-applicable":
+            problems.append("工具只在补丁冲突时判不适用，这张收据不是补丁冲突")
+        elif not _log_ok(receipt.get("na_evidence")):
             problems.append("补丁冲突的日志不见了或哈希不对")
         return problems
     prefix = receipt.get("prefix") or {}
-    setup_failed = bool(prefix.get("setup")) and prefix["setup"].get("exit_code") != 0
-    if not prefix.get("run") and not setup_failed:
+    if not prefix.get("run"):
         problems.append("缺修复前产品的运行记录")
     for part in ("setup", "run"):
         if prefix.get(part) and not _log_ok(prefix[part]):
@@ -1083,8 +1084,6 @@ def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_roo
     return case in result["passed"], {"run": ran}
 
 
-_CANNOT_IMPORT = re.compile(r"ImportError: cannot import name")
-_NO_MODULE = re.compile(r"No module named")
 _ENVIRONMENT = re.compile(r"No such file or directory|not found|找不到|缺少|Permission denied|权限|EACCES|ENOENT|"
                           r"command not found|No module named|Could not resolve|Connection refused|network", re.I)
 
@@ -1104,82 +1103,57 @@ def _current_setup_ok(current: dict, receipts: List[dict]) -> bool:
     return not setup or setup.get("exit_code") == 0
 
 
-def _interface_error(result: dict, run_text: str, name: str) -> Tuple[bool, Optional[str]]:
-    """(is an interface change, exception type) from the case's own error only (r9): pytest's structured
-    error for that node id, never captured output or other logs."""
-    if result.get("protocol") != "pytest":
-        return False, None
-    kind, message = target_error(run_text, name)
-    return kind == "ImportError" and "cannot import name" in message, kind
+_TYPED = re.compile(r"^([A-Za-z_][\w.]*):")
+MANUAL_NA = ("若确认是接口签名变了，用 `verify --inject <缺陷事件号> --not-applicable <原因> --evidence <文件> --by <谁>` "
+             "手工标注；否则换一条缺陷样本")
+
+
+def _manual(stage: str, result: dict, name: str) -> dict:
+    """Pending for any pre-fix error the tool does not judge (r10): the stage, the error type pytest's summary
+    names (or 未取到), and the way forward. The tool never decides an interface change by itself."""
+    message = ((result.get("failed") or {}).get(name) or {}).get("message", "") if result.get("protocol") == "pytest" else ""
+    typed = _TYPED.match(message.strip())
+    return {"outcome": "pending", "how": MANUAL_NA,
+            "reason": f"修复前的产品在{stage}出错（错误类型 {typed.group(1) if typed else '未取到'}），工具不自动认定接口变化"}
 
 
 def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, case: str, current_setup_ok: bool,
                    setup_text: str, run_text: str) -> dict:
-    """Outcome of the pre-fix run, stage by stage (r5 ruling 5). Used to decide and to re-check receipts.
+    """Outcome of the pre-fix run, stage by stage. Used to decide and to re-check receipts.
 
-    not-applicable only when the current version got through the same stage in the same environment and the
-    pre-fix failure does not look like a missing input, dependency or permission; not-blocked only when the
-    pre-fix product really ran the case and it passed. An interface change is read only from the case's own
-    error (`_interface_error`), and from the setup log only when setup itself failed (r9).
+    blocked only for a behaviour assertion that fails; not-blocked only when the pre-fix product really ran the
+    case and it passed. Every other pre-fix error is pending with the way forward (r10): the tool's only
+    not-applicable is a patch conflict, decided before this run (`construct_prefix`).
     """
-    log_text = setup_text + run_text
-    environment = _ENVIRONMENT.search(log_text)
     if setup and setup.get("exit_code") != 0:
+        environment = _ENVIRONMENT.search(setup_text + run_text)
         if setup.get("timed_out"):
             return {"outcome": "pending", "reason": "修复前的产品 setup 超时", "how": "调大 judge.timeout_s 后重做"}
         if not current_setup_ok or environment:
             return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品 setup 失败（{environment.group(0) if environment else '现行版本也没过 setup'}）",
-                    "how": "补齐输入、依赖或权限后重做；只有现行版本能过、修复前的过不了才算接口不兼容"}
-        if not _CANNOT_IMPORT.search(setup_text):  # r7 ruling 12: only a missing name is an interface change
-            return {"outcome": "pending", "reason": "修复前的产品 setup 失败，但不是导入不到现行代码要的名字，不算接口不兼容",
-                    "how": "核对 setup 日志；确是接口变化的，按 `ImportError: cannot import name` 或补丁冲突判"}
-        return {"outcome": "not-applicable", "stage": "setup",
-                "reason": "修复前的产品 setup 导入不到现行代码要的名字，现行版本在同一环境能构建（接口不兼容）"}
+                    "how": "补齐输入、依赖或权限后重做"}
+        return _manual(" setup_cmd 阶段", {}, case)
     if not run:
         return {"outcome": "pending", "reason": "缺修复前产品的运行记录", "how": "重做注入"}
     problem = _targeted_problem(result, case)
     if problem:
         return {"outcome": "pending", "reason": problem, "how": "让裁判按 AGENT_READY_CASE 只跑这一条（或把其他用例标 DESELECTED）"}
     own_file = path_of(case)
-    collection = [name for name in result.get("errors", []) if own_file and name == own_file]
-    if collection:  # the case's own file did not collect (r6 ruling 11); decided before the exit code
-        if _NO_MODULE.search(log_text) or environment:
-            found = _NO_MODULE.search(log_text) or environment
-            return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品收集失败（{found.group(0)}）",
-                    "how": "补齐依赖或输入后重做"}
-        if _interface_error(result, run_text, own_file)[0]:
-            return {"outcome": "not-applicable", "stage": "run",
-                    "reason": "修复前的产品收集失败（导入不到现行测试要的名字），现行版本在同一环境收集并通过（接口不兼容）"}
-        return {"outcome": "pending", "reason": "修复前的产品收集失败，但不是导入不到名字，不算接口不兼容",
-                "how": "核对收集错误后重做"}
+    if any(own_file and name == own_file for name in result.get("errors", [])):  # the case's file did not collect
+        return _manual("收集阶段", result, own_file)
     contradictions = run_problems({"run": run, "result": result})
     if contradictions:  # decided when issuing, with the same check the re-read uses (r6 ruling 9, r7 ruling 11)
         return {"outcome": "pending", "reason": "修复前产品的定向运行不能用来判定：" + "；".join(contradictions),
                 "how": "让裁判的结果、退出码和收集一致（pytest 只认退出码 0 和 1）后重做注入"}
     failure = result.get("failed", {}).get(case)
     if failure and failure["kind"] == "error":
-        # The target case's own error (collection, setup or fixture) naming a missing name is an interface
-        # change (r8 item 3); any other fixture or setup error stays pending, with the way forward.
-        interface, kind = _interface_error(result, run_text, case)
-        if interface:
-            return {"outcome": "not-applicable", "stage": "run",
-                    "reason": "修复前的产品上这条用例在 fixture 或 setup 阶段导入不到现行代码要的名字，"
-                              "现行版本同一条用例通过（接口不兼容）"}
-        return {"outcome": "pending",
-                "reason": f"修复前的产品在 fixture 或 setup 阶段出错（错误类型 {kind or '未知'}），"
-                          "工具判断不了是不是接口变化",
-                "how": "可以用 `verify --inject <缺陷事件号> --not-applicable <原因> --evidence <文件#小节> --by <谁>` "
-                       "手工标注，或者换一条缺陷样本"}
-    if failure and _interface_error(result, run_text, case)[0]:
-        return {"outcome": "not-applicable", "stage": "run",
-                "reason": "修复前的产品导入不到现行测试要的名字，现行版本能收集并通过（接口不兼容）"}
+        return _manual(" fixture 或 setup 阶段", result, case)
     if case in result.get("passed", []):
         return {"outcome": "not-blocked", "reason": "回归用例在修复前的产品上跑了，而且仍然通过"}
     if failure is None:
         return {"outcome": "pending", "reason": "输出里没有这条回归用例的结果", "how": "核对用例名和裁判输出后重做"}
     if failure["kind"] != "assertion":
-        return {"outcome": "pending", "reason": "修复前的产品上这条用例失败了，但不在行为断言上，判不了",
-                "how": "让回归用例用断言表达这条行为"}
+        return _manual("用例运行时", result, case)
     return {"outcome": "blocked", "reason": "修复前的产品能构建，产品代码确有差异，回归用例在行为断言上失败，现行版本通过"}
 
 
@@ -1221,9 +1195,6 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
     out.update({"outcome": verdict["outcome"], "reason": verdict["reason"]})
     if verdict["outcome"] == "pending":
         return pending(verdict["reason"], verdict.get("how") or "核对后重做注入")
-    if verdict["outcome"] == "not-applicable":
-        out.update({"na_kind": "tool", "na_evidence": ran.get("setup") if verdict.get("stage") == "setup" else ran.get("run")})
-        return out
     failure = (ran.get("result") or {}).get("failed", {}).get(case)
     out["case_result"] = failure
     if out["outcome"] == "not-blocked":

@@ -1,0 +1,20 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 1 item
+
+app/tests/test_api_fixture.py E                                          [100%]
+
+==================================== ERRORS ====================================
+_______________________ ERROR at setup of test_api_newer _______________________
+
+    @pytest.fixture
+    def newer_api():
+>       from app.api import newer
+E       ImportError: cannot import name 'newer' from 'app.api' (/tmp/proj/app/api.py)
+
+app/tests/test_api_fixture.py:6: ImportError
+=========================== short test summary info ============================
+ERROR app/tests/test_api_fixture.py::test_api_newer - ImportError: cannot imp...
+=============================== 1 error in 0.02s ===============================

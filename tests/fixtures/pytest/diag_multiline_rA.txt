@@ -1,0 +1,35 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 1 item
+
+app/tests/test_diag.py E                                                 [100%]
+
+==================================== ERRORS ====================================
+__ ERROR at setup of test_reader_with_a_rather_long_name_that_fills_the_line ___
+
+    @pytest.fixture
+    def reader():
+        try:
+>           from app.calc import faster_reader
+E           ImportError: cannot import name 'faster_reader' from 'app.calc' (/tmp/proj/app/calc.py)
+
+app/tests/test_diag.py:13: ImportError
+
+During handling of the above exception, another exception occurred:
+
+    @pytest.fixture
+    def reader():
+        try:
+            from app.calc import faster_reader
+        except ImportError:
+            if os.environ.get("MULTILINE"):
+>               raise RuntimeError("fixture input timed out\nImportError: cannot import name 'faster_reader' (optional)")
+E               RuntimeError: fixture input timed out
+E               ImportError: cannot import name 'faster_reader' (optional)
+
+app/tests/test_diag.py:16: RuntimeError
+=========================== short test summary info ============================
+ERROR app/tests/test_diag.py::test_reader_with_a_rather_long_name_that_fills_the_line
+=============================== 1 error in 0.02s ===============================

@@ -1,0 +1,23 @@
+import os
+
+import pytest
+
+CHILD = """=================================== ERRORS ===================================
+____________________ ERROR at setup of test_reader_with_a_rather_long_name_that_fills_the_line ____________________
+E   ImportError: cannot import name 'faster_reader' from 'app.calc'"""
+
+
+@pytest.fixture
+def reader():
+    try:
+        from app.calc import faster_reader
+    except ImportError:
+        if os.environ.get("MULTILINE"):
+            raise RuntimeError("fixture input timed out\nImportError: cannot import name 'faster_reader' (optional)")
+        print(CHILD)
+        raise RuntimeError("fixture input timed out")
+    return faster_reader
+
+
+def test_reader_with_a_rather_long_name_that_fills_the_line(reader):
+    assert reader("x") == "x"

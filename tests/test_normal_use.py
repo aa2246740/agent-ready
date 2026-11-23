@@ -1,5 +1,5 @@
 """Normal use, kept for every round: the ten scenarios of the r6 closing review's "正常用法" table (01-10) and
-the five the r7 check review added (11-15).
+the five the r7 check review added (11-15), and 16: an interface change marked not-applicable by hand (r10).
 
 Each walks a task the way appendix B / C and the align skill describe (align, start, deliver, verify,
 audit, status) and checks the states a correct tool reports. Scenario 9 is the one where a non-ISO time
@@ -10,13 +10,29 @@ import json
 import shutil
 from pathlib import Path
 
-from support import PY, base_profile, judge
+from support import CALC_BUGGY, CALC_FIXED, PY, base_profile, judge
 from test_status import ADD_NEG, StatusTestCase
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pytest"
 HEADER = "| # | 条目 | 组件 | 判法 |"
 AUTH = "# 授权\n\n## 推送授权\n\n- 动作：推送\n- 对象：origin/main\n- 范围：本任务的提交\n- 失效：{expires}\n"
 CALC = "app/tests/test_calc.py::test_calc"
+REPLAY16 = '''import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+root = os.path.join(here, "..", "..")
+api = open(os.path.join(root, "app", "api.py"), encoding="utf-8").read()
+calc = open(os.path.join(root, "app", "calc.py"), encoding="utf-8").read()
+if "def newer" not in api:
+    name, rc = "api_fixture_import_rA", 1
+elif "a - b" in calc:
+    name, rc = "negative_fail_rA", 1
+else:
+    name, rc = "combo_pass_rA", 0
+sys.stdout.write(open(os.path.join(here, "replay", name + ".txt"), encoding="utf-8").read())
+sys.exit(rc)
+'''
 
 
 def alignment(task, rows, lines, *, header=HEADER, approved="2026-11-20T09:00:00Z", source=None, risk="reversible",
@@ -252,3 +268,49 @@ class NormalUseTest(StatusTestCase):
                 self.assertEqual(sorted(result["passed"]), [case, case.replace("[1]", "[2]")])
                 self.assertEqual(result["skipped_count"], 1)
                 self.assertLevels({"Q3": "在用"})
+
+    def test_normal_16_interface_change_marked_not_applicable_by_hand(self):
+        # The interface really changed: the tool leaves it pending with the way forward, the owner marks it
+        # by hand (evidence and by), the sample moves on, and the other sample being blocked proves Q4.
+        replay = self.root / "app/tests/replay"
+        replay.mkdir(parents=True)
+        for name in ("api_fixture_import_rA", "negative_fail_rA", "combo_pass_rA"):
+            shutil.copyfile(FIXTURES / f"{name}.txt", replay / f"{name}.txt")
+        self.write("app/tests/replay.py", REPLAY16)
+        self.write("app/tests/test_calc.py", (FIXTURES / "source_test_calc.py.txt").read_text(encoding="utf-8"))
+        self.write("app/tests/test_api_fixture.py",
+                   (FIXTURES / "source_test_api_fixture.py.txt").read_text(encoding="utf-8"))
+        data = base_profile()
+        data["components"][0]["judge"] = judge(cmd=f"{PY} app/tests/replay.py")
+        self.write_profile(data)
+        self.write("app/calc.py", CALC_BUGGY)
+        self.write("app/api.py", "def old_name(x):\n    return x + 1\n")
+        self.commit("before both fixes")
+        self.write("app/calc.py", CALC_FIXED)
+        fix_old = self.commit("fix negative addition")
+        self.write("app/api.py", "def newer(x):\n    return x + 1\n")
+        fix_new = self.commit("new interface")
+        self.record("align", "--task", "T1", "--components", "app", "--difficulty", "standard", "--risk", "reversible",
+                    "--owner-minutes", "5", "--outcome", "started", "--at", "2026-11-20T10:00:00Z")
+        self.record("start", "--task", "T1", "--alignment-ref", "records/T1.md", "--base-ref", "HEAD",
+                    "--at", "2026-11-20T10:05:00Z")
+        older = self.record_json("defect", "--task", "T1", "--path", "负数加法", "--from", "review", "--q", "Q4",
+                                 "--fix", f"commit:{fix_old}", "--regression", "app/tests/test_calc.py::test_negative",
+                                 "--at", "2026-11-20T11:00:00Z")
+        newer = self.record_json("defect", "--task", "T1", "--path", "新接口", "--from", "review", "--q", "Q4",
+                                 "--fix", f"commit:{fix_new}", "--regression", "app/tests/test_api_fixture.py::test_api_newer",
+                                 "--at", "2026-11-20T12:00:00Z")
+        self.verify(expect=0)
+
+        def inject(defect, *extra):
+            _, out, _ = self.cli("verify", "--inject", defect["id"], "--copy-root", str(self.copies), "--json", *extra)
+            return json.loads(out)
+        receipt = inject(newer)
+        self.assertEqual(receipt["outcome"], "pending", receipt.get("reason"))
+        self.assertIn("--not-applicable", " ".join(p["how"] for p in receipt["pending"]))
+        notes = self.base / "interface.md"
+        notes.write_text("# 依据\n\n## 接口\n\n`app.api.newer` 是这次新加的接口，修复前的产品里没有。\n", encoding="utf-8")
+        marked = inject(newer, "--not-applicable", "接口签名变了", "--evidence", f"{notes}#接口", "--by", "主人")
+        self.assertEqual((marked["outcome"], marked["na_kind"]), ("not-applicable", "manual"))
+        self.assertEqual(inject(older)["outcome"], "blocked")
+        self.assertLevels({"Q4": "被证实"})

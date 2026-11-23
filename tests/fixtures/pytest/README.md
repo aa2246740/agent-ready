@@ -108,3 +108,27 @@ when `PLAIN_EXCEPTION=1`), each run on `app/tests/test_reader.py::test_reader`:
 And `newer_fixture_import_v.txt`: `source_test_newer.py.txt` without `newer`,
 run with `-v` (exit 1). Paths were replaced by `/tmp/proj` and the
 interpreter path was removed from the `-v` platform line, nothing else.
+
+Added in impl r10, with `COLUMNS=80`. From `source_test_diag.py.txt` (saved as
+`app/tests/test_diag.py`; the long test name pushes the error type out of the
+summary line; its fixture prints a child pytest error block, or with
+`MULTILINE=1` raises a `RuntimeError` whose second message line mentions an
+ImportError), each run on `app/tests/test_diag.py::test_reader_with_a_rather_long_name_that_fills_the_line`:
+
+| file | `app/calc.py` | options | exit |
+| --- | --- | --- | --- |
+| `diag_pass_rA.txt` | defines `faster_reader` | `-rA` | 0 |
+| `diag_child_rA.txt` | without it | `-rA` | 1 |
+| `diag_child_v.txt` | without it | `-v` | 1 |
+| `diag_multiline_rA.txt` | without it, `MULTILINE=1` | `-rA` | 1 |
+
+From `source_test_api_fixture.py.txt` (`app/tests/test_api_fixture.py`) and
+`source_test_calc.py.txt` with the fixed `add`:
+
+| file | `app/api.py` | options | exit |
+| --- | --- | --- | --- |
+| `combo_pass_rA.txt` | defines `newer` | `-rA app/tests/test_calc.py::test_negative app/tests/test_api_fixture.py::test_api_newer` | 0 |
+| `api_fixture_import_rA.txt` | only `old_name` | `-rA app/tests/test_api_fixture.py::test_api_newer` | 1 |
+
+Paths were replaced by `/tmp/proj` and the interpreter path was removed from
+the `-v` platform line, nothing else.
