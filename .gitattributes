@@ -1,0 +1,2 @@
+# Raw pytest output is kept byte for byte, trailing spaces included (they are real output).
+tests/fixtures/pytest/*.txt -whitespace

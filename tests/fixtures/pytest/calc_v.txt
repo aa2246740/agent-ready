@@ -1,0 +1,11 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collecting ... collected 3 items
+
+app/tests/test_calc.py::test_negative PASSED                             [ 33%]
+app/tests/test_calc.py::test_calc[left|right] PASSED                     [ 66%]
+app/tests/test_calc.py::test_calc[2-3] PASSED                            [100%]
+
+============================== 3 passed in 0.01s ===============================

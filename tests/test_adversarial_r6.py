@@ -69,7 +69,7 @@ class R6Case(StatusTestCase):
                     "reversible", "--owner-minutes", "5", "--outcome", "started", "--at", f"{day}T10:00:00Z")
         self.record("start", "--task", task, "--alignment-ref", f"records/{task}.md", "--base-ref", "HEAD",
                     "--at", f"{day}T10:05:00Z")
-        self.record("deliver", "--task", task, "--delivery-note-ref", f"records/{task}.md#交付", "--head-ref", "HEAD",
+        self.record("deliver", "--task", task, "--delivery-note-ref", f"records/{task}.md#交付：{task}", "--head-ref", "HEAD",
                     "--at", f"{day}T11:00:00Z")
 
     def q(self, key):
@@ -233,10 +233,9 @@ class R6AcceptanceTest(R6Case):
                               rows=[f"| 1 | add | app | machine: `{ADD_NEG}` |"], lines=[f"machine: add ok `{ADD_NEG}`"])
         self.verify(expect=0)
         self.assertEqual(self.q("Q3")["level"], "在用", self.q("Q3")["notes"])
-        doc = self.root / "records/E1.md"
-        doc.write_text(doc.read_text(encoding="utf-8").replace(f"| 1 | add | app | machine: `{ADD_NEG}` |",
-                                                               f"| 1 | add | app | machine: `{ADD_BASIC}` |"),
-                       encoding="utf-8")
+        # Since r7 ruling 9 a table changed after approval is not read; approve one with a missing case instead.
+        self.doc_task(task="E2", header=headers[1], day="2026-11-22", approved="2026-11-22T09:00:00Z",
+                      rows=[f"| 1 | add | app | machine: `{ADD_BASIC}` |"], lines=[f"machine: add ok `{ADD_NEG}`"])
         self.assertIn(ADD_BASIC, self.notes("Q3"))
 
     def test_adv_r6_ruling5_new_delivery_line_words(self):

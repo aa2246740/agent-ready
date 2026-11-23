@@ -5,7 +5,7 @@ import unittest
 
 from support import ROOT
 
-from agent_ready.docs import approvals, delivery_item_one, judge_lines
+from agent_ready.docs import approvals, item_one, judge_lines
 from agent_ready.ledger import CAUSES, EVENT_TYPES
 
 SKILL = ROOT / "skills" / "agent-ready-align" / "SKILL.md"
@@ -48,7 +48,7 @@ class AlignSkillTest(unittest.TestCase):
 
     def test_cross_component_example_parses(self):
         example = next(b for b in fenced_blocks(self.skill) if "[engine]" in b)
-        lines = delivery_item_one("# 交付：T1\n" + example + "2. 无\n")
+        lines = item_one((example + "2. 无\n").splitlines())  # the reader status uses (r7 ruling 10)
         entries = judge_lines(lines, ["engine", "host-tools"])  # the parser status uses (r6 ruling 15)
         machine = {(e["component"], n) for e in entries if e["kind"] == "machine" for n in e["names"]}
         self.assertEqual(machine, {("engine", "tests/test_menu.py::test_save"),

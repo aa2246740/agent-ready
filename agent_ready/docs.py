@@ -31,7 +31,6 @@ _HEADING = re.compile(r"^#{1,6}\s")
 _ITEM = re.compile(r"^\s*(\d+)\s*[.、)）]")
 _MARKER = re.compile(r"^\s*(?:\d+\s*[.、)）]|[-*+])\s*")
 _LABEL = re.compile(r"^\[([A-Za-z0-9][A-Za-z0-9._-]*)\]")
-_FENCE = re.compile(r"^\s*(```|~~~)")
 _MARKDOWN = (".md", ".markdown")
 APPROVE = ("同意", "批准", "approved")
 REJECT = ("拒绝", "不同意", "不批准", "rejected")
@@ -60,23 +59,94 @@ def _same_anchor(a: str, b: str) -> bool:
     return fold(a) == fold(b)
 
 
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
+_QUOTE = re.compile(r"^ {0,3}>")
+_LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
+_BLOCK_START = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|>|[-*+][ \t]|\d{1,9}[.)][ \t]|\|)")
+
+
+def block_flags(lines: List[str]) -> List[bool]:
+    """One Markdown block recognizer (r7 ruling 4): True for a line that is ordinary text, False for a line
+    in a fenced code block (fences included), an indented code block, or a block quote (lazy continuation
+    lines included). List-item continuation lines indented by 4 spaces are not code."""
+    flags: List[bool] = []
+    fence = None
+    quote = indented = in_list = False
+    previous_blank = True
+    for line in lines:
+        blank = not line.strip()
+        if fence is not None:
+            closing = _FENCE_CLOSE.match(line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= len(fence):
+                fence = None
+            flags.append(False)
+            previous_blank = False
+            continue
+        opening = _FENCE_OPEN.match(line)
+        if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
+            fence = opening.group(1)
+            quote = indented = False
+            flags.append(False)
+            previous_blank = False
+            continue
+        if _QUOTE.match(line) or (quote and not blank and not _BLOCK_START.match(line)):
+            quote = True
+            flags.append(False)
+            previous_blank = False
+            continue
+        quote = False
+        if blank:
+            flags.append(True)
+            previous_blank = True
+            continue
+        if line.startswith(("    ", "\t")) and (indented or (previous_blank and not in_list)):
+            indented = True
+            flags.append(False)
+            previous_blank = False
+            continue
+        indented = False
+        if _LIST_ITEM.match(line):
+            in_list = True
+        elif _HEADING.match(line.lstrip(" ")) or (previous_blank and not line.startswith(" ")):
+            in_list = False
+        flags.append(True)
+        previous_blank = False
+    return flags
+
+
+def plain_text(text: str) -> str:
+    """`text` with code-block and quote lines blanked, so fields are read from real text only."""
+    lines = text.splitlines()
+    return "\n".join(line if plain else "" for line, plain in zip(lines, block_flags(lines)))
+
+
+def _headings(lines: List[str]) -> List[Tuple[int, int, str]]:
+    """(index, level, text) of ATX headings outside code blocks and quotes."""
+    found = []
+    for index, (line, plain) in enumerate(zip(lines, block_flags(lines))):
+        if plain and _HEADING.match(line):
+            found.append((index, len(line) - len(line.lstrip("#")), _heading_text(line)))
+    return found
+
+
+def _section_body(lines: List[str], headings, index: int, level: int) -> str:
+    end = next((i for i, lvl, _ in headings if i > index and lvl <= level), len(lines))
+    return "\n".join(lines[index + 1:end])
+
+
 def section_text(content: str, path_part: str, anchor: str) -> Optional[str]:
-    """Body of the Markdown section whose heading equals `anchor` exactly; for other files the
-    lines containing it. None when the section is not there."""
+    """Body of the Markdown section whose heading equals `anchor` exactly (to the next heading of the same
+    or a higher level; headings in code blocks and quotes do not count); for other files the lines
+    containing it. None when the section is not there."""
     lines = content.splitlines()
     if not anchor:
         return content
     if path_part.lower().endswith(_MARKDOWN):
-        for index, line in enumerate(lines):
-            if _HEADING.match(line) and _same_anchor(_heading_text(line), anchor):
-                level = len(line) - len(line.lstrip("#"))
-                body = []
-                for following in lines[index + 1:]:
-                    stripped = following.lstrip()
-                    if _HEADING.match(stripped) and len(stripped) - len(stripped.lstrip("#")) <= level:
-                        break
-                    body.append(following)
-                return "\n".join(body)
+        headings = _headings(lines)
+        for index, level, text in headings:
+            if _same_anchor(text, anchor):
+                return _section_body(lines, headings, index, level)
         return None
     hits = [line for line in lines if anchor in line]
     return "\n".join(hits) if hits else None
@@ -108,14 +178,10 @@ def pointer_exists(root: Path, pointer: str) -> bool:
 
 
 def plain_lines(content: str) -> Iterator[Tuple[int, str, bool]]:
-    """(index, line, plain): `plain` is False inside fenced code blocks, on fence lines and on quote lines."""
-    fenced = False
-    for index, line in enumerate(content.splitlines()):
-        if _FENCE.match(line):
-            fenced = not fenced
-            yield index, line, False
-            continue
-        yield index, line, not fenced and not line.lstrip().startswith(">")
+    """(index, line, plain) with `plain` from the one block recognizer (`block_flags`)."""
+    lines = content.splitlines()
+    for index, (line, plain) in enumerate(zip(lines, block_flags(lines))):
+        yield index, line, plain
 
 
 def separator_index(content: str) -> Optional[int]:
@@ -146,21 +212,40 @@ def decision_value(value: str) -> Optional[str]:
     return None
 
 
-_APPROVAL_LINE = re.compile(r"^(主人批准|补充批准)[:：][ \t]*(.*?)[ \t]*[（(][ \t]*([^，,（）()]*?)[ \t]*[，,][ \t]*"
-                            r"([^（）()]*?)[ \t]*[）)]$")
+_APPROVAL_KIND = re.compile(r"^(主人批准|补充批准)[:：]")
+
+
+def _outer_group(text: str) -> Optional[Tuple[str, str]]:
+    """(before, inside) for `before（inside）` where the outermost parentheses close at the very end."""
+    start = next((i for i, ch in enumerate(text) if ch in "（("), None)
+    if start is None or not text.endswith(("）", ")")):
+        return None
+    depth = 0
+    for index in range(start, len(text)):
+        if text[index] in "（(":
+            depth += 1
+        elif text[index] in "）)":
+            depth -= 1
+            if depth == 0 and index != len(text) - 1:
+                return None  # the outer group closed early: not one `（…）` at the end
+            if depth < 0:
+                return None
+    return (text[:start], text[start + 1:-1]) if depth == 0 else None
 
 
 def _approval_entry(line: str) -> dict:
+    """`主人批准：<决定>（<时间>，<出处>）`, split by structure (r7 ruling 6): the outermost parentheses, and
+    the last `，` or `,` between time and source, so the source may carry parentheses."""
     stripped = line.strip()
-    match = _APPROVAL_LINE.match(stripped)
-    entry = {"line": stripped, "kind": stripped[:4], "decision": None, "decision_text": "", "time": None,
-             "source": "", "problem": None}
-    if not match:
+    kind = _APPROVAL_KIND.match(stripped)
+    entry = {"line": stripped, "kind": stripped[:4], "decision": None, "time": None, "source": "", "problem": None}
+    group = _outer_group(stripped[kind.end():]) if kind else None
+    split = max(group[1].rfind("，"), group[1].rfind(",")) if group else -1
+    if group is None or split < 0:
         entry["problem"] = "格式不符（应为 `" + stripped[:4] + "：<决定>（<时间>，<出处>）`）"
         return entry
-    _, decision, when, source = match.groups()
-    entry.update({"decision": decision_value(decision), "decision_text": decision, "time": parse_time(when),
-                  "source": source.strip().strip("`")})
+    decision, when, source = group[0].strip(), group[1][:split].strip(), group[1][split + 1:].strip()
+    entry.update({"decision": decision_value(decision), "time": parse_time(when), "source": source.strip("`").strip()})
     if entry["decision"] is None:
         entry["problem"] = f"决定“{decision}”不是 同意、批准 或 approved"
     elif entry["decision"] == "reject":
@@ -224,17 +309,13 @@ def cites_any(content: str, root: Path, pointers: List[str]) -> Tuple[List[str],
     return ok, broken
 
 
-def delivery_item_one(content: str) -> Optional[List[str]]:
-    """Lines of item 1 in the last delivery note below the separator; None when there is none."""
-    lines = content.splitlines()
-    cut = separator_index(content)
-    starts = [i for i, line, plain in plain_lines(content) if plain and _DELIVERY.match(line)
-              and (cut is None or i > cut)]
-    if not starts:
-        return None
+def item_one(lines: List[str]) -> List[str]:
+    """Lines of item 1 in a delivery note's own lines (code blocks and quotes skipped)."""
     item: List[str] = []
     inside = False
-    for line in lines[starts[-1] + 1:]:
+    for line, plain in zip(lines, block_flags(lines)):
+        if not plain:
+            continue
         if _HEADING.match(line):
             break
         number = _ITEM.match(line)
@@ -248,6 +329,29 @@ def delivery_item_one(content: str) -> Optional[List[str]]:
         elif inside:
             item.append(line)
     return item
+
+
+def delivery_section(root: Path, pointer: str, task_id: str) -> Tuple[Optional[List[str]], Optional[str]]:
+    """(item-1 lines, problem) of the delivery note a deliver event points to (r7 ruling 10).
+
+    The anchor must equal exactly one heading, and that heading must name the task (`# 交付：<任务号>`).
+    The deliver event's bindings and `status` both read through here.
+    """
+    path_part, anchor = split_pointer((pointer or "").strip().strip("`"))
+    content = read_pointer(root, pointer or "")
+    if content is None:
+        return None, f"交付指针回读不到：{pointer}"
+    if not anchor:
+        return None, f"交付指针没写小节：{pointer}（写成 `文件#交付：{task_id}`）"
+    lines = content.splitlines()
+    headings = _headings(lines)
+    found = [(i, level, text) for i, level, text in headings if _same_anchor(text, anchor)]
+    if len(found) != 1:
+        return None, (f"交付指针 {pointer} 的小节{'找不到' if not found else '不止一个'}（锚点要和一个标题一字不差）")
+    index, level, text = found[0]
+    if not re.search(r"(?<![\w.-])" + re.escape(task_id) + r"(?![\w.-])", text):
+        return None, f"交付指针 {pointer} 指向的小节标题里没有任务号 {task_id}"
+    return item_one(_section_body(lines, headings, index, level).splitlines()), None
 
 
 def item_is_empty(lines: List[str]) -> bool:
@@ -267,7 +371,11 @@ _JUDGE = (("machine", re.compile(r"^(?:机器判|机器|machine)[ \t]*[:：][ \t
 
 
 def _cells(text: str) -> List[str]:
-    return [cell.strip() for cell in text.strip().strip("|").split("|")]
+    """Cells of a table row; `\\|` is not a separator and becomes `|` in the cell (r7 ruling 7)."""
+    body = text.strip()
+    body = body[1:] if body.startswith("|") else body
+    body = body[:-1] if body.endswith("|") and not body.endswith("\\|") else body
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", body)]
 
 
 def _header_cell(cell: str, names: Tuple[str, ...]) -> bool:
@@ -421,27 +529,33 @@ _DECISION_FIELD = re.compile(r"(?:决定|decision)[ \t]*[:：][ \t]*([^，,；;�
 
 
 def approval_record(root: Path, source: str, task_id: str, when) -> Tuple[Optional[str], Optional[str]]:
-    """(record line, problem): the source section must hold one line naming the task, the approval time (to
-    the minute) and `决定：<值>` with an approving value (r6 ruling 2). That line is what gets bound."""
+    """(record line, problem): in the source section's real text (not code or quotes), exactly one line names
+    the task and the approval time (to the minute), with exactly one `决定：<值>` field whose value approves
+    (r6 ruling 2, r7 ruling 5). That line is what gets bound."""
     source = source.strip().strip("`")
     if not source_readable(root, source):
         return None, f"批准出处回读不到：{source or '（空）'}"
-    text = pointer_section(root, source) or ""
+    if when is None:
+        return None, f"批准出处 {source} 里没有任务号和批准时间"
+    text = plain_text(pointer_section(root, source) or "")
     token = re.compile(r"(?<![\w.-])" + re.escape(task_id) + r"(?![\w.-])")
-    for line in text.splitlines():
-        if not token.search(line) or when is None:
-            continue
-        if not any(t.replace(second=0, microsecond=0) == when.replace(second=0, microsecond=0) for t in find_times(line)):
-            continue
-        field = _DECISION_FIELD.search(line)
-        if not field:
-            return line.strip(), f"批准出处 {source} 那一行没写 `决定：<同意/批准/approved>`"
-        verdict = decision_value(field.group(1))
-        if verdict != "approve":
-            return line.strip(), f"批准出处 {source} 那一行的决定是“{field.group(1).strip()}”，不是 同意、批准 或 approved"
-        return line.strip(), None
-    return None, (f"批准出处 {source} 里没有一行同时写着任务号 {task_id} 和批准时间 {when:%Y-%m-%dT%H:%MZ}" if when
-                  else f"批准出处 {source} 里没有任务号和批准时间")
+    minute = when.replace(second=0, microsecond=0)
+    lines = [line.strip() for line in text.splitlines() if token.search(line)
+             and any(t.replace(second=0, microsecond=0) == minute for t in find_times(line))]
+    if not lines:
+        return None, f"批准出处 {source} 里没有一行同时写着任务号 {task_id} 和批准时间 {when:%Y-%m-%dT%H:%MZ}"
+    if len(lines) > 1:
+        return None, f"批准出处 {source} 里匹配到多行同一任务、同一时间的批准记录（要恰好一行），待核"
+    line = lines[0]
+    fields = list(_DECISION_FIELD.finditer(line))
+    if not fields:
+        return line, f"批准出处 {source} 那一行没写 `决定：<同意/批准/approved>`"
+    if len(fields) > 1:
+        return line, f"批准出处 {source} 那一行有多个决定字段（只能有一个 `决定：` 或 `decision:`），待核"
+    verdict = decision_value(fields[0].group(1))
+    if verdict != "approve":
+        return line, f"批准出处 {source} 那一行的决定是“{fields[0].group(1).strip()}”，不是 同意、批准 或 approved"
+    return line, None
 
 
 def same_pointer(a: str, b: str) -> bool:

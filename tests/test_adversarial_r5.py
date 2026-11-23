@@ -178,7 +178,9 @@ class R5DeliveryJudgeTest(StatusTestCase):
     def setUp(self):
         super().setUp()
         self.write_profile(commit=True)
-        self.task("T1", components="app,tools", risk="costly", audit=False)
+        # Since r7 ruling 9 the table comes from the approved body: start binds this record (the delivery lines
+        # below the approval line are filled in later and do not change that body).
+        self.task("T1", components="app,tools", risk="costly", audit=False, doc=self.DOC.format(case=ADD_NEG, lines=""))
         self.verify(expect=0)
 
     def deliver(self, *lines):

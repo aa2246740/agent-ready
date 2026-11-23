@@ -1,0 +1,7 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 1 item / 1 deselected / 0 selected
+
+============================ 1 deselected in 0.01s =============================

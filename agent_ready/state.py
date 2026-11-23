@@ -23,11 +23,15 @@ from .errors import AgentReadyError
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc).replace(microsecond=0)
+    """Now in UTC, to the microsecond (r7 ruling 3)."""
+    return datetime.now(timezone.utc)
 
 
 def format_time(value: datetime) -> str:
-    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """UTC ISO 8601; fractional seconds are kept (6 digits) when there are any (r7 ruling 3)."""
+    value = value.astimezone(timezone.utc)
+    fraction = f".{value.microsecond:06d}" if value.microsecond else ""
+    return value.strftime("%Y-%m-%dT%H:%M:%S") + fraction + "Z"
 
 
 _DATETIME = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?"

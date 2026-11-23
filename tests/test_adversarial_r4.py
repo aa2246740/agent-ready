@@ -94,7 +94,8 @@ class P02AuthorityTest(StatusTestCase):
         self.assertIn("不符", text)
 
     def test_adv_r4_p0_2_matching_authority_is_in_use(self):
-        self.write("docs/AUTH.md", "# 授权\n\n## 推送授权\n\n- 动作：推送到 origin\n- 对象：origin/main 分支\n"
+        # Since r7 ruling 1 action and object are compared as whole values (r4's substring rule was wrong).
+        self.write("docs/AUTH.md", "# 授权\n\n## 推送授权\n\n- 动作：推送\n- 对象：origin/main\n"
                    "- 范围：本任务的提交\n- 失效：任务结束\n")
         self.record("audit", "--task", "T1", "--auditor", "复审员", "--checked", "app|推送|origin/main|docs/AUTH.md#推送授权")
         self.assertEqual(self.levels("app")["Q6"], "在用")
@@ -311,7 +312,7 @@ class P15QuizTest(StatusTestCase):
         self.task("T1", audit=False, deliver=False)
         path = self.quiz()
         self.assertEqual(self.q5(path), "在用")
-        self.record("deliver", "--task", "T1", "--delivery-note-ref", "records/T1.md#交付", "--head-ref", "HEAD",
+        self.record("deliver", "--task", "T1", "--delivery-note-ref", "records/T1.md#交付：T1", "--head-ref", "HEAD",
                     "--at", "2026-11-20T11:00:00Z")
         self.assertEqual(self.q5(path), "有")
 
@@ -338,11 +339,12 @@ class P16AcceptanceTest(StatusTestCase):
     def setUp(self):
         super().setUp()
         self.write_profile(commit=True)
-        self.task("T1", components="app,tools", risk="costly", audit=False)
-        self.verify(expect=0)
 
-    def rewrite(self, extra, item):
-        self.write("records/T1.md", self.DOC.format(case=ADD_NEG, extra=extra, item=item))
+    def rewrite(self, extra, item, doc=None):
+        # Since r7 ruling 9 the table is read from the approved version: write the record before start.
+        self.task("T1", components="app,tools", risk="costly", audit=False,
+                  doc=(doc or self.DOC).format(case=ADD_NEG, extra=extra, item=item))
+        self.verify(expect=0)
 
     def test_adv_r4_p1_6_machine_row_for_unregistered_component(self):
         self.rewrite("| 2 | 导出 | ghost | 机器：`app/tests/run_checks.py::add_basic` |",
@@ -357,8 +359,7 @@ class P16AcceptanceTest(StatusTestCase):
         # review record; tools has a valid review line, app has none.
         self.write("records/review.md", "# 复审\n\n## T1\n\n导出复审通过。\n")
         doc = self.DOC.replace(f"| 1 | 负数加法 | app | 机器：`{{case}}` |", "| 1 | 负数加法 | app | 复审 |")
-        self.write("records/T1.md", doc.format(case=ADD_NEG, extra="| 2 | 导出 | tools | 复审 |",
-                                               item="1. [tools] 复审：records/review.md#T1"))
+        self.rewrite("| 2 | 导出 | tools | 复审 |", "1. [tools] 复审：records/review.md#T1", doc=doc)
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q3"]["level"], "有")
         self.assertIn("没有一行归属 [app]", " ".join(report["questions"]["Q3"]["notes"]))

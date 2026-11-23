@@ -1,0 +1,22 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 1 item
+
+app/tests/test_calc.py E                                                 [100%]
+
+==================================== ERRORS ====================================
+_______________________ ERROR at setup of test_negative ________________________
+
+    @pytest.fixture
+    def seed():
+        import os
+        if os.environ.get("BROKEN_SEED"):
+>           raise RuntimeError("broken seed")
+E           RuntimeError: broken seed
+
+app/tests/test_calc.py:10: RuntimeError
+=========================== short test summary info ============================
+ERROR app/tests/test_calc.py::test_negative - RuntimeError: broken seed
+=============================== 1 error in 0.02s ===============================

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 from datetime import timedelta
 from pathlib import Path
@@ -359,11 +358,13 @@ def approval_bindings(root: Path, alignment_ref: str, task_id: str, supplement: 
     return bound
 
 
-def review_bindings(root: Path, delivery_note_ref: str) -> Dict[str, str]:
-    """Review-record sources named in delivery item 1, each bound to its section's text (r6 ruling 6)."""
-    from .docs import delivery_item_one, judge_lines, pointer_digest, read_pointer
-    content = read_pointer(root, delivery_note_ref)
-    item = delivery_item_one(content) if content is not None else None
+def review_bindings(root: Path, delivery_note_ref: str, task_id: str) -> Dict[str, str]:
+    """Review-record sources named in delivery item 1, each bound to its section's text (r6 ruling 6).
+
+    Read through `docs.delivery_section`, the same reader `status` uses (r7 ruling 10).
+    """
+    from .docs import delivery_section, judge_lines, pointer_digest
+    item, _ = delivery_section(root, delivery_note_ref, task_id)
     bound = {}
     for entry in judge_lines(item or [], ["_"]):
         if entry["kind"] == "review" and entry["source"]:
@@ -1006,7 +1007,7 @@ def build_event(root: Path, profile: Profile, events: List[dict], etype: str, fi
         else:
             fields["computed"] = None
         if fields.get("delivery_note_ref"):
-            reviews = review_bindings(root, fields["delivery_note_ref"])
+            reviews = review_bindings(root, fields["delivery_note_ref"], event["task"])
             if reviews:
                 fields["review_sha256"] = reviews
     elif etype in ("status", "audit"):

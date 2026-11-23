@@ -15,6 +15,7 @@ defect's regression case and decide whether it was stopped (§2.5.3).
 from __future__ import annotations
 
 import configparser
+import copy
 import functools
 import hashlib
 import json
@@ -51,7 +52,6 @@ _RERUN_PLUGIN = re.compile(r"-p\s*(rerunfailures|flaky|pytest_rerunfailures)\b")
 _TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "testing"}
 _TEST_FILE = re.compile(r"(^test_.*|.*_test\.\w+$|.*\.test\.\w+$|.*_spec\.\w+$|.*\.spec\.\w+$|^conftest\.py$)")
 _UNCERTAIN = re.compile(r"test|spec|fixture|mock|stub|fake", re.I)
-_INCOMPATIBLE = re.compile(r"\b(ImportError|ModuleNotFoundError|SyntaxError|IndentationError)\b")
 UNSAFE_REASON = "未确认副本安全"
 
 
@@ -370,7 +370,7 @@ def _run_in_copy(root: Path, copy: Copy, judge: dict, env: Dict[str, str], log_s
     record["run"] = {"exit_code": run.exit_code, "timed_out": run.timed_out, "elapsed_s": run.elapsed_s,
                      "log": str(run.log), "log_sha256": hashlib.sha256(output).hexdigest()}
     record["_text"] = output.decode("utf-8", "replace")
-    record["result"] = parse_output(record["_text"]).as_dict()
+    record["result"] = parsed_text(record["_text"], record["run"]["log_sha256"])
     return record
 
 
@@ -396,12 +396,12 @@ RESULT_KEYS = ("protocol", "passed", "failed", "errors", "skipped", "skipped_cou
                "collected", "final_counts", "problems", "names_missing", "not_in_code", "ambiguous")
 
 
-def structured_result(root: Path, commit: str, text: str) -> dict:
+def structured_result(root: Path, commit: str, text: str, digest: Optional[str] = None) -> dict:
     """Parse a raw judge log and drop path-bearing names missing from the candidate commit.
 
     The same function produces the stored result and re-derives it from the log at status time (P1-1).
     """
-    result = parse_output(text).as_dict()
+    result = parsed_text(text, digest)
     missing = _missing_cases(root, commit, result["passed"])
     result["not_in_code"] = missing
     if missing:
@@ -409,20 +409,18 @@ def structured_result(root: Path, commit: str, text: str) -> dict:
     return result
 
 
-_LOG_CACHE: Dict[tuple, bytes] = {}
+_LOG_CACHE: Dict[tuple, Tuple[bytes, str]] = {}
+_PARSE_CACHE: Dict[str, dict] = {}
 
 
 def clear_log_cache() -> None:
-    """Forget cached log bytes (each CLI command starts empty)."""
+    """Forget cached log bytes, hashes and parses (each CLI command starts empty)."""
     _LOG_CACHE.clear()
+    _PARSE_CACHE.clear()
 
 
-def _log_bytes(entry: Optional[dict]) -> Optional[bytes]:
-    """The log's bytes when it exists and matches its recorded hash (P3-1, r6 ruling 15).
-
-    One read per log per command: the bytes are cached by (path, device, inode, size, mtime), so the hash
-    check and every parse reuse the same read, and a changed or replaced file is read again.
-    """
+def _log_read(entry: Optional[dict]) -> Optional[Tuple[bytes, str]]:
+    """(bytes, sha256) of a log, read and hashed once per command; cached by (path, device, inode, size, mtime)."""
     if not isinstance(entry, dict) or not entry.get("log") or not entry.get("log_sha256"):
         return None
     path = Path(entry["log"])
@@ -433,14 +431,36 @@ def _log_bytes(entry: Optional[dict]) -> Optional[bytes]:
     if not stat.S_ISREG(info.st_mode):
         return None
     key = (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-    data = _LOG_CACHE.get(key)
-    if data is None:
+    cached = _LOG_CACHE.get(key)
+    if cached is None:
         try:
             data = path.read_bytes()
         except OSError:
             return None
-        _LOG_CACHE[key] = data
-    return data if hashlib.sha256(data).hexdigest() == entry["log_sha256"] else None
+        cached = _LOG_CACHE[key] = (data, hashlib.sha256(data).hexdigest())
+    return cached
+
+
+def _log_bytes(entry: Optional[dict]) -> Optional[bytes]:
+    """The log's bytes when it exists and matches its recorded hash (P3-1, r6 ruling 15)."""
+    read = _log_read(entry)
+    return read[0] if read is not None and read[1] == entry["log_sha256"] else None  # type: ignore[index]
+
+
+def parsed_text(text: str, digest: Optional[str] = None) -> dict:
+    """`parse_output(text).as_dict()`, parsed once per command per content (r7 ruling 13); callers get a copy."""
+    key = digest or hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+    if key not in _PARSE_CACHE:
+        _PARSE_CACHE[key] = parse_output(text).as_dict()
+    return copy.deepcopy(_PARSE_CACHE[key])
+
+
+def _log_result(entry: Optional[dict]) -> Optional[dict]:
+    """The parsed result of a log whose hash still matches; None when it does not."""
+    read = _log_read(entry)
+    if read is None or read[1] != entry["log_sha256"]:  # type: ignore[index]
+        return None
+    return parsed_text(read[0].decode("utf-8", "replace"), read[1])
 
 
 def _log_ok(entry: Optional[dict]) -> bool:
@@ -455,7 +475,7 @@ def raw_log_problems(root: Path, receipt: dict) -> List[str]:
     data = _log_bytes(run)
     if data is None:
         return ["原始运行日志不见了或哈希对不上"]
-    again = structured_result(root, receipt["commit"], data.decode("utf-8", "replace"))
+    again = structured_result(root, receipt["commit"], data.decode("utf-8", "replace"), run["log_sha256"])
     stored = receipt.get("result") or {}
     differing = [key for key in RESULT_KEYS if again.get(key) != stored.get(key)]
     if differing:
@@ -531,7 +551,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             findings.append({"q": "Q3", "blacklist": False, "text": f"setup_cmd 失败（exit {setup['exit_code']}）"})
     else:
         run = ran["run"]
-        result = ran["result"] = receipt["result"] = structured_result(root, commit, ran["_text"])
+        result = ran["result"] = receipt["result"] = structured_result(root, commit, ran["_text"], run["log_sha256"])
         missing = result["not_in_code"]
         if missing:
             findings.append({"q": "Q3", "blacklist": False,
@@ -651,7 +671,7 @@ def _rejudge(receipt: dict) -> Optional[str]:
     data = _log_bytes(run) if run else None
     if run and data is None:
         return "修复前产品运行的 judge 日志不见了或哈希不对"
-    result = parse_output(data.decode("utf-8", "replace")).as_dict() if data is not None else {}
+    result = _log_result(run) if data is not None else {}
     verdict = prefix_verdict(prefix.get("setup"), run, result, receipt.get("case", ""),
                              bool(receipt.get("current_setup_ok", True)),
                              _log_text(prefix.get("setup")) + (data.decode("utf-8", "replace") if data else ""))
@@ -662,10 +682,9 @@ def _rejudge(receipt: dict) -> Optional[str]:
 
 def _reparsed(entry: dict) -> Optional[dict]:
     """The result of a stored run re-parsed from its own log (names missing from the commit dropped as stored)."""
-    data = _log_bytes(entry.get("run"))
-    if data is None:
+    result = _log_result(entry.get("run"))
+    if result is None:
         return None
-    result = parse_output(data.decode("utf-8", "replace")).as_dict()
     dropped = set((entry.get("result") or {}).get("not_in_code") or [])
     result["passed"] = [name for name in result["passed"] if name not in dropped]
     return result
@@ -700,7 +719,7 @@ def _current_side_problems(receipt: dict, by_id: Dict[str, dict]) -> List[str]:
     if again is None:
         problems.append("现行版本运行的 judge 日志不见了或哈希不对")
     else:
-        contradictions = run_problems(dict(current, result=again), case)
+        contradictions = run_problems(dict(current, result=again))
         if contradictions or case not in again["passed"]:
             problems.append("现行版本的定向运行按原始日志重新核对不成立：" + "；".join(contradictions or ["用例没通过"]))
     if not (current.get("cleanup") or {}).get("ok"):
@@ -1017,8 +1036,12 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     return receipt
 
 
-def run_problems(ran: dict, case: str) -> List[str]:
-    """Contradictions in one targeted run (r6 ruling 9): result, exit code, collection and timeout must agree.
+PYTEST_EXIT = {2: "被中断", 3: "内部错误", 4: "用法错误", 5: "没收集到用例"}
+
+
+def run_problems(ran: dict) -> List[str]:
+    """Why one targeted run cannot decide blocked / not-blocked (r6 ruling 9, r7 ruling 11): result, exit code,
+    collection and timeout must agree, and pytest's own exit codes 2-5 never decide.
 
     The same check runs when a receipt is issued and when it is re-read from the logs.
     """
@@ -1030,7 +1053,10 @@ def run_problems(ran: dict, case: str) -> List[str]:
         return ["定向运行超时"]
     if result.get("protocol") == "unknown":
         return ["识别不了通过名单协议"]
-    problems = evidence_problems(result, run.get("exit_code"))
+    code = run.get("exit_code")
+    if result.get("protocol") == "pytest" and code not in (0, 1):
+        return [f"pytest 退出码 {code}（{PYTEST_EXIT.get(code, '不是 0 或 1')}）"]
+    problems = evidence_problems(result, code)
     if result.get("ambiguous"):
         problems.append("pytest 摘要里有用例名拆不出唯一结果")
     return problems
@@ -1048,9 +1074,9 @@ def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_roo
         return None, {"run": ran, "reason": "现行版本的 setup 没过"}
     if not result:
         return None, {"run": ran, "reason": "现行版本的定向运行没跑起来"}
-    contradictions = run_problems(ran, case)
+    contradictions = run_problems(ran)
     if contradictions:
-        return None, {"run": ran, "reason": "现行版本的定向运行自相矛盾：" + "；".join(contradictions)}
+        return None, {"run": ran, "reason": "现行版本的定向运行不能用来判定：" + "；".join(contradictions)}
     problem = _targeted_problem(result, case)
     if problem:
         return None, {"run": ran, "reason": problem}
@@ -1093,35 +1119,39 @@ def prefix_verdict(setup: Optional[dict], run: Optional[dict], result: dict, cas
         if not current_setup_ok or environment:
             return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品 setup 失败（{environment.group(0) if environment else '现行版本也没过 setup'}）",
                     "how": "补齐输入、依赖或权限后重做；只有现行版本能过、修复前的过不了才算接口不兼容"}
-        return {"outcome": "not-applicable", "reason": "修复前的产品不能构建，现行版本在同一环境能构建（接口不兼容）",
-                "stage": "setup"}
+        if not _CANNOT_IMPORT.search(log_text):  # r7 ruling 12: only a missing name is an interface change
+            return {"outcome": "pending", "reason": "修复前的产品 setup 失败，但不是导入不到现行代码要的名字，不算接口不兼容",
+                    "how": "核对 setup 日志；确是接口变化的，按 `ImportError: cannot import name` 或补丁冲突判"}
+        return {"outcome": "not-applicable", "stage": "setup",
+                "reason": "修复前的产品 setup 导入不到现行代码要的名字，现行版本在同一环境能构建（接口不兼容）"}
     if not run:
         return {"outcome": "pending", "reason": "缺修复前产品的运行记录", "how": "重做注入"}
-    contradictions = run_problems({"run": run, "result": result}, case)
-    if contradictions:  # decided when issuing, with the same check the re-read uses (r6 ruling 9)
-        return {"outcome": "pending", "reason": "修复前产品的定向运行自相矛盾：" + "；".join(contradictions),
-                "how": "让裁判的结果、退出码和收集一致后重做注入"}
     problem = _targeted_problem(result, case)
     if problem:
         return {"outcome": "pending", "reason": problem, "how": "让裁判按 AGENT_READY_CASE 只跑这一条（或把其他用例标 DESELECTED）"}
     own_file = path_of(case)
     collection = [name for name in result.get("errors", []) if own_file and name == own_file]
-    if collection:  # the case's own file did not collect (r6 ruling 11)
+    if collection:  # the case's own file did not collect (r6 ruling 11); decided before the exit code
         if _NO_MODULE.search(log_text) or environment:
             found = _NO_MODULE.search(log_text) or environment
             return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品收集失败（{found.group(0)}）",
                     "how": "补齐依赖或输入后重做"}
-        if _CANNOT_IMPORT.search(log_text) or _INCOMPATIBLE.search(log_text):
+        if _CANNOT_IMPORT.search(log_text):
             return {"outcome": "not-applicable", "stage": "run",
                     "reason": "修复前的产品收集失败（导入不到现行测试要的名字），现行版本在同一环境收集并通过（接口不兼容）"}
-        return {"outcome": "pending", "reason": "修复前的产品收集失败，原因判不了", "how": "核对收集错误后重做"}
+        return {"outcome": "pending", "reason": "修复前的产品收集失败，但不是导入不到名字，不算接口不兼容",
+                "how": "核对收集错误后重做"}
+    contradictions = run_problems({"run": run, "result": result})
+    if contradictions:  # decided when issuing, with the same check the re-read uses (r6 ruling 9, r7 ruling 11)
+        return {"outcome": "pending", "reason": "修复前产品的定向运行不能用来判定：" + "；".join(contradictions),
+                "how": "让裁判的结果、退出码和收集一致（pytest 只认退出码 0 和 1）后重做注入"}
     failure = result.get("failed", {}).get(case)
-    if failure and (failure["kind"] == "error" or _INCOMPATIBLE.search(failure["message"])):
-        if environment:
-            return {"outcome": "pending", "reason": f"环境或输入问题：修复前的产品导入或运行失败（{environment.group(0)}）",
-                    "how": "补齐依赖或输入后重做"}
-        return {"outcome": "not-applicable", "reason": "修复前的产品导入或收集失败，现行版本能收集并通过（接口不兼容）",
-                "stage": "run"}
+    if failure and failure["kind"] == "error":  # fixture or setup error: not an interface change (r7 ruling 12)
+        return {"outcome": "pending", "reason": "修复前的产品上这条用例在 fixture 或 setup 阶段出错，不算接口不兼容，判不了",
+                "how": "核对错误；确是接口变化的，按 `ImportError: cannot import name` 或补丁冲突判"}
+    if failure and _CANNOT_IMPORT.search(failure["message"]):
+        return {"outcome": "not-applicable", "stage": "run",
+                "reason": "修复前的产品导入不到现行测试要的名字，现行版本能收集并通过（接口不兼容）"}
     if case in result.get("passed", []):
         return {"outcome": "not-blocked", "reason": "回归用例在修复前的产品上跑了，而且仍然通过"}
     if failure is None:

@@ -1,0 +1,23 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0
+rootdir: /tmp/proj
+plugins: anyio-4.13.0
+collected 1 item
+
+app/tests/test_calc.py F
+
+=================================== FAILURES ===================================
+________________________________ test_negative _________________________________
+
+seed = 1
+
+    def test_negative(seed):
+>       assert add(-1, -1) == -2
+E       assert 0 == -2
+E        +  where 0 = add(-1, -1)
+
+app/tests/test_calc.py:15: AssertionError
+=========================== short test summary info ============================
+FAILED app/tests/test_calc.py::test_negative - assert 0 == -2
+!!!!!!!!!!!! _pytest.outcomes.Exit: stopped after the first failure !!!!!!!!!!!!
+============================== 1 failed in 0.09s ===============================

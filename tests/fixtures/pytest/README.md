@@ -57,3 +57,25 @@ From `source_test_api.py.txt` (saved as `app/tests/test_api.py`, with
 
 The project directory in `rootdir:` and in the traceback paths was replaced
 by `/tmp/proj`; nothing else was edited.
+
+Some of these files end lines with spaces (for example the `E         ` lines
+of an assertion diff). That is pytest's real output, so the files are kept
+byte for byte; `.gitattributes` marks `tests/fixtures/pytest/*.txt` as
+`-whitespace`, so `git diff --check` does not report those 行尾空格.
+
+Added in impl r7, with `COLUMNS=80`, from `source_test_calc.py.txt` (saved as
+`app/tests/test_calc.py` with empty `app/__init__.py` and
+`app/tests/__init__.py`; `app/calc.py` is the buggy `add` unless noted):
+
+| file | options | exit |
+| --- | --- | --- |
+| `negative_fail_rA.txt` | `-rA app/tests/test_calc.py::test_negative` | 1 |
+| `negative_interrupted_rA.txt` | same, with `source_conftest_stop.py.txt` as `app/tests/conftest.py` (`pytest.exit` after the failure) | 2 |
+| `negative_fixture_error_rA.txt` | same, with `BROKEN_SEED=1` (the fixture raises `RuntimeError("broken seed")`) | 1 |
+| `negative_none_rA.txt` | same, with `-k nothing_matches` (nothing selected) | 5 |
+| `negative_pass_rA.txt` | same, fixed `add` | 0 |
+| `calc_rA.txt` | `-rA app/tests/test_calc.py`, fixed `add` (ids `left\|right` and `2-3`) | 0 |
+| `calc_v.txt` | `-v app/tests/test_calc.py`, fixed `add` | 0 |
+
+The project directory was replaced by `/tmp/proj` and the interpreter path
+was removed from the `-v` platform line; nothing else was edited.

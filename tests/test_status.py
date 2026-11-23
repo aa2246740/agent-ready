@@ -37,9 +37,10 @@ def profile_with(**judge_changes):
 
 class StatusTestCase(RepoTestCase):
     def task(self, task, *, components="app", risk="reversible", approved="2026-11-20T09:00:00Z",
-             case=ADD_NEG, deliver=True, at="2026-11-20T10:00:00Z", audit=True, unauthorized=None):
+             case=ADD_NEG, deliver=True, at="2026-11-20T10:00:00Z", audit=True, unauthorized=None, doc=None):
         path = f"records/{task}.md"
-        self.write(path, ALIGNMENT.format(task=task, case=case, approved=approved))
+        # `doc`: write this alignment record instead, before start binds it (r7 ruling 9 reads the approved one).
+        self.write(path, doc if doc is not None else ALIGNMENT.format(task=task, case=case, approved=approved))
         approvals = self.root / "records/approvals.md"
         previous = approvals.read_text(encoding="utf-8") if approvals.exists() else "# 批准记录\n"
         # Since impl r4 the approval record must name the task and the approval time (P1-4); since r6 it
@@ -51,7 +52,7 @@ class StatusTestCase(RepoTestCase):
         self.record("start", "--task", task, "--alignment-ref", path, "--base-ref", "HEAD",
                     "--at", at.replace("T10:00", "T10:05"))
         if deliver:
-            self.record("deliver", "--task", task, "--delivery-note-ref", path + "#交付", "--head-ref", "HEAD",
+            self.record("deliver", "--task", task, "--delivery-note-ref", f"{path}#交付：{task}", "--head-ref", "HEAD",
                         "--at", at.replace("T10:00", "T11:00"))
         if audit:
             args = ["audit", "--task", task, "--auditor", "复审员"]

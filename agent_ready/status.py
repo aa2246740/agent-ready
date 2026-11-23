@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 from . import entropy as entropy_mod
 from . import gitio
 from . import authority as authority_mod
-from .docs import (acceptance_table, approval_record, approvals, approved_digest, cites_any, delivery_item_one,
+from .docs import (acceptance_table, approval_record, approvals, approved_digest, cites_any, delivery_section,
                    item_is_empty, judge_lines, line_sha256, pointer_digest, pointer_exists, pointer_section,
                    read_pointer, same_pointer, source_readable)
 from .ledger import (apply_corrections, downgrades, evidence_checker, fold, ledger_issues, ledger_path, read_events,
@@ -391,10 +391,11 @@ class Evaluation:
                 q.notes.append(f"和 {peer} 有对接，但通过名单里没有契约用例（名字含 contract，且 {peer} 作为独立的一段出现）")
                 ok = False
         for task in recent_tasks(self.tasks, cid, "delivered"):
-            content = read_pointer(self.root, task.deliveries[-1].get("delivery_note_ref") or "")
-            item = delivery_item_one(content) if content is not None else None
+            item, problem = delivery_section(self.root, task.deliveries[-1].get("delivery_note_ref") or "", task.id)
             if item is None:
-                q.notes.append(f"任务 {task.id} 的交付说明找不到")
+                self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 的{problem}",
+                                             "how": f"deliver 的 --delivery-note-ref 写成 `对齐单文件#交付：{task.id}`，"
+                                                    "锚点和标题一字不差"}, pending, None)
                 ok = False
                 continue
             if item_is_empty(item):
@@ -439,11 +440,21 @@ class Evaluation:
                     else:
                         self.human_judgments.setdefault(cid, []).append({"task": task.id, "reason": entry["reason"]})
             alignment = read_pointer(self.root, task.alignment_ref or "") or ""
-            table = acceptance_table(alignment, components, self.root)
+            bound = self.approved_binding(task)
+            if bound is None or bound != approved_digest(self.root, alignment):
+                # Only the approved version's table may be used (r7 ruling 9).
+                self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 的对齐单在批准后改过（或没记下批准时的正文），"
+                                                       "验收表核对不了",
+                                             "how": "改回批准过的版本，或重新对齐、重新批准后再核对"}, pending, None)
+                ok = False
+                table = {"rows": [], "problems": []}
+            else:
+                table = acceptance_table(alignment, components, self.root)
             for problem in table["problems"]:
                 self.add_pending(cid, "Q3", {"reason": f"任务 {task.id} 的对齐单：{problem}",
                                              "how": "按附录 B：表头 `| # | 条目 | 组件 | 判法 |`，判法写 `机器：`用例名``、"
-                                                    "`复审：<出处>` 或 `人：<理由>`"}, pending, None)
+                                                    "`复审` 或 `人：<理由>`；复审记录的出处写在交付说明第 1 项"
+                                                    "（`[组件] 复审：<出处>`）"}, pending, None)
                 ok = False
             for row in table["rows"]:
                 if row["component"] is None:
