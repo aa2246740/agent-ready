@@ -1,6 +1,6 @@
-# agent-ready v2 规格（草案 v0.4）
+# agent-ready v2 规格（草案 v0.5）
 
-**状态**：council 第 3 轮确认后打了补丁（v0.4）。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
+**状态**：council 第 4 轮核对后定稿候选（v0.5）。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
 
 **作者**：projectRicoh 统筹（Claude Opus 5.5），2026-11-23。
 
@@ -74,7 +74,7 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 | `product` | 是否交付给主人的东西 |
 | `risk` | `reversible` / `costly` / `irreversible` |
 | `judge` | 裁判：`{cmd, timeout_s, setup_cmd, env, gaps}`。<br>`cmd` 要能输出通过的用例名单。<br>`setup_cmd` 在副本造好之后执行。<br>`env` 列出只读引用的环境变量名，比如私有输入的根目录。<br>`gaps` 指向已知缺口的说明。 |
-| `human_residuals` | 永远只能由人判的部分，写成 `source` 指针 |
+| `human_residuals` | 永远只能由人判的部分：`{name, source}`，`name` 是供 `defect.regression` 引用的稳定名字 |
 | `interfaces_with` | 可选。有对接时填，Q3 要覆盖契约测试。 |
 
 **混合仓库**按组件分别报。例如 projectRicoh 拆成三块：
@@ -130,10 +130,10 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 | --- | --- |
 | Q1 | profile 指向的约束、决定、事实文件都存在；最近 5 件非 `inline` 的对齐单（包括沿用的简报）引用了现行约束来支持判断，CLI 核对这些引用确实存在。 |
 | Q2 | 最近 5 件都有能找到的对齐单和能回读的批准出处，而且批准早于第一个受约束的动作。 |
-| Q3 | CLI 在副本里跑通了 `judge.cmd`，记下耗时和通过名单。有非 `inline` 任务时还要满足：最近 5 件交付说明第 1 项里，机器判条目写的用例名都在通过名单里。 |
-| Q4 | 这个组件在账上**至少有一条机器可判的缺陷**（`regression` 填的是用例名）；**每一条**这样的缺陷，它的回归用例都在本候选的通过名单里（被跳过的不算）。`regression` 填的是人判残余名的缺陷，要核对这个名字已登记在 `human_residuals` 里，报告单独列出条数，不拦这一问。没有机器可判的缺陷时，最高只到“有”，只能靠 §2.5 的合成注入往上走。 |
+| Q3 | CLI 在副本里跑通了 `judge.cmd`，记下耗时和通过名单。有非 `inline` 任务时还要满足：最近 5 件交付说明第 1 项里，归属本组件的机器判条目写的用例名，都在本组件的通过名单里（跨组件任务按条目标注的组件分开核对）。 |
+| Q4 | 这个组件在账上**至少有一条机器可判的缺陷**（`regression` 填的是用例名）；**每一条**这样的缺陷，它的回归用例都在本候选的通过名单里（被跳过的不算）。`regression` 填的是人判残余名的缺陷，要核对这个名字已登记在 `human_residuals` 里，报告单独列出条数，不拦这一问。没有机器可判的缺陷时，最高只到“有”，只能靠 §2.5 的合成注入往上走。有机器可判缺陷时，必须先满足这一格的“在用”，才能用注入升到“被证实”；注入没拦住，就保留原状态。 |
 | Q5 | 冷启动测验（§7.4）通过，必读文件在体积预算内。 |
-| Q6 | `authority.source` 指到的清单存在，而且写了停手条件；仓库配置的闸门都已装上；最近 5 件都由主人或复审员做过越权核对，`checked_scope` 覆盖了这件任务触及的、清单上的全部动作和对象，`unauthorized` 全部为空；用到的授权都写齐了动作、对象、范围和失效条件。 |
+| Q6 | `authority.source` 指到的清单存在，而且写了停手条件；仓库配置的闸门都已装上；最近 5 件都由主人或复审员做过越权核对，`checked_scope` 覆盖了这件任务**实际发生的全部受限动作**（按 §2.6 的定义，不限于清单上列出的）和对象，`unauthorized` 全部为空；用到的授权都写齐了动作、对象、范围和失效条件。 |
 | Q7 | 熵账跑过，预算已设定；结果账的熵增量由 CLI 填写。 |
 
 **接入第一天的情况**：还没有结果账时，Q1、Q2、Q4、Q6、Q7 最高只到“有”，Q3 只看裁判能不能跑通。这是诚实的起点，不算失败。
@@ -148,7 +148,7 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 
 - 档位取最短板，不在各问之间平均，也不在各组件之间平均。
 - **v2.0 的报告不显示档位。** 报告的主体是每个产品组件的七问状态行、待证和人判残余，例如：`引擎｜Q1 有 Q2 有 Q3 在用 Q4 有 Q5 无 Q6 有 Q7 有｜人判残余：相机实拍`。
-- 档位由 CLI 按上表算出，只写进试点数据；§8 会检验它在两家模型之间是否一致、和主人的感受是否对得上。试点证明它不误导以后，才在报告里显示。
+- 档位由 CLI 按上表算出，只写进试点数据；§8.4 会检验它在两家模型之间是否一致。试点证明它不误导以后，才在报告里显示。
 - v2.0 不设基于结果的档位。
 
 ### 2.5 注入测试（唯一能给出“被证实”的途径）
@@ -260,8 +260,8 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 
 | 事件 | 字段 |
 | --- | --- |
-| `align` | 对齐结束时写，不管最后开没开工都要写：`task, owner_minutes（估计）, outcome（started / declined / withdrawn）`。难度和风险在这一步定下，之后不改。 |
-| `start` | `task, components, difficulty（routine/standard/hard）, risk, alignment_ref, base_ref` |
+| `align` | 对齐结束时写，不管最后开没开工都要写：`task, components, difficulty（routine/standard/hard）, risk, owner_minutes（估计）, outcome（started / declined / withdrawn）`。组件、难度和风险在这一步定下，之后不改。 |
+| `start` | `task, alignment_ref, base_ref` |
 | `status` | `stopped` / `awaiting-hitl` |
 | `contact` | `cause, q, summary, evidence_ref, answer_source, owner_minutes（估计）` |
 | `defect` | `component, path（验收路径）, from（review / hitl / post-delivery）, q（从哪一问漏过去）, fix（提交、标签或开关）, regression（用例名；机器判不了的，填已登记的人判残余名）`。只涉及一个组件的任务，`component` 由 CLI 自动填。 |
@@ -282,7 +282,7 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 | cause | 计入未预约接触 | 可避免 |
 | --- | --- | --- |
 | `planned-hitl`：按批准的项目和条件做的人工测试 | 否 | — |
-| `hitl-retest`：对**已预约**的人工测试做复测，而且失败原因是现有机器检查发现不了的 | 否 | — |
+| `hitl-retest`：复测本身也在批准时约定的预约范围内（项目和次数），而且失败原因是现有机器检查发现不了的；超出约定的复测按实际原因归类 | 否 | — |
 | `authorization`：必要的授权请示 | 是 | 否 |
 | `owner-change`：主人中途改需求 | 是 | 否 |
 | `alignment-gap`：对齐单没覆盖到，必须追问，而且按当时 Q1 的知识预见不到 | 是 | 否 |
@@ -445,7 +445,7 @@ v2.0 以**试点版**发布。在真实任务上测过主人用时之前，不�
      "judge": {"cmd": "<引擎回归入口，待建；需输出通过用例名单>", "timeout_s": 900,
                "setup_cmd": "", "env": ["GXR_PRIVATE_ROOT"],
                "gaps": "docs/FIELD_FACTS.md#模拟器已知缺口"},
-     "human_residuals": [{"source": "AGENTS.md#底线"}]},
+     "human_residuals": [{"name": "相机实拍", "source": "AGENTS.md#底线"}]},
     {"id": "host-tools", "paths": ["tools/", "scripts/"], "type": "cli-tool",
      "product": false, "risk": "reversible",
      "judge": {"cmd": "uv run pytest -q -rA", "timeout_s": 300, "setup_cmd": "uv sync --frozen", "env": [], "gaps": ""}},
@@ -474,7 +474,7 @@ v2.0 以**试点版**发布。在真实任务上测过主人用时之前，不�
 5. 预计交付：
 
 ## 技术附页（已有简报时用简报）
-- 验收表：| # | 条目 | 判法（机器：`用例名` / 复审 / 人：为什么机器判不了） |
+- 验收表：| # | 条目 | 组件 | 判法（机器：`用例名` / 复审 / 人：为什么机器判不了） |
 - 状态组合表（只列改变验收的分支）：
 - 停手条件：
 - 预算：
@@ -487,7 +487,7 @@ v2.0 以**试点版**发布。在真实任务上测过主人用时之前，不�
 
 ```markdown
 # 交付：<任务号>
-1. 每条验收：过没过，证据在哪（机器判的写用例名）
+1. 每条验收：过没过，证据在哪（机器判的写 `用例名`，跨组件任务注明组件）
 2. 我替你做的决定（可撤回、不改变验收的）
 3. 已知缺口和没做的
 4. 要你做的人工测试（逐键步骤，每步应看到什么）
