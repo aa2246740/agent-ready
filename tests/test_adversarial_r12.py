@@ -16,6 +16,8 @@ from agent_ready import verify
 from agent_ready.state import repo_state_dir
 
 ADD_NEG = "app/tests/run_checks.py::add_negative"
+# Kept here as well, so these tests run (and fail) on code that predates the list.
+KEYS = ("outcome", "na_kind", "na_evidence", "construction.outcome", "prefix.construction.outcome")
 CANDIDATES = ("blocked", "not-blocked", "not-applicable", "pending", None, "tool", "manual",
               {"log": "/tmp/x.apply.log", "log_sha256": "0" * 64})
 
@@ -79,6 +81,14 @@ class R12Base(RepoTestCase):
 
     def report(self):
         return self.cli_json("status")
+
+
+def get(data, dotted):
+    for part in dotted.split("."):
+        if not isinstance(data, dict):
+            return None
+        data = data.get(part)
+    return data
 
 
 def put(data, dotted, value):
@@ -160,8 +170,8 @@ class R12EveryFieldTest(R12Base):
         receipt = self.build(kind)
         original = self.stored(receipt)
         self.assertEqual(self.problems(original), [], "the untouched receipt holds")
-        for key in verify.CONCLUSION_KEYS:
-            current = verify._field(original, key)
+        for key in KEYS:
+            current = get(original, key)
             for value in CANDIDATES:
                 if value == current:
                     continue
@@ -174,6 +184,9 @@ class R12EveryFieldTest(R12Base):
                 changed = copy.deepcopy(original)
                 put(changed, path, "blocked")
                 self.assertTrue(self.problems(changed), f"stray {path} went unnoticed")
+
+    def test_adv_r12_2_conclusion_keys_are_listed_in_the_schema(self):
+        self.assertEqual(tuple(verify.CONCLUSION_KEYS), KEYS)
 
     def test_adv_r12_2_every_field_of_a_blocked_receipt(self):
         self.every_field("blocked")
