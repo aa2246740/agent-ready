@@ -2,14 +2,12 @@
 
 Copyright 2026 aa2246740 and contributors.
 
-本项目有权授权的自有代码与文档采用 [Apache License 2.0](LICENSE)，适用范围与第三方文件排除清单见 [LICENSE-SCOPE.md](LICENSE-SCOPE.md)。本通知用于保留归属和来源信息，不修改 Apache-2.0 对其覆盖代码授予的权利。
+本项目自有代码与文档采用 [Apache License 2.0](LICENSE)，适用范围见 [LICENSE-SCOPE.md](LICENSE-SCOPE.md)。
 
-Agent Ready 独立维护，与 Factory AI 没有隶属、赞助或官方认证关系。Factory、Droid 及其他第三方名称归各自权利人所有；名称用于说明来源与兼容对象，不暗示背书。
+v2（本分支）的规则、提示词、技能和代码全部原创，依据是 [docs/v2/SPEC.md](docs/v2/SPEC.md)。v1 从第三方提取的规则文件、适配提示词、三个技能文本及其测试已在 v2 的第一个代码提交之前删除，`tests/test_clean_room.py` 防止它们被重新引入。
 
-`agent_readiness/data/rules.json` 保留从公开分发的 `@factory/cli-linux-x64@0.240.0` 提取的 84 条规则原文、元数据和来源哈希。部分提示指令和流程根据该版本适配。规则文件 SHA-256 为 `ed71a19ab3288d32f70744c0cc965360513450da434ad56adda27d50f5628a22`。文件改名和新建 Git 历史没有改变其来源。
+v2 包 `agent_ready/` 中少数通用函数（快照指纹、命令运行与输出采集、状态目录与原子写入、问题列表）改写自 v1 本项目自写的模块（`agent_readiness/repository.py`、`agent_readiness/cli.py`、`agent_readiness/report.py`、`agent_readiness/validation.py`），来源在对应提交信息和函数注释里注明。
 
-该上游包的 `package.json` 与 README 标注 **UNLICENSED**，没有提供允许本项目据以声称可再分发其提取内容的开源许可。当前没有获得或确认相应再分发授权，也没有认定所有使用一定违法；适用例外、条款和具体用途需要另行核实。本说明不授予第三方内容的任何权利，不为其添加 MIT、Apache 或其他开源许可。
+v1 的历史仍在 main 分支和 Git 历史里，那些历史文件的来源说明和第三方排除项照旧适用，见 main 分支上的 NOTICE.md 和 LICENSE-SCOPE.md。v1 历史怎么处理，由主人在 v2 完成时决定。
 
-本地 Python 实现、存储和附加证据约束由本项目维护。第三方规则和适配指令不因此获得 Apache-2.0 授权；本仓库是带明确第三方排除项的分发，不能宣称所有文件均采用 Apache-2.0。
-
-本交付目录不包含上游提取的 JavaScript 函数、上游 CLI 二进制、原始模型会话、真实被评估仓库快照或原始研究包。测试中的凭据格式字符串和判断为明确的合成输入。模型凭据和实际项目报告应另行安全保存。
+Agent Ready 独立维护，与任何第三方工具厂商没有隶属、赞助或官方认证关系。
