@@ -141,9 +141,10 @@ class InjectionTest(RepoTestCase):
         self.assertEqual(receipt["summary"]["proven_paths"], ["负数加法"])
         self.assertEqual(self.worktree_paths(), [str(self.root)])
         report = self.status_report()["app"]
-        self.assertEqual(report["questions"]["Q4"]["level"], "被证实")
-        self.assertEqual(report["questions"]["Q3"]["level"], "被证实")
-        self.assertEqual(report["proven_paths"], ["负数加法"])
+        self.assertEqual(report["questions"]["Q4"]["level"], "在用")  # r14: no 被证实 level; the injection shows in its own section
+        self.assertEqual(report["questions"]["Q3"]["level"], "在用")
+        self.assertEqual(self.injection()[defect["id"]], "blocked")
+        self.assertEqual(self.cli_json("status")["injection"]["components"]["app"]["blocked_paths"], ["负数加法"])
 
     def test_blocked_by_pre_fix_tag(self):
         defect = self.defect("tag:v-buggy", "2026-11-20T11:00:00Z")

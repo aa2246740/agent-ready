@@ -169,9 +169,11 @@ class P12InjectionEvidenceTest(RepoTestCase):
         self.verify(expect=0)
         _, receipt, _ = self.inject(defect["id"])
         self.assertEqual(receipt["outcome"], "blocked")
-        self.assertEqual(self.levels("app")["Q4"], "被证实")
+        self.assertEqual(self.levels("app")["Q4"], "在用")  # r14: no 被证实 level; the injection shows in its own section
+        self.assertEqual(self.injection()[defect["id"]], "blocked")
         Path(receipt["prefix"]["run"]["log"]).unlink()
         self.assertEqual(self.levels("app")["Q4"], "在用")
+        self.assertEqual(self.injection()[defect["id"]], "not-run")
 
     def test_adv_r4_p1_2_manual_not_applicable_evidence_is_rechecked(self):
         older = self.defect("2026-11-20T11:00:00Z")

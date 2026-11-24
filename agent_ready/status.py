@@ -133,7 +133,9 @@ class Evaluation:
         # The one effective ledger: corrections whose evidence no longer holds do not apply (r5 ruling 3).
         self.events = self.raw_events
         self.tasks, _ = fold(self.events, self.evidence_check)
-        self.receipts = load_receipts(root)
+        self.receipt_problems: List[str] = []
+        self.receipts = load_receipts(root, self.receipt_problems)
+        self.injection: Dict[str, dict] = {}
         self.code_snapshot = code_snapshot(root, profile)
         self.snapshot = snapshot(root, profile, self.events, self.evidence_check)
         self.entropy_now = entropy_mod.measure(root, profile)
@@ -497,8 +499,7 @@ class Evaluation:
             return f"复审出处 {source} 那一小节在交付后变了"
         return None
 
-    def q4(self, cid: str, q: Question, findings: List[dict], pending: List[dict],
-           receipt: Optional[dict], q3: Question) -> List[str]:
+    def q4(self, cid: str, q: Question, findings: List[dict], pending: List[dict], receipt: Optional[dict]) -> None:
         judge = self.profile.judge(cid)
         effective, _ = apply_corrections(self.events, self.evidence_check)
         human = [e for e in effective if e.get("type") == "defect" and e.get("component") == cid
@@ -512,21 +513,21 @@ class Evaluation:
                              "text": f"人判残余名没有登记：{', '.join(sorted(set(unregistered)))}"})
         if not judge_configured(judge):
             q.notes.append("没有可重跑回归的裁判")
-            return []
+            return
         q.level = HAS
         defects = machine_defects(self.events, cid, self.evidence_check)
         if not defects:
             q.notes.append("账上没有机器可判的缺陷，最高到“有”")
-            return []
+            return
         if receipt is None:
             q.notes.append("没有能用的 verify 收据，核对不了回归")
-            return []
+            return
         passed = set(receipt["result"]["passed"])
         missing = [d["regression"] for d in defects if d["regression"] not in passed]
         if missing:
             findings.append({"q": "Q4", "blacklist": False,
                              "text": f"回归用例不在本候选的通过名单里：{', '.join(missing)}"})
-            return []
+            return
         q.level = IN_USE
         summary = injection_summary(self.root, self.profile, cid, self.events, self.receipts)
         by_id = {r.get("id"): r for r in self.receipts}
@@ -543,12 +544,15 @@ class Evaluation:
                     self.add_pending(cid, "Q4", item, pending, row["receipt"], defect=row["defect"])
         if not summary["samples"]:
             q.notes.append("机器可判缺陷都标了不适用；合成注入 v2.0 第 1 批未实现")
-        if summary["proven"]:
-            q.level = PROVEN
-            if q3.level == IN_USE:
-                q3.level = PROVEN
-            q.notes.append(f"注入取 {summary['taken']} 个、拦住 {summary['blocked']} 个")
-        return summary["proven_paths"] if summary["proven"] else []
+        # v2.0 gives no 被证实 level (r14): an injection result never raises any question; it is only reported.
+        self.injection[cid] = {
+            "experimental": True, "counts_toward_levels": False,
+            "samples": [{k: row[k] for k in ("defect", "path", "case", "outcome", "receipt")} for row in summary["samples"]],
+            "not_applicable": summary["not_applicable_rows"],
+            "blocked_paths": summary["proven_paths"],
+            "not_blocked": [row["defect"] for row in summary["samples"] if row["outcome"] == "not-blocked"],
+        }
+        q.notes.append(f"注入取 {summary['taken']} 个、拦住 {summary['blocked']} 个（实验功能，v2.0 不计档，见“注入”一节）")
 
     def quiz_check(self):
         quiz = self.quiz
@@ -694,12 +698,11 @@ class Evaluation:
         questions = {key: Question() for key in QUESTIONS}
         findings: List[dict] = []
         pending: List[dict] = []
-        proven_paths: List[str] = []
         if typed:
             self.q1(cid, questions["Q1"], findings)
             self.q2(cid, questions["Q2"], findings)
             receipt = self.q3(cid, questions["Q3"], findings, pending)
-            proven_paths = self.q4(cid, questions["Q4"], findings, pending, receipt, questions["Q3"])
+            self.q4(cid, questions["Q4"], findings, pending, receipt)
             self.q5(cid, questions["Q5"], findings)
             self.q6(cid, questions["Q6"], findings, gates)
         self.q7(cid, questions["Q7"])
@@ -728,7 +731,6 @@ class Evaluation:
             "pending": pending,
             "human_residuals": residuals,
             "human_judgments": self.human_judgments.get(cid, []),
-            "proven_paths": proven_paths,
             "findings": findings,
             "line": line,
         }
@@ -872,6 +874,9 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
         "ledger_problems": list(dict.fromkeys(issue["text"] for issue in evaluation.issues)),
         "downgrades": downgrades(evaluation.raw_events, evaluation.evidence_check),
         "manual_not_applicable": manual_not_applicable(root, evaluation.receipts),
+        "injection": {"experimental": True, "counts_toward_levels": False,
+                      "note": "v2.0 不给“被证实”档；注入只报告、不计档", "components": evaluation.injection},
+        "receipt_problems": evaluation.receipt_problems,
         "receipts_used": sorted(set(evaluation.used_receipts)),
     }
 
@@ -920,8 +925,6 @@ def render(report: dict) -> str:
                              f"（自 {item['since']}，之后触及本组件的交付 {item['deliveries_since']} 件）{mark}")
             for item in component.get("human_judgments") or []:
                 lines.append(f"  人判 Q3：任务 {item['task']}：{item['reason']}")
-            if component["proven_paths"]:
-                lines.append(f"  被证实的验收路径：{'、'.join(component['proven_paths'])}")
             for finding in component["findings"]:
                 tag = "（黑名单）" if finding.get("blacklist") else ""
                 lines.append(f"  发现 {finding['q']}{tag}：{finding['text']}")
@@ -949,6 +952,21 @@ def render(report: dict) -> str:
             lines.append(f"  [{names.get(row['kind'], row['kind'])}] 任务 {row['task']} {row['target']}："
                          f"by {row.get('by') or '—'}，reason {row.get('reason') or '—'}，"
                          f"evidence {row.get('evidence_ref') or '—'}{state}")
+    injection = (report.get("injection") or {}).get("components") or {}
+    if any(info["samples"] or info["not_applicable"] for info in injection.values()):
+        words = {"blocked": "拦住", "not-blocked": "没拦住（注入未拦住）", "pending": "待证", "not-run": "未做或收据已失效"}
+        lines.append("")
+        lines.append("注入（实验，v2.0 不计档：只报告，任何一问都不会因此升档）")
+        for cid, info in injection.items():
+            for row in info["samples"]:
+                lines.append(f"  {cid} 缺陷 {row['defect']}（{row['case']}）：{words.get(row['outcome'], row['outcome'])}")
+            for row in info["not_applicable"]:
+                kind = {"tool": "工具：补丁冲突", "manual": "手工"}.get(row.get("kind"), row.get("kind") or "?")
+                lines.append(f"  {cid} 缺陷 {row['defect']}：不适用（{kind}）")
+    if report.get("receipt_problems"):
+        lines.append("")
+        lines.append("收据问题（按作废处理）")
+        lines.extend(f"  {item}" for item in report["receipt_problems"])
     if report["manual_not_applicable"]:
         lines.append("")
         lines.append(f"手工标注的不适用（{len(report['manual_not_applicable'])} 条）")

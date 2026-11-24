@@ -313,4 +313,5 @@ class NormalUseTest(StatusTestCase):
         marked = inject(newer, "--not-applicable", "接口签名变了", "--evidence", f"{notes}#接口", "--by", "主人")
         self.assertEqual((marked["outcome"], marked["na_kind"]), ("not-applicable", "manual"))
         self.assertEqual(inject(older)["outcome"], "blocked")
-        self.assertLevels({"Q4": "被证实"})
+        self.assertLevels({"Q4": "在用"})  # r14: no 被证实 level; the injection shows in its own section
+        self.assertEqual(self.injection(), {older["id"]: "blocked", newer["id"]: "not-applicable:manual"})

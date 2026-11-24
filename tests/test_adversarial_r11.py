@@ -170,13 +170,15 @@ class R11ReReadTest(R11Base):
         self.inject(newer, "--not-applicable", "接口签名变了", "--evidence", f"{notes}#接口", "--by", "主人")
         blocked = self.inject(older)
         self.assertEqual(blocked["outcome"], "blocked")
-        self.assertEqual(self.q4()["level"], "被证实")  # normal use, before any change
+        self.assertEqual(self.q4()["level"], "在用")  # r14: no 被证实 level; the injection shows in its own section
+        self.assertEqual(self.injection(), {older["id"]: "blocked", newer["id"]: "not-applicable:manual"})
         original = self.receipt_path(blocked).read_text(encoding="utf-8")
         for label, change in (("construction.outcome", lambda d: d["construction"].update(outcome="not-applicable")),
                               ("na_kind", lambda d: d.update(na_kind="tool"))):
             with self.subTest(label):
                 self.rewrite(blocked, change)
                 self.assertNotEqual(self.q4()["level"], "被证实")
+                self.assertNotEqual(self.injection().get(older["id"]), "blocked")
                 self.receipt_path(blocked).write_text(original, encoding="utf-8")
 
 

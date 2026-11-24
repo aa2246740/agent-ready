@@ -192,5 +192,14 @@ class RepoTestCase(unittest.TestCase):
     def status_report(self):
         return {c["id"]: c for c in self.cli_json("status")["components"]}
 
+    def injection(self, component="app"):
+        """The report's injection section for one component, defect -> outcome (r14: experimental, it never
+        counts toward any level). Not-applicable rows read `not-applicable:<tool|manual>`."""
+        info = (self.cli_json("status")["injection"]["components"].get(component)
+                or {"samples": [], "not_applicable": []})
+        outcomes = {row["defect"]: row["outcome"] for row in info["samples"]}
+        outcomes.update({row["defect"]: f"not-applicable:{row['kind']}" for row in info["not_applicable"]})
+        return outcomes
+
     def levels(self, component):
         return {k: v["level"] for k, v in self.status_report()[component]["questions"].items()}

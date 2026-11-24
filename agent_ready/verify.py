@@ -118,8 +118,9 @@ def env_record(judge: dict, extra: Optional[Dict[str, str]] = None) -> dict:
             "isolated": list(ISOLATED), "declared": list(judge.get("env") or []), "missing": missing}
 
 
-def env_fingerprint(record: dict) -> str:
-    return _sha(json.dumps(record.get("value_sha256") or {}, sort_keys=True))
+def env_fingerprint(record) -> str:
+    values = record.get("value_sha256") if isinstance(record, dict) else None
+    return _sha(json.dumps(values if isinstance(values, dict) else {}, sort_keys=True))
 
 
 def code_snapshot(root: Path, profile: Profile) -> str:
@@ -296,17 +297,50 @@ def receipts_dir(root: Path) -> Path:
     return state_subdir(root, "receipts")
 
 
-def load_receipts(root: Path) -> List[dict]:
+_RECEIPT_TYPES = (("id", str), ("kind", str), ("schema", int), ("created_ns", int), ("created_at", str),
+                  ("component", str), ("outcome", str), ("findings", list), ("pending", list),
+                  ("environment", dict), ("judge", dict), ("prefix", dict), ("current_run", dict),
+                  ("construction", dict), ("evidence", dict), ("result", dict), ("cleanup", dict))
+
+
+def receipt_type_problems(receipt: dict) -> List[str]:
+    """Fields every reader relies on, by type (r14): a receipt that fails is void, with the reason."""
+    problems = [f"{key} 应为 {kind.__name__}" for key, kind in _RECEIPT_TYPES
+                if key in receipt and (not isinstance(receipt[key], kind) or isinstance(receipt[key], bool))]
+    problems.extend(f"{key} 缺了" for key in ("id", "kind", "created_ns") if key not in receipt)
+    for key in ("findings", "pending"):
+        if isinstance(receipt.get(key), list) and not all(isinstance(item, dict) for item in receipt[key]):
+            problems.append(f"{key} 的每一项应为对象")
+    for key in ("run", "setup"):
+        entry = receipt.get(key)
+        if entry is not None and not isinstance(entry, dict):
+            problems.append(f"{key} 应为对象")
+    return problems
+
+
+def load_receipts(root: Path, problems: Optional[List[str]] = None) -> List[dict]:
+    """Receipts in the state directory, oldest first. Unreadable or wrongly typed ones are left out and, when
+    `problems` is given, listed there with the reason (r14: a bad receipt is void, never a crash)."""
     directory = repo_state_dir(root, create=False) / "receipts"
     if not directory.is_dir():
         return []
     receipts = []
     for path in sorted(directory.glob("*.json")):
-        try:
-            receipts.append(read_json(path))
-        except AgentReadyError:
+        if "." in path.stem:  # `<receipt>-prefix.construction.json` and friends are facts, not receipts
             continue
-    receipts.sort(key=lambda r: (r.get("created_ns") or 0, r.get("created_at", ""), r.get("id", "")))
+        try:
+            receipt = read_json(path)
+        except AgentReadyError as exc:
+            if problems is not None:
+                problems.append(f"收据 {path.name} 读不了，按作废处理：{exc}")
+            continue
+        wrong = receipt_type_problems(receipt)
+        if wrong:
+            if problems is not None:
+                problems.append(f"收据 {path.name} 字段类型不对，按作废处理：{'；'.join(wrong)}")
+            continue
+        receipts.append(receipt)
+    receipts.sort(key=lambda r: (r["created_ns"], r.get("created_at") or "", r["id"]))
     return receipts
 
 
@@ -499,6 +533,21 @@ def _log_ok(entry: Optional[dict]) -> bool:
     return _log_bytes(entry) is not None
 
 
+_TYPE_ERRORS = (TypeError, AttributeError, KeyError, ValueError, IndexError)
+
+
+def _void_on_type_error(function):
+    """A receipt whose nested fields have the wrong types is void with the reason, never a crash (r14)."""
+    @functools.wraps(function)
+    def guarded(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except _TYPE_ERRORS as exc:
+            return [f"收据字段类型不对，按作废处理（{exc.__class__.__name__}：{exc}）"]
+    return guarded
+
+
+@_void_on_type_error
 def raw_log_problems(root: Path, receipt: dict) -> List[str]:
     """Re-derive the result, evidence and outcome from the raw log and compare with what is stored."""
     run = receipt.get("run") or {}
@@ -633,6 +682,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
     return receipt
 
 
+@_void_on_type_error
 def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, snapshot: Optional[str] = None,
                      head: Optional[str] = None) -> List[str]:
     """Why a verify receipt cannot be used as current evidence; [] when it can (P1-1)."""
@@ -871,6 +921,17 @@ def _manual_problems(receipt: dict) -> List[str]:
 
 def derive_injection_conclusion(receipt: dict, by_id: Optional[Dict[str, dict]] = None,
                                 root: Optional[Path] = None) -> Tuple[dict, List[str]]:
+    """Every conclusion key derived from the evidence alone, and the evidence problems (see `_derive`); wrongly
+    typed fields give a pending with the reason, never a crash (r14)."""
+    try:
+        return _derive(receipt, by_id, root)
+    except _TYPE_ERRORS as exc:
+        return dict(dict.fromkeys(CONCLUSION_KEYS), outcome="pending"), [
+            f"收据或运行文件的字段类型不对，按作废处理（{exc.__class__.__name__}：{exc}）"]
+
+
+def _derive(receipt: dict, by_id: Optional[Dict[str, dict]] = None,
+            root: Optional[Path] = None) -> Tuple[dict, List[str]]:
     """Every conclusion key derived from the evidence alone, and the evidence problems (r12, r13).
 
     The runs are rebuilt from the tool's own files (stage-log headers, construction and cleanup facts, apply
@@ -966,6 +1027,7 @@ def _ledger_problems(receipt: dict, defect: dict) -> List[str]:
     return problems
 
 
+@_void_on_type_error
 def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = None, root: Optional[Path] = None,
                              defect: Optional[dict] = None) -> List[str]:
     """Why an inject receipt cannot be used; [] when it holds (r12, r13).
@@ -1095,11 +1157,17 @@ def injection_summary(root: Path, profile: Profile, cid: str, events: List[dict]
                      "outcome": outcome, "receipt": latest.get("id") if latest else None,
                      "reason": latest.get("reason") if latest else None})
     blocked = [r for r in rows if r["outcome"] == "blocked"]
+    not_applicable = []
+    for defect in skipped:
+        found = _latest_inject(root, receipts, defect, head, snapshot, key, env_fp)
+        not_applicable.append({"defect": defect["id"], "kind": (found[0].get("na_kind") if found else None),
+                               "receipt": found[0].get("id") if found else None})
     return {
         "taken": len(rows),
         "blocked": len(blocked),
         "proven_paths": sorted({r["path"] for r in blocked if r["path"]}),
         "not_applicable": [d["id"] for d in skipped],
+        "not_applicable_rows": not_applicable,
         "samples": rows,
         "proven": bool(rows) and len(blocked) == len(rows),
     }

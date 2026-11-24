@@ -271,9 +271,11 @@ class R5InjectionTest(RepoTestCase):
         _, out, _ = self.verify("--json", expect=0)
         _, receipt, _ = self.inject(defect["id"])
         self.assertEqual(receipt["outcome"], "blocked", receipt.get("reason"))
-        self.assertEqual(self.levels("app")["Q4"], "被证实")
+        self.assertEqual(self.levels("app")["Q4"], "在用")  # r14: no 被证实 level; the injection shows in its own section
+        self.assertEqual(self.injection()[defect["id"]], "blocked")
         Path(json.loads(out)[0]["setup"]["log"]).unlink()
         self.assertNotEqual(self.levels("app")["Q4"], "被证实")
+        self.assertNotEqual(self.injection().get(defect["id"]), "blocked")
 
     def test_adv_r5_v16_environment_failure_is_pending_not_not_applicable(self):
         check = "test -f app/build_input.txt || { echo '找不到本地构建输入 app/build_input.txt'; exit 1; }"

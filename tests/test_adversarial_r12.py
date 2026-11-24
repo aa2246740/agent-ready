@@ -134,9 +134,11 @@ class R12GitConfigTest(R12Base):
 class R12ReviewCasesTest(R12Base):
     def test_adv_r12_2_prefix_construction_outcome_changed(self):
         receipt = self.build("blocked")
-        self.assertEqual(self.levels("app")["Q4"], "被证实")
+        self.assertEqual(self.levels("app")["Q4"], "在用")  # r14: no 被证实 level; the injection shows in its own section
+        self.assertEqual(self.injection()[receipt["defect"]], "blocked")
         self.rewrite(receipt, lambda d: d["prefix"]["construction"].update(outcome="not-applicable"))
         self.assertNotEqual(self.levels("app")["Q4"], "被证实")
+        self.assertNotEqual(self.injection().get(receipt["defect"]), "blocked")
         self.assertNotIn(receipt["id"], self.report()["receipts_used"])
 
     def test_adv_r12_2_manual_mark_with_a_construction_outcome(self):

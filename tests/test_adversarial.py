@@ -177,11 +177,12 @@ class Row3InjectionTest(RepoTestCase):
                                   "--at", "2026-11-20T11:00:00Z")
         self.verify(expect=0)
         self.assertEqual(self.inject(defect["id"])["outcome"], "blocked")
-        self.assertEqual(self.levels("app")["Q4"], "被证实")
+        self.assertEqual(self.levels("app")["Q4"], "在用")  # r14: no 被证实 level; the injection shows in its own section
+        self.assertEqual(self.injection()[defect["id"]], "blocked")
         self.record("correction", "--target", defect["id"], "--set", "path=新的验收路径")
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q4"]["level"], "在用")
-        self.assertEqual(report["proven_paths"], [])
+        self.assertEqual(self.injection()[defect["id"]], "not-run")
 
     def test_adv_switch_asserting_only_the_env_is_not_blocked(self):
         self.write("app/tests/env_only.py", "import os, sys\n# switch_case\nprint('COLLECTED 1')\n"
