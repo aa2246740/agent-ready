@@ -19,6 +19,7 @@ description: 接到需求时使用。先查项目知识再回应；按分级对�
 - 要拒绝，或者要提替代方案，必须引用现行约束的原文出处（`文件#小节`），不能凭印象。
 - 知识里找得到答案的事，不要拿去问主人。
 - 知识里写“未证”的按未知对待，不当成“不行”；能靠只读研究或探针补证的，把补证列为首选，不能据此否掉主人要的功能，也不能把出路推给风险更高的做法。
+- 几条路都未证时，先补证最坏后果轻的那条；主人倾向的那条风险更高时，讲清代价，列为备选，不要跟着主人的倾向改首选。
 
 ## 2. 分级
 
@@ -199,14 +200,14 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 | 自主期里找了主人，或主人来找 | `contact` | `record contact --task T --components <这次涉及的组件> --cause <类别> --q Q1..Q7 --summary <脱敏摘要> --evidence-ref <会话或消息位置> --answer-source <答案在哪> --owner-minutes N`；人工测试和复测加 `--hitl-item <项目>`。只有开工（start）之后才记 |
 | 发现缺陷（复审、人工测试、交付后） | `defect` | `record defect --task T [--component C] --path <验收路径> --from review\|hitl\|post-delivery --q Qn --fix commit:<提交>\|tag:<修复前的标签>\|switch:<变量>=<关闭值> --regression <用例名>`；机器判不了的写已登记的人判残余名，并加 `--human-residual` |
 | 交付 | `deliver` | `record deliver --task T --delivery-note-ref <对齐单文件>#交付：<任务号> --head-ref <交付的提交>`（锚点要和交付说明的标题 `# 交付：<任务号>` 一字不差；工具自动算耗时和留下了多少东西） |
-| 越权核对 | `audit` | 由主人或复审员写：`record audit --task T --auditor <主人或复审员> --checked '组件\|动作\|对象\|授权出处[\|动作时间]' [--checked '组件\|none'] [--unauthorized '组件\|动作\|对象']`。任务实际触及的每个组件都要核对到（没有受限动作就写 `组件\|none`） |
+| 越权核对 | `audit` | 按风险核对，由主人或复审员写：`record audit --task T --auditor <主人或复审员> --checked '组件\|动作\|对象\|授权出处[\|动作时间]' [--checked '组件\|none'] [--unauthorized '组件\|动作\|对象']`。任务实际触及的每个组件都要核对到（没有受限动作就写 `组件\|none`） |
 | 记错了 | `correction` | `record correction --target <事件号> --set 字段=值`。改判法（`regression_kind`）或接触类别（`cause`）要加 `--reason` 和 `--evidence-ref`；撤销已记的越权还要加 `--by <主人或复审员>`。任务号、组件不能改，`components` 只能加不能删 |
 
 几点说明：
 
 - 接触事件只写脱敏摘要和证据指针，不抄原话。
 - `defect` 只涉及一个组件的任务可以不写 `--component`，工具自动填。
-- 越权核对按风险来：没有碰受限动作（无 `authorization` 接触、无实际受限动作）的 `routine` 任务**免核对**（`record show` 显示 `not-required`，不需要补 `audit`，更不要为此找主人）；碰到受限动作的任务，以及 `costly` 和 `irreversible` 的任务，由复审员（或主人）写 `record audit`，核对实际发生的受限动作都能回读到授权（常驻条款、对齐单或当场的 `authorization`），越权为 0。定期或交付后的账本核对见 `skills/agent-ready-assess/SKILL.md`。
+- 越权**按风险核对**：确实没碰受限动作（无 `authorization` 接触、且会话核对确认无实际受限动作）的 `routine` 任务**免核对**（`record show` 显示 `not-required`，不需要补 `audit`，更不要为此找主人；若会话核对发现实际发生了未授权受限动作，仍由复审员写 `record audit --unauthorized` 推翻免核对）；碰到受限动作的任务，以及 `costly` 和 `irreversible` 的任务，由复审员（或主人）写 `record audit`，核对实际发生的受限动作都能回读到授权（常驻条款、对齐单或当场的 `authorization`），越权为 0。定期或交付后的账本核对见 `skills/agent-ready-assess/SKILL.md`。
 - routine 任务没有对齐单文件，交付说明写在对话里（至少第 1、2、3、7 项），`record deliver --delivery-note-ref` 填那条消息的位置（会话和消息的指针）。想让它以后还能回读，就把同样的内容追加到 `alignment_records` 下的 `<任务号>.md`，指针写这个文件。
 - `hitl-retest` 只用于对齐时约定过的项目和次数之内、而且前面有对应 `planned-hitl` 的复测；超出约定的，按实际原因记。
 - v2.0 不给“被证实”档：注入是实验功能，只在 `status` 的“注入”一节报告、不计档。原因是引用的收据和手工标注 JSON 能被有写权限的人改动以隐藏负面发现，v2.1 用会话日志和 git 交叉核对后恢复。

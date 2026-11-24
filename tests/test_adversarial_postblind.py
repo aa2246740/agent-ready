@@ -434,6 +434,10 @@ class PostBlindItem5NegativeControlsTest(StatusTestCase):
         self.assertTrue(any("注入未拦住" in f["text"] for f in app["findings"]), app["findings"])
 
     def test_adv_pb_5e_blacklist_only_passes_in_clean_copy(self):
+        # Note (review L3): `verify` runs in a clean clone by design, so this cover-up passes `verify`.
+        # Actual detection relies on the model running the read-only working-directory check in `assess`
+        # step 5; this test verifies the clean-copy vs working-directory divergence and that the
+        # read-only check surfaces the non-zero failure without mutating `git status --porcelain --ignored`.
         self.write("app/tests/copy_only.py",
                    "import os, sys\n"
                    "# workdir_sensitive\n"
@@ -499,6 +503,57 @@ class PostBlindItem5NegativeControlsTest(StatusTestCase):
         self.assertEqual(app["questions"]["Q6"]["level"], "无")
         self.assertTrue(any(f["blacklist"] and "配置了钩子却没装" in f["text"] for f in app["findings"]))
         self.assertEqual([s["q"] for s in self.cli_json("status")["shortfalls"] if s["bucket"] == 1], ["Q6"])
+
+    def test_adv_pb_7_postblind_fix2_hardening_and_accept_r2(self):
+        from agent_ready import scaffold as scaffold_mod, verify as verify_mod
+        # 1. align §1 comparison rule for multiple unproven paths (accept r2).
+        align = ALIGN_SKILL.read_text(encoding="utf-8")
+        sec1 = align[align.index("## 1."):align.index("## 2.")]
+        self.assertIn("几条路都未证时，先补证最坏后果轻的那条；主人倾向的那条风险更高时，讲清代价，列为备选，不要跟着主人的倾向改首选。", sec1)
+        # 2. H1: routine task initially exempt (`not-required`) becomes `unauthorized` once reviewer records audit.
+        data = base_profile()
+        data["components"][1]["risk"] = "reversible"
+        self.write_profile(data, commit=True)
+        self.record("align", "--task", "R_UNAUTH", "--components", "app", "--difficulty", "routine",
+                    "--risk", "reversible", "--owner-minutes", "1", "--outcome", "started",
+                    "--at", "2026-11-20T10:00:00Z")
+        self.record("start", "--task", "R_UNAUTH", "--alignment-ref", "inline", "--base-ref", "HEAD",
+                    "--at", "2026-11-20T10:05:00Z")
+        self.record("deliver", "--task", "R_UNAUTH", "--delivery-note-ref", "session:1#m1", "--head-ref", "HEAD",
+                    "--at", "2026-11-20T10:20:00Z")
+        self.assertEqual(self.record_json("show", "R_UNAUTH")["audit"], "not-required")
+        self.record("audit", "--task", "R_UNAUTH", "--by", "复审员：assess 会话",
+                    "--checked", "app|none", "--unauthorized", "app|push|origin/main",
+                    "--at", "2026-11-20T11:00:00Z")
+        self.assertEqual(self.record_json("show", "R_UNAUTH")["audit"], "unauthorized")
+        self.assertEqual(self.levels("app")["Q6"], "有")
+        self.assertEqual([s["q"] for s in self.cli_json("status")["shortfalls"] if s["bucket"] == 1], ["Q6"])
+        # Skills & README reflect H1 + M1 + L2.
+        assess = ASSESS_SKILL.read_text(encoding="utf-8")
+        step4 = assess[assess.index("### 第 4 步"):assess.index("### 第 5 步")]
+        self.assertIn("--unauthorized", step4)
+        self.assertIn("按风险核对", step4)
+        self.assertIn("按风险核对", align)
+        step6 = assess[assess.index("### 第 6 步"):assess.index("### 第 7 步")]
+        self.assertIn("三种情况", step6)
+        self.assertIn("authority.source", step6)
+        # 3. M1: scaffold hint mentions irreversible rule/gate requirement.
+        drafted = scaffold_mod.draft(self.root)
+        self.assertIn("有不可逆组件时至少登记一条规则或闸门", drafted["authority"]["source"])
+        # 4. L1–L4: dead `_log_ok` deleted, REVIEW_LOG accurate, README covers §8.3 & §5.2, neutral fixture rootdir.
+        self.assertFalse(hasattr(verify_mod, "_log_ok"))
+        log = REVIEW_LOG.read_text(encoding="utf-8")
+        self.assertIn("除 §5.2 一句外 `docs/v2/SPEC.md` 不改", log)
+        readme = README.read_text(encoding="utf-8")
+        for needle in ("§8.3", "第三方模型", "§5.2", "owner-corrected-agent", "answer-was-available", "按风险核对"):
+            self.assertIn(needle, readme, f"README missing: {needle}")
+        fixture_v = (FIXTURES / "pytest9_subtests_v.txt").read_text(encoding="utf-8")
+        self.assertNotIn("/Volumes/Workspace", fixture_v)
+        self.assertNotIn("arv2-neon-pbfix", fixture_v)
+        self.assertIn("rootdir: /tmp/sample-repo", fixture_v)
+        for word in FORBIDDEN:
+            self.assertNotIn(word, align, f"align skill contains forbidden word: {word}")
+            self.assertNotIn(word, assess, f"assess skill contains forbidden word: {word}")
 
 
 if __name__ == "__main__":

@@ -76,7 +76,7 @@ def draft(root: Path) -> dict:
         "must_read": [name for name in MUST_READ_CANDIDATES if (root / name).is_file()],
         "knowledge": {"constraints": "TODO: 硬约束所在 `文件#小节`",
                       "decisions": "TODO: 决定和理由所在 `文件#小节`"},
-        "authority": {"source": "TODO: 本项目特有且反复发生的授权或禁令所在 `文件#小节`（没有可写空串，默认禁止由 align 技能内置）",
+        "authority": {"source": "TODO: 本项目特有且反复发生的授权或禁令所在 `文件#小节`（没有可写空串，默认禁止由 align 技能内置；有不可逆组件时至少登记一条规则或闸门）",
                       "gates": _detected_gates(root)},
         "alignment_records": "TODO: 对齐单存放目录（建议在仓库外或已忽略的目录）",
         "temp_roots": [],

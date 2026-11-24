@@ -530,10 +530,6 @@ def _log_result(entry: Optional[dict]) -> Optional[dict]:
     return parsed_text(split_log(read[0])[1].decode("utf-8", "replace"), read[1])
 
 
-def _log_ok(entry: Optional[dict]) -> bool:
-    return _log_bytes(entry) is not None
-
-
 _TYPE_ERRORS = (TypeError, AttributeError, KeyError, ValueError, IndexError)
 
 

@@ -1,6 +1,6 @@
 ============================= test session starts ==============================
 platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0 -- /opt/homebrew/opt/python@3.14/bin/python3.14
-rootdir: /Volumes/Workspace/Scratch/tmp/arv2-neon-pbfix/pt9_repo
+rootdir: /tmp/sample-repo
 plugins: anyio-4.13.0
 collecting ... collected 4 items
 
