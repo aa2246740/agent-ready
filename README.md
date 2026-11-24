@@ -7,7 +7,9 @@
 ## 组成
 
 - CLI（只用 Python 标准库，Python 3.9 及以上）：`init`、`validate`、`verify`、`entropy`、`record`、`status`。
-- 技能：[skills/agent-ready-align/SKILL.md](skills/agent-ready-align/SKILL.md)（对齐、交付说明、什么时候记账）。`assess` 技能还没写。
+- 技能：
+  - [skills/agent-ready-align/SKILL.md](skills/agent-ready-align/SKILL.md)：对齐、交付说明、什么时候记账。
+  - [skills/agent-ready-assess/SKILL.md](skills/agent-ready-assess/SKILL.md)：给仓库评七问状态，分首次评估和增量复评（见下面“评估”一节）。
 
 不装也能用：`python3 scripts/agent_ready.py <命令> --repo /path/to/project`。
 
@@ -20,8 +22,8 @@
 | `verify` | 在仓库外用 `git clone --shared --no-checkout` 建一份不在源仓库登记、git 配置独立的副本，检出候选提交，跑 `setup_cmd` 和 `judge.cmd`，按 `timeout_s` 截断，解析通过名单，签发收据，再删掉副本。`judge.safe_in_copy` 不是 `true` 时拒绝运行，记“待证（未确认副本安全）”。清理后核对副本目录已删除、源仓库的 `git worktree list` 和 `.git/config` 没变；不一致就以退出码 3 结束，并写进收据。 |
 | `verify --inject <缺陷事件号>` | 注入测试（手动流程）：按缺陷的 `fix` 造出“修复前的产品 + 现行测试”，只跑这条缺陷的回归用例，判断拦没拦住。取样按组件取最近 2 个机器可判的缺陷，不挑。工具只在补丁冲突时判不适用；其他情况由人判，手工标不适用要加 `--not-applicable <原因> --evidence <证据文件或 文件#小节> --by <谁>`。 |
 | `entropy` | 熵账：必读体积、未跟踪条目、worktree 和分支（已合并、未合并）、临时目录的数量和年龄，超出预算的单列。记录里存预算的哈希和采集口径版本，预算或口径一变就要重跑。 |
-| `record <事件>` | 结果账，只追加，读、校验、写在同一把锁里：`align`、`start`、`status`、`contact`、`defect`、`deliver`、`audit`、`correction`。`record show <任务号>` 按任务折叠（含更正历史），`record summary` 按“难度 × 风险”出摘要。 |
-| `status` | 按机器证据算每个组件七问的状态（无 / 有 / 在用 / 被证实）、待证和人判残余，最多列 3 条“下一块短板”。 |
+| `record <事件>` | 结果账，只追加，读、校验、写在同一把锁里：`align`、`start`、`status`、`contact`、`defect`、`deliver`、`audit`、`correction`。`record show <任务号>` 按任务折叠（含更正历史），`record summary` 按“难度 × 风险”出摘要，`record gaps` 列出对齐单已批准、账上缺 `align` 或 `start` 的任务（只读）。 |
+| `status` | 按机器证据算每个组件七问的状态（无 / 有 / 在用；v2.0 不给“被证实”）、待证和人判残余，最多列 3 条“下一块短板”。`status --report <路径>` 把确定性部分写成固定格式的 Markdown，路径必须在仓库外。 |
 
 ### 裁判运行环境
 
@@ -57,6 +59,68 @@ pytest 只读最后一段 short test summary（测试自己打印的假摘要不
 - 状态目录、副本目录（系统临时目录或 `--copy-root`）不能落在这个仓库的任何一个 worktree 或共享 git 目录里，落在里面就拒绝。
 
 档位（§2.4）只写进状态目录的 `pilot/`，报告里不显示。
+
+## 评估（assess 技能）
+
+评估照 [skills/agent-ready-assess/SKILL.md](skills/agent-ready-assess/SKILL.md) 做，由一个没在这个仓库做过修复的会话来做，最好换一家模型。三条规矩：
+
+- 修评分离；
+- 只读：仓库里只经 `init` 写 profile、经 `record` 写结果账；
+- 不出总分，不显示档位。
+
+**首次评估**，目标 20 分钟，分六步：
+
+1. profile：没有就 `init`，主人确认后才往下做；有就 `validate`。
+2. 确定性检查：`verify`、`entropy`、`status --json`。
+3. Q5 冷启动测验：新会话只读必读文件答 5 道题，评估会话按独立来源判题，写 `quiz.json`。
+4. 结果账核对：对照会话记录找漏记的接触；跑 `record gaps`；routine 任务缺越权核对的，补 `audit --by <本会话的角色和模型>`。
+5. 黑名单和“仅为条目”：模型读代码和配置，只出发现，不改状态格。
+6. 报告：`status --report <状态目录>/report.md` 写第 1–16 节，模型按固定的小节追加第 17–22 节。
+
+等主人确认 profile、裁判运行和熵账，另外计时。
+
+**增量复评**，目标 5 分钟：
+
+- 只对快照变了的组件重跑 `verify`；
+- 读新增的账本事件；
+- 测验失效了才重做；
+- 重新生成报告，第 22 节按格子写出和上次相比变了什么。
+
+`status --report` 的输出格式固定：
+
+- 16 个小节，顺序不变，没有内容的写“无”；
+- 不写时钟时间，所以同一输入两次输出逐字节相同；
+- 两家模型评同一个仓库时，状态格和短板可以逐格比对。
+
+### 冷启动测验文件（rev 2）
+
+`quiz.json`（默认在状态目录下，也可以用 `status --quiz <路径>` 指定）：
+
+- 顶层：`"version": 1`、`"rev": 2`、`snapshot`、`must_read`（每项写 `path`、`sha256`、`bytes`）、`bytes_read`、`answers`、`judge_model`。
+- 每题（`"1"` 到 `"5"`）写这几项：
+  - `ok`：判对了没有；
+  - `source`：新会话写的出处，要能回读；
+  - `excerpt`：新会话给的原文摘录；
+  - `judged_against`：`independent` 或 `must_read_fallback`；
+  - `judge_source`：判题来源，写 `文件#小节`、标签名或 `ledger`。
+
+`status` 按下面的规则核对，不符合的那一题按答错算：
+
+- **摘录**：去掉首尾空白后，要是某个必读文件的原文子串。
+- **独立来源**：要能回读，`文件#小节` 的小节标题要一字不差；而且要是规格 §7.4 规定的那一种：
+  - 第 1 题：标签或发布记录；
+  - 第 2 题：`.agent-ready/profile.json`；
+  - 第 3、5 题：`authority.source` 或 `knowledge` 指向的文件；
+  - 第 4 题：`ledger`。
+- **回退**：只有这个仓库没有这一题的独立来源时才允许。例如没有任何标签，或者还没有结果账。回退的 `judge_source` 要指向必读文件，报告里会注明哪几题是回退。
+
+过闸规则和以前一样：第 3、4 题答对，总分至少 4/5，`bytes_read` 等于必读文件的总字节，`judge_model` 不能空。
+
+**旧格式**（没有 `rev`）照旧能读，`status` 不会报错。但三项新字段按缺失处理，每一题都按答错算，测验不通过，说明里会提示按 rev 2 重做。这样兼容的原因有三条：
+
+- 旧文件没有原文摘录，证明不了新会话真的从必读文件里读到了答案；
+- 旧文件也没写判题用的是不是独立来源；
+- 测验很便宜，快照一变本来就要重做。
 
 ## v2.0 不给“被证实”档
 

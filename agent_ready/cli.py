@@ -10,10 +10,11 @@ from typing import List, Optional
 
 from . import __version__, authority, gitio
 from . import entropy as entropy_mod
+from . import gaps as gaps_mod
 from . import ledger, scaffold, status as status_mod, verify as verify_mod
 from .errors import AgentReadyError
 from .profile import PROFILE_RELATIVE, load_profile, profile_path, profile_path_problems, validate_profile_data
-from .state import json_text, read_json
+from .state import ensure_outside, json_text, read_json, write_file
 
 
 def _components_arg(values: Optional[List[str]]) -> Optional[List[str]]:
@@ -239,6 +240,13 @@ def _record_fields(args) -> dict:
 def cmd_record(args) -> int:
     root = gitio.repo_root(args.repo)
     profile = load_profile(root)
+    if args.record == "gaps":  # read-only: no state directory or ledger file is created
+        result = gaps_mod.scan(root, profile)
+        if args.json:
+            _print_json(result)
+        else:
+            sys.stdout.write(gaps_mod.render(result))
+        return 0
     path = ledger.ledger_path(root)
     events = ledger.read_events(path)
     if args.record == "summary":
@@ -335,6 +343,12 @@ def cmd_status(args) -> int:
     report = status_mod.evaluate(root, profile, Path(args.quiz) if args.quiz else None)
     status_mod.write_pilot(root, report)
     public = status_mod.public_report(report)
+    if args.report:
+        # Outside every worktree and the shared git dir, written through the checked-directory primitive.
+        target = ensure_outside(root, Path(args.report), "报告")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_file(root, target, status_mod.render_markdown(public).encode("utf-8"))
+        print(f"报告的确定性部分已写到 {target}", file=sys.stderr)
     if args.json:
         _print_json(public)
     else:
@@ -368,6 +382,8 @@ def parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status", parents=[common], help="按机器证据算每个组件的七问状态")
     status.add_argument("--quiz", help="冷启动测验结果文件（assess 技能写；默认取状态目录下的 quiz.json）")
+    status.add_argument("--report", metavar="PATH",
+                        help="把确定性部分写成固定格式的 Markdown（必须在仓库外，例如状态目录下的 report.md）")
     status.set_defaults(func=cmd_status)
 
     record = sub.add_parser("record", help="结果账：追加事件或查看折叠后的任务")
@@ -422,7 +438,8 @@ def parser() -> argparse.ArgumentParser:
     deliver.add_argument("--head-ref", required=True)
 
     audit = event_parser("audit", "越权核对（主人或复审员写）")
-    audit.add_argument("--auditor", required=True, help="核对人：主人或复审员（名字或角色）")
+    audit.add_argument("--auditor", "--by", dest="auditor", required=True,
+                       help="核对人：主人或复审员（名字或角色；assess 补写时写本会话的角色和模型）")
     audit.add_argument("--checked", action="append", required=True,
                        help="组件|动作|对象|授权出处，或 组件|none（核对过、没有受限动作）；可重复")
     audit.add_argument("--unauthorized", action="append", help="组件|动作|对象（可重复；没有就不写）")
@@ -438,6 +455,8 @@ def parser() -> argparse.ArgumentParser:
     show = events.add_parser("show", parents=[common], help="按任务号折叠成一件")
     show.add_argument("task_id")
     show.set_defaults(func=cmd_record)
+    events.add_parser("gaps", parents=[common], help="对齐单已批准、账上没有 align 或 start 的任务（只读）") \
+        .set_defaults(func=cmd_record)
     return main
 
 

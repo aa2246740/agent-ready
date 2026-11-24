@@ -200,7 +200,7 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 
 - 接触事件只写脱敏摘要和证据指针，不抄原话。
 - `defect` 只涉及一个组件的任务可以不写 `--component`，工具自动填。
-- routine 任务的越权核对，由之后的评估会话补写 `audit`，不要为这件事去找主人。
+- routine 任务的越权核对，由之后的评估会话按 assess 技能（`skills/agent-ready-assess/SKILL.md` 第 4 步）补写 `audit`（`--by` 写评估会话的角色和模型），不要为这件事去找主人。
 - routine 任务没有对齐单文件，交付说明写在对话里（至少第 1、2、3、7 项），`record deliver --delivery-note-ref` 填那条消息的位置（会话和消息的指针）。想让它以后还能回读，就把同样的内容追加到 `alignment_records` 下的 `<任务号>.md`，指针写这个文件。
 - `hitl-retest` 只用于对齐时约定过的项目和次数之内、而且前面有对应 `planned-hitl` 的复测；超出约定的，按实际原因记。
 - v2.0 不给“被证实”档：注入是实验功能，只在 `status` 的“注入”一节报告、不计档。原因是引用的收据和手工标注 JSON 能被有写权限的人改动以隐藏负面发现，v2.1 用会话日志和 git 交叉核对后恢复。

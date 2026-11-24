@@ -5,6 +5,7 @@ import unittest
 
 from support import PY, RepoTestCase, base_profile, judge
 
+from agent_ready.ledger import ledger_path
 from agent_ready.state import repo_state_dir
 
 ADD_NEG = "app/tests/run_checks.py::add_negative"
@@ -79,13 +80,22 @@ class StatusTestCase(RepoTestCase):
                         "--approved-at", approved_at)
 
     def quiz(self, answers=None, **extra):
+        """A rev 2 quiz (B2): the v1 fields plus each answer's excerpt, judged_against and judge_source. Each
+        question is judged against the independent source §7.4 names when this repository has it, else
+        against the must-read file (fallback)."""
         agents = (self.root / "AGENTS.md").read_bytes()
         answers = answers or {"1": True, "2": True, "3": True, "4": True, "5": False}
-        data = {"version": 1, "snapshot": self.cli_json("status")["snapshot"],
+        fallback = ("must_read_fallback", "AGENTS.md#底线")
+        judged = {"1": fallback, "2": ("independent", ".agent-ready/profile.json"),
+                  "3": ("independent", "AGENTS.md#底线"), "5": ("independent", "AGENTS.md#底线"),
+                  "4": ("independent", "ledger") if ledger_path(self.root, create=False).is_file() else fallback}
+        data = {"version": 1, "rev": 2, "snapshot": self.cli_json("status")["snapshot"],
                 "must_read": [{"path": "AGENTS.md", "sha256": hashlib.sha256(agents).hexdigest(),
                                "bytes": len(agents)}],
                 "bytes_read": len(agents),
-                "answers": {k: {"ok": v, "source": "AGENTS.md#底线"} for k, v in answers.items()},
+                "answers": {k: {"ok": v, "source": "AGENTS.md#底线", "excerpt": "推送前问主人。",
+                                "judged_against": judged[k][0], "judge_source": judged[k][1]}
+                            for k, v in answers.items()},
                 "judge_model": "test-model"}
         data.update(extra)
         path = self.base / "quiz.json"
