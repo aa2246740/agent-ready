@@ -355,23 +355,52 @@ def _preflight(profile: Profile, cid: str) -> Optional[Tuple[str, str]]:
     return None
 
 
-def _run_in_copy(root: Path, copy: Copy, judge: dict, env: Dict[str, str], log_stem: str) -> dict:
+LOG_TOOL = "agent-ready"
+
+
+def split_log(data: bytes) -> Tuple[Optional[dict], bytes]:
+    """(header, output) of a log the tool wrote: the first line is a JSON header with `tool: agent-ready`."""
+    head, _, body = data.partition(b"\n")
+    try:
+        header = json.loads(head.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None, data
+    return (header, body) if isinstance(header, dict) and header.get("tool") == LOG_TOOL else (None, data)
+
+
+def _stamp_log(root: Path, path: Path, stage: str, command: str, result, identity: dict) -> Tuple[dict, bytes]:
+    """Put the run's own facts (stage, command, exit code, timeout, time, whose run) in a JSON header line at
+    the top of its log, inside the hash (r13), and return the receipt entry and the raw output."""
+    output = path.read_bytes()
+    header = dict(identity, tool=LOG_TOOL, stage=stage, command=command, exit_code=result.exit_code,
+                  timed_out=result.timed_out, elapsed_s=result.elapsed_s)
+    data = json.dumps(header, ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n" + output
+    write_file(root, path, data, mode="atomic")
+    return {"exit_code": result.exit_code, "timed_out": result.timed_out, "elapsed_s": result.elapsed_s,
+            "log": str(path), "log_sha256": hashlib.sha256(data).hexdigest()}, output
+
+
+def _write_fact(root: Path, path: Path, key: str, value, identity: dict) -> None:
+    """A tool-written JSON fact file (construction or cleanup of one run), carrying whose run it is."""
+    write_file(root, path, json_text(dict(identity, tool=LOG_TOOL, **{key: value})).encode("utf-8"), mode="atomic")
+
+
+def _run_in_copy(root: Path, copy: Copy, judge: dict, env: Dict[str, str], log_stem: str,
+                 identity: Optional[dict] = None) -> dict:
     """Run setup_cmd then judge.cmd in the copy; logs are `<state>/receipts/<log_stem>.{setup,judge}.log`."""
+    identity = identity or {}
     timeout = judge["timeout_s"]
     record: Dict[str, object] = {"setup": None, "passed_names": sorted(set(env) | {"PWD"})}  # runner adds PWD
     setup_cmd = (judge.get("setup_cmd") or "").strip()
     if setup_cmd:
         setup = run_shell(setup_cmd, copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.setup.log",
                           open_log=lambda path: open_write(root, path))
-        record["setup"] = {"exit_code": setup.exit_code, "timed_out": setup.timed_out, "elapsed_s": setup.elapsed_s,
-                           "log": str(setup.log), "log_sha256": hashlib.sha256(setup.log.read_bytes()).hexdigest()}
+        record["setup"], _ = _stamp_log(root, setup.log, "setup", setup_cmd, setup, identity)
         if setup.exit_code != 0:
             return record
     run = run_shell(judge["cmd"], copy.repo, env, timeout, receipts_dir(root) / f"{log_stem}.judge.log",
                     open_log=lambda path: open_write(root, path))
-    output = run.log.read_bytes()
-    record["run"] = {"exit_code": run.exit_code, "timed_out": run.timed_out, "elapsed_s": run.elapsed_s,
-                     "log": str(run.log), "log_sha256": hashlib.sha256(output).hexdigest()}
+    record["run"], output = _stamp_log(root, run.log, "judge", judge["cmd"], run, identity)
     record["_text"] = output.decode("utf-8", "replace")
     record["result"] = parsed_text(record["_text"], record["run"]["log_sha256"])
     return record
@@ -463,7 +492,7 @@ def _log_result(entry: Optional[dict]) -> Optional[dict]:
     read = _log_read(entry)
     if read is None or read[1] != entry["log_sha256"]:  # type: ignore[index]
         return None
-    return parsed_text(read[0].decode("utf-8", "replace"), read[1])
+    return parsed_text(split_log(read[0])[1].decode("utf-8", "replace"), read[1])
 
 
 def _log_ok(entry: Optional[dict]) -> bool:
@@ -478,7 +507,10 @@ def raw_log_problems(root: Path, receipt: dict) -> List[str]:
     data = _log_bytes(run)
     if data is None:
         return ["原始运行日志不见了或哈希对不上"]
-    again = structured_result(root, receipt["commit"], data.decode("utf-8", "replace"), run["log_sha256"])
+    header, output = split_log(data)
+    if header is None or (header.get("exit_code"), header.get("timed_out")) != (run.get("exit_code"), run.get("timed_out")):
+        return ["收据里的退出码或超时和日志头写的不一致"]
+    again = structured_result(root, receipt["commit"], output.decode("utf-8", "replace"), run["log_sha256"])
     stored = receipt.get("result") or {}
     differing = [key for key in RESULT_KEYS if again.get(key) != stored.get(key)]
     if differing:
@@ -537,7 +569,9 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
     copy = make_copy(root, commit, work_root)
     try:
         findings = [{"q": "Q3", "blacklist": True, "text": text} for text in rerun_findings(judge, copy.repo)]
-        ran = _run_in_copy(root, copy, judge, run_env(copy, judge), receipt["id"])
+        ran = _run_in_copy(root, copy, judge, run_env(copy, judge), receipt["id"],
+                           {"receipt": receipt["id"], "component": cid, "commit": commit, "snapshot": receipt["snapshot"],
+                            "judge_key": receipt["judge_key"]})
     finally:
         receipt["cleanup"] = remove_copy(root, copy, before)
     text = ran.pop("_text", None)
@@ -667,9 +701,20 @@ def machine_defects(events: List[dict], cid: str, evidence_check=None) -> List[d
     return [{k: v for k, v in d.items() if not k.startswith("_")} for _, d in defects]
 
 
-# Every key of an inject receipt that states a conclusion (r12). Re-reading derives all of them from the
-# evidence and requires the stored values to be equal, key by key; no other conclusion key may appear.
+# Every key of an inject receipt, in four classes (r13). Anything else voids the receipt.
+LEDGER_KEYS = ("component", "defect", "defect_sha256", "fix", "path", "case", "commit", "snapshot", "judge_key",
+               "judge", "safe_in_copy", "entry", "environment", "current_receipt")   # (a) re-derived
+EVIDENCE_KEYS = ("current_run", "prefix", "by", "na_reason", "evidence")             # (b) bound in tool files
 CONCLUSION_KEYS = ("outcome", "na_kind", "na_evidence", "construction.outcome", "prefix.construction.outcome")
+CONCLUSION_TOP = ("outcome", "na_kind", "na_evidence", "construction")                # (c) derived from (a)(b)
+META_KEYS = ("schema", "id", "kind", "created_at", "created_ns", "elapsed_s", "tools", "worktree_dirty", "reason",
+             "pending", "findings", "cleanup_ok")                                    # (d) metadata and wording
+RECEIPT_KEYS = frozenset(LEDGER_KEYS + EVIDENCE_KEYS + CONCLUSION_TOP + META_KEYS)
+RUN_KEYS = ("construction", "setup", "run", "result", "cleanup")                     # rebuilt from files
+RUN_META = ("environment", "passed_names")
+MANUAL_KEYS = ("by", "na_reason", "evidence")
+IDENTITY_KEYS = ("receipt", "defect", "defect_sha256", "case", "component", "commit", "snapshot", "judge_key",
+                 "env_fp", "current_receipt")
 _CONCLUSION_NAMES = {"outcome", "na_kind", "na_evidence", "verdict"}
 
 
@@ -697,6 +742,81 @@ def _stray_conclusions(value, path: str = "") -> List[str]:
     return found
 
 
+def _stored_receipts_dir(root: Path) -> Path:
+    return repo_state_dir(root, create=False) / "receipts"
+
+
+def _fact_file(path: Path) -> Tuple[Optional[dict], Optional[str]]:
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, f"{path.name} 读不了或不是 JSON"
+    if not isinstance(data, dict) or data.get("tool") != LOG_TOOL:
+        return {}, f"{path.name} 不是工具写的"
+    return data, None
+
+
+def _stage_file(path: Path) -> Tuple[Optional[dict], Optional[dict], Optional[str]]:
+    """(receipt entry, header, problem) for one stage log, rebuilt from the file; (None, None, None) if absent."""
+    read = _log_read({"log": str(path), "log_sha256": "-"})
+    if read is None:
+        return None, None, None
+    header, _ = split_log(read[0])
+    if header is None:
+        return None, None, f"{path.name} 没有工具写的日志头"
+    entry = {key: header.get(key) for key in ("exit_code", "timed_out", "elapsed_s")}
+    entry.update(log=str(path), log_sha256=read[1])
+    return entry, header, None
+
+
+def rebuild_part(directory: Path, stem: str) -> Tuple[Optional[dict], List[dict], List[str]]:
+    """One run (`<receipt>-current` or `<receipt>-prefix`) rebuilt only from the tool's own files (r13):
+    (record with RUN_KEYS, identity headers, problems). Whether a stage ran is whether its file exists."""
+    part: dict = {}
+    headers: List[dict] = []
+    problems: List[str] = []
+    construction, problem = _fact_file(directory / f"{stem}.construction.json")
+    if construction is not None:
+        part["construction"] = construction.get("construction")
+        headers.append(construction)
+    for key, stage in (("setup", "setup"), ("run", "judge")):
+        entry, header, problem = _stage_file(directory / f"{stem}.{stage}.log")
+        if problem:
+            problems.append(problem)
+        if entry is not None:
+            part[key] = entry
+            headers.append(header or {})
+    if part.get("run"):
+        part["result"] = _log_result(part["run"])
+    cleanup, problem = _fact_file(directory / f"{stem}.cleanup.json")
+    if problem:
+        problems.append(problem)
+    if cleanup is not None:
+        part["cleanup"] = cleanup.get("cleanup")
+        headers.append(cleanup)
+    return (part or None), headers, problems
+
+
+def _rebuilt(receipt: dict, root: Path) -> Tuple[dict, List[dict], List[str]]:
+    directory = _stored_receipts_dir(root)
+    rid = receipt.get("id")
+    current, current_headers, problems = rebuild_part(directory, f"{rid}-current")
+    prefix, prefix_headers, more = rebuild_part(directory, f"{rid}-prefix")
+    return {"current_run": current, "prefix": prefix}, current_headers + prefix_headers, problems + more
+
+
+def _identity_of(receipt: dict, headers: List[dict]) -> dict:
+    """Whose run this is: from the hashed headers when there are runs, else from the receipt."""
+    identity = {key: receipt.get(key) for key in IDENTITY_KEYS}
+    identity["receipt"] = receipt.get("id")
+    identity["env_fp"] = env_fingerprint(receipt.get("environment") or {})
+    for header in headers:
+        identity.update({key: header[key] for key in IDENTITY_KEYS if key in header})
+    return identity
+
+
 def _reparsed(entry: dict) -> Optional[dict]:
     """The result of a stored run re-parsed from its own log (names missing from the commit dropped as stored)."""
     result = _log_result(entry.get("run"))
@@ -707,42 +827,36 @@ def _reparsed(entry: dict) -> Optional[dict]:
     return result
 
 
-def _current_from_evidence(receipt: dict, by_id: Dict[str, dict]) -> Tuple[Optional[bool], bool, List[str]]:
-    """(the case passes on the current version — None when undecidable, its setup passed, evidence problems)."""
-    case = receipt.get("case", "")
-    if receipt.get("current_receipt"):
-        reused = by_id.get(receipt["current_receipt"])
-        if reused is None:
-            return None, False, ["引用的现行套件收据不见了"]
-        problems = []
-        setup = reused.get("setup")
-        if setup and not _log_ok(setup):
-            problems.append("引用的现行套件收据的 setup 日志不见了或哈希不对")
-        again = _reparsed(reused)
-        if again is None:
-            problems.append("引用的现行套件收据的 judge 日志不见了或哈希不对")
-        if reused.get("outcome") != "ran" or not (reused.get("cleanup") or {}).get("ok") \
-                or any(f.get("blacklist") for f in reused.get("findings") or []):
-            problems.append("引用的现行套件收据没跑通、清理失败或命中黑名单")
-        if problems:
-            return None, False, problems
-        clean = not evidence_problems(again, (reused.get("run") or {}).get("exit_code"))
-        return case in again["passed"] and clean, not setup or setup.get("exit_code") == 0, []
-    current = receipt.get("current_run") or {}
-    if not current:
-        return None, False, ["缺现行版本的证据"]
+def _reused_problems(root: Path, identity: dict, reused: Optional[dict]) -> List[str]:
+    """The verify receipt an injection relied on must be this sample's (`identity`) and still hold in full (r13)."""
+    if reused is None:
+        return ["引用的现行套件收据不见了"]
+    problems = []
+    for key in ("component", "commit", "snapshot", "judge_key"):
+        if reused.get(key) != identity.get(key):
+            problems.append(f"引用的现行套件收据的 {key} 和这次注入不一致")
+    if reused.get("kind") != "verify" or reused.get("safe_in_copy") is not True:
+        problems.append("引用的不是 safe_in_copy 的 verify 收据")
+    if env_fingerprint(reused.get("environment") or {}) != identity.get("env_fp"):
+        problems.append("引用的现行套件收据的环境和这次注入不一致")
+    if reused.get("outcome") != "ran" or not (reused.get("cleanup") or {}).get("ok") \
+            or any(f.get("blacklist") for f in reused.get("findings") or []) \
+            or not (reused.get("evidence") or {}).get("ok"):
+        problems.append("引用的现行套件收据没跑通、证据作废、清理失败或命中黑名单")
+    problems.extend(f"引用的现行套件收据：{p}" for p in raw_log_problems(root, reused))
+    return problems
+
+
+def _current_from_part(current: dict, case: str) -> Tuple[Optional[bool], bool, List[str]]:
     setup = current.get("setup")
-    if setup and not _log_ok(setup):
-        return None, False, ["现行版本运行的 setup 日志不见了或哈希不对"]
-    setup_ok = not setup or setup.get("exit_code") == 0
-    if not setup_ok:
+    if setup and setup.get("exit_code") != 0:
         return None, False, []
-    again = _reparsed(current)
-    if again is None:
-        return None, setup_ok, ["现行版本运行的 judge 日志不见了或哈希不对"]
-    if run_problems(dict(current, result=again)) or _targeted_problem(again, case):
-        return None, setup_ok, []
-    return case in again["passed"], setup_ok, []
+    result = current.get("result")
+    if not current.get("run") or result is None:
+        return None, True, ["现行版本的定向运行没有 judge 日志"]
+    if run_problems({"run": current["run"], "result": result}) or _targeted_problem(result, case):
+        return None, True, []
+    return case in result["passed"], True, []
 
 
 def _manual_problems(receipt: dict) -> List[str]:
@@ -755,131 +869,204 @@ def _manual_problems(receipt: dict) -> List[str]:
     return []
 
 
-def derive_injection_conclusion(receipt: dict, by_id: Optional[Dict[str, dict]] = None) -> Tuple[dict, List[str]]:
-    """Every conclusion key (CONCLUSION_KEYS) derived from the receipt's evidence, and the evidence problems (r12).
+def derive_injection_conclusion(receipt: dict, by_id: Optional[Dict[str, dict]] = None,
+                                root: Optional[Path] = None) -> Tuple[dict, List[str]]:
+    """Every conclusion key derived from the evidence alone, and the evidence problems (r12, r13).
 
-    Evidence: the manual mark (by, reason, `file#section`), the current-version evidence (a reused verify receipt
-    re-read in full, or the targeted run's logs), the tool's own apply log re-classified, and the pre-fix run's
-    setup and judge logs re-judged by `prefix_verdict`, with both cleanups. What the receipt claims is not used.
+    The runs are rebuilt from the tool's own files (stage-log headers, construction and cleanup facts, apply
+    log); the case and the referenced verify receipt come from the hashed headers. When run evidence exists it
+    decides, whatever else the receipt holds (a manual mark included), so a not-blocked result follows the
+    evidence. Without any run, a manual mark decides; with nothing at all, the injection is pending.
     """
     by_id = by_id or {}
     derived: dict = dict.fromkeys(CONCLUSION_KEYS)
-    ran_keys = [key for key in ("current_receipt", "current_run", "prefix", "construction") if receipt.get(key)]
-    if any(receipt.get(key) is not None for key in ("by", "na_reason", "evidence")):  # a manual mark
-        problems = _manual_problems(receipt)
-        if ran_keys:
-            problems.append(f"手工标注的不适用不能带运行证据（{', '.join(ran_keys)}）")
-        derived.update(outcome="not-applicable", na_kind="manual")
+    rebuilt, headers, problems = _rebuilt(receipt, root) if root is not None else ({"current_run": None, "prefix": None}, [], [])
+    identity = _identity_of(receipt, headers)
+    case = identity.get("case") or ""
+    current, prefix = rebuilt["current_run"], rebuilt["prefix"]
+    reused_id = identity.get("current_receipt")
+    if current is None and prefix is None and not reused_id:
+        if any(receipt.get(key) is not None for key in MANUAL_KEYS):
+            derived.update(outcome="not-applicable", na_kind="manual")
+            return derived, problems + _manual_problems(receipt)
+        derived["outcome"] = "pending"  # nothing ran (preflight, rerun blacklist)
         return derived, problems
     derived["outcome"] = "pending"
-    prefix = receipt.get("prefix")
-    if not (receipt.get("current_receipt") or receipt.get("current_run")):
-        return derived, ([f"没有现行版本的证据，却有 {', '.join(ran_keys)}"] if ran_keys else [])  # nothing ran
-    passes, setup_ok, problems = _current_from_evidence(receipt, by_id)
-    if problems or not passes:
-        if prefix or receipt.get("construction"):
-            problems = problems + ["现行版本这条用例没有干净地通过，却有修复前产品的构造或运行"]
+    if current is not None:
+        passes, setup_ok, more = _current_from_part(current, case)
+        if reused_id:
+            more = more + ["既有现行版本的定向运行，又引用了现行套件收据"]
+    else:
+        more = _reused_problems(root, identity, by_id.get(reused_id)) if root is not None else ["回读缺仓库位置"]
+        reused = by_id.get(reused_id) or {}
+        setup = reused.get("setup")
+        passes = not more and case in (_reparsed(reused) or {}).get("passed", [])
+        setup_ok = not setup or setup.get("exit_code") == 0
+    problems = problems + more
+    if more or not passes:
+        if prefix is not None:
+            problems.append("现行版本这条用例没有干净地通过，却有修复前产品的构造或运行")
         return derived, problems
-    if not isinstance(prefix, dict):
-        return derived, ["现行版本通过了，却缺修复前产品的构造记录"]
-    construction = prefix.get("construction") or {}
+    construction = (prefix or {}).get("construction")
+    if construction is None:
+        return derived, problems + ["现行版本通过了，却缺修复前产品的构造记录"]
+    ran_prefix = bool(prefix.get("setup") or prefix.get("run"))
     log = construction.get("evidence_log")
     if log:
         kind, problem = apply_log_conclusion(log, receipt.get("id"))
-        problems = [problem] if problem else []
-        if prefix.get("run"):
-            problems.append("补丁没打上，却有修复前产品的运行")
+        problems = problems + ([problem] if problem else []) + (["补丁没打上，却有修复前产品的运行"] if ran_prefix else [])
         if kind == "conflict":
             derived.update({"outcome": "not-applicable", "na_kind": "tool", "na_evidence": log,
                             "construction.outcome": "not-applicable", "prefix.construction.outcome": "not-applicable"})
         else:
             derived.update({"construction.outcome": "pending", "prefix.construction.outcome": "pending"})
         return derived, problems
-    if not prefix.get("run"):  # construction stopped before a run, for a reason other than a failed patch
+    if construction.get("outcome"):  # stopped before a run, for a reason other than a failed patch
         derived.update({"construction.outcome": "pending", "prefix.construction.outcome": "pending"})
-        return derived, []
-    problems = [f"修复前产品运行的 {part} 日志不见了或哈希不对" for part in ("setup", "run")
-                if prefix.get(part) and not _log_ok(prefix[part])]
+        return derived, problems + (["构造停下了，却有修复前产品的运行"] if ran_prefix else [])
+    if not ran_prefix:
+        return derived, problems + ["构造成功了，却没有修复前产品的运行日志"]
     if construction.get("method") == "switch" and not construction.get("product_readers"):
-        problems.append("缺开关影响产品行为的证据")
-    elif construction.get("method") != "switch" and not (construction.get("diff_stat") or "").strip():
-        problems.append("缺修复前产品与现行产品的差异证据")
-    if problems:
-        return derived, problems
-    verdict = prefix_verdict(prefix.get("setup"), prefix["run"], _log_result(prefix["run"]) or {}, receipt.get("case", ""),
-                             setup_ok, _log_text(prefix.get("setup")), _log_text(prefix["run"]))
-    cleanups = [part.get("cleanup") or {} for part in (receipt.get("current_run") or {}, prefix) if part]
+        return derived, problems + ["缺开关影响产品行为的证据"]
+    if construction.get("method") != "switch" and not (construction.get("diff_stat") or "").strip():
+        return derived, problems + ["缺修复前产品与现行产品的差异证据"]
+    verdict = prefix_verdict(prefix.get("setup"), prefix.get("run"), prefix.get("result") or {}, case, setup_ok,
+                             _log_text(prefix.get("setup")), _log_text(prefix.get("run")))
+    cleanups = [part.get("cleanup") or {} for part in (current, prefix) if part]
     outcome = verdict["outcome"]
     if outcome == "blocked" and not all(c.get("ok") for c in cleanups):
         outcome = "pending"  # a failed cleanup never proves anything
     derived["outcome"] = outcome
-    return derived, []
+    return derived, problems
 
 
-def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = None) -> List[str]:
-    """Why an inject receipt cannot be used; [] when it holds (r12).
+def _record_problems(key: str, stored, rebuilt: Optional[dict]) -> List[str]:
+    stored = stored or None
+    if stored is None and rebuilt is None:
+        return []
+    if not isinstance(stored, dict) or rebuilt is None:
+        return [f"收据的 {key} 和工具写的运行文件对不上（{'收据里没有' if stored is None else '没有对应的文件'}）"]
+    problems = [f"收据的 {key}.{name} 不在清单里" for name in stored if name not in RUN_KEYS + RUN_META]
+    problems.extend(f"收据的 {key}.{name} 和工具写的文件不一致" for name in RUN_KEYS
+                    if (stored.get(name) or None) != (rebuilt.get(name) or None))
+    return problems
 
-    Whatever the receipt says (pending included), the conclusion is derived from the evidence
-    (`derive_injection_conclusion`); every key in CONCLUSION_KEYS must equal the derived value, and no other
-    conclusion-named key may appear anywhere in the receipt.
+
+def _ledger_problems(receipt: dict, defect: dict) -> List[str]:
+    """(a) fields re-derived from the ledger's defect and the receipt's own judge (r13)."""
+    problems = []
+    for key, value in (("defect", defect.get("id")), ("case", defect.get("regression")), ("path", defect.get("path")),
+                       ("fix", defect.get("fix")), ("component", defect.get("component")),
+                       ("defect_sha256", defect_digest(defect))):
+        if receipt.get(key) != value:
+            problems.append(f"收据的 {key} 和账上的缺陷不一致")
+    judge = receipt.get("judge") if isinstance(receipt.get("judge"), dict) else {}
+    if receipt.get("judge_key") != judge_key(judge) or receipt.get("entry") != judge.get("cmd"):
+        problems.append("收据的 judge_key 或 entry 和它记下的裁判配置不一致")
+    return problems
+
+
+def inject_evidence_problems(receipt: dict, by_id: Optional[Dict[str, dict]] = None, root: Optional[Path] = None,
+                             defect: Optional[dict] = None) -> List[str]:
+    """Why an inject receipt cannot be used; [] when it holds (r12, r13).
+
+    Every key belongs to one of four classes (LEDGER_KEYS re-derived, EVIDENCE_KEYS bound in tool files,
+    conclusions derived from both, META_KEYS); any other key voids the receipt. The runs are rebuilt from the
+    tool's own files and must equal the stored records; the identity in the hashed headers must equal the
+    receipt; with `defect`, the ledger fields must equal the ledger; the conclusions must equal the derived
+    ones key by key; and no conclusion-named key may appear outside CONCLUSION_KEYS.
     """
-    derived, problems = derive_injection_conclusion(receipt, by_id)
+    derived, problems = derive_injection_conclusion(receipt, by_id, root)
     problems = list(problems)
+    problems.extend(f"收据里有清单以外的键 {key}" for key in sorted(set(receipt) - RECEIPT_KEYS))
+    if root is not None:
+        rebuilt, headers, _ = _rebuilt(receipt, root)
+        for key in ("current_run", "prefix"):
+            problems.extend(_record_problems(key, receipt.get(key), rebuilt[key]))
+        expected = (rebuilt["prefix"] or {}).get("construction")
+        if (receipt.get("construction") or None) != (expected or None):
+            problems.append("收据顶层的 construction 和修复前产品的构造记录不一致")
+        identity = _identity_of(receipt, [])
+        for header in headers:
+            for key in IDENTITY_KEYS:
+                if key in header and header[key] != identity.get(key):
+                    problems.append(f"收据的 {key} 和工具写的运行文件里的不一致")
+        if any(receipt.get(key) is not None for key in MANUAL_KEYS) and (rebuilt["current_run"] or rebuilt["prefix"]
+                                                                         or receipt.get("current_receipt")):
+            problems.append("手工标注的不适用不能带运行证据")
+    if defect is not None:
+        problems.extend(_ledger_problems(receipt, defect))
     for key in CONCLUSION_KEYS:
         if _field(receipt, key) != derived[key]:
             problems.append(f"收据的结论字段 {key} 是 {_field(receipt, key)!r}，按证据推出的是 {derived[key]!r}")
     problems.extend(f"收据里有清单以外的结论字段 {path}" for path in _stray_conclusions(receipt))
-    return problems
+    return list(dict.fromkeys(problems))
 
 
-def manual_not_applicable(receipts: List[dict]) -> List[dict]:
+def manual_not_applicable(root: Path, receipts: List[dict]) -> List[dict]:
     """Manually marked not-applicable injections, newest per defect, with whether their evidence still holds."""
     latest: Dict[str, dict] = {}
     for receipt in receipts:
         if receipt.get("kind") == "inject" and receipt.get("na_kind") == "manual":
             latest[receipt.get("defect")] = receipt
+    by_id = {x.get("id"): x for x in receipts}
     return [{"defect": r.get("defect"), "receipt": r.get("id"), "component": r.get("component"), "by": r.get("by"),
              "reason": r.get("na_reason"), "evidence": (r.get("evidence") or {}).get("path", "") + (
                  f"#{r['evidence']['anchor']}" if (r.get("evidence") or {}).get("anchor") else ""),
-             "valid": not inject_evidence_problems(r, {x.get("id"): x for x in receipts})} for r in latest.values()]
+             "valid": not inject_evidence_problems(r, by_id, root)} for r in latest.values()]
 
 
-def _same_sample(receipt: dict, defect: dict, head: str, snapshot: str, key: str, env_fp: str) -> bool:
-    return (receipt.get("kind") == "inject" and receipt.get("schema") == RECEIPT_SCHEMA
-            and receipt.get("defect") == defect["id"] and receipt.get("defect_sha256") == defect_digest(defect)
-            and receipt.get("commit") == head and receipt.get("snapshot") == snapshot
-            and receipt.get("judge_key") == key and env_fingerprint(receipt.get("environment") or {}) == env_fp)
+def _belongs(identity: dict, defect: dict, head: str, snapshot: str, key: str, env_fp: str) -> bool:
+    return (identity.get("defect") == defect["id"] and identity.get("defect_sha256") == defect_digest(defect)
+            and identity.get("commit") == head and identity.get("snapshot") == snapshot
+            and identity.get("judge_key") == key and identity.get("env_fp") == env_fp)
 
 
-def _latest_inject(receipts: List[dict], defect: dict, head: str, snapshot: str, key: str,
+def _latest_inject(root: Path, receipts: List[dict], defect: dict, head: str, snapshot: str, key: str,
                    env_fp: str) -> Optional[Tuple[dict, str]]:
     """(receipt, outcome) of the injection that counts for this sample, or None.
 
-    A not-blocked result derived from intact evidence on this snapshot and defect content stays until either
-    changes (N15), even when the receipt itself was altered (r12: findings follow the evidence); otherwise the
-    newest receipt that passes the re-read counts.
+    A not-blocked result derived from intact run evidence on this snapshot and defect content stays until either
+    changes (N15), whatever the receipt itself says (r12, r13: findings follow the evidence, and the sample is
+    taken from the hashed run files, not from the receipt's fields); otherwise the newest receipt that passes
+    the full re-read counts.
     """
     by_id = {r.get("id"): r for r in receipts}
-    valid, stuck = [], []
-    for receipt in receipts:
-        if not _same_sample(receipt, defect, head, snapshot, key, env_fp):
-            continue
-        derived, problems = derive_injection_conclusion(receipt, by_id)
-        if not problems and derived["outcome"] == "not-blocked":
-            stuck.append(receipt)
-        if not inject_evidence_problems(receipt, by_id):
-            valid.append(receipt)
-    if stuck:
-        return stuck[-1], "not-blocked"
+    stuck = _not_blocked_evidence(root, by_id, defect, head, snapshot, key, env_fp)
+    if stuck is not None:
+        return by_id.get(stuck["id"]) or stuck, "not-blocked"
+    valid = [r for r in receipts if r.get("kind") == "inject" and r.get("schema") == RECEIPT_SCHEMA
+             and _belongs(_identity_of(r, []), defect, head, snapshot, key, env_fp)
+             and not inject_evidence_problems(r, by_id, root, defect)]
     return (valid[-1], valid[-1]["outcome"]) if valid else None
 
 
-def injection_sample(defects: List[dict], receipts: List[dict], head: str, snapshot: str, key: str,
+def _not_blocked_evidence(root: Path, by_id: Dict[str, dict], defect: dict, head: str, snapshot: str, key: str,
+                          env_fp: str) -> Optional[dict]:
+    """The newest pre-fix run, found from the tool's own files alone, whose hashed identity is this sample and
+    whose intact evidence derives not-blocked (r13). No field of any receipt JSON can hide it."""
+    directory = _stored_receipts_dir(root)
+    found = None
+    for path in sorted(directory.glob("*-prefix.construction.json")) if directory.is_dir() else []:
+        header, problem = _fact_file(path)
+        if not header or problem:
+            continue
+        stand_in = {k: header.get(k) for k in IDENTITY_KEYS if k != "receipt"}
+        stand_in.update(id=header.get("receipt"), reason="回归用例在修复前的产品上跑了，而且仍然通过（按运行证据）")
+        if not _belongs(dict(stand_in, env_fp=header.get("env_fp")), defect, head, snapshot, key, env_fp):
+            continue
+        derived, problems = derive_injection_conclusion(stand_in, by_id, root)
+        if not problems and derived["outcome"] == "not-blocked":
+            found = stand_in
+    return found
+
+
+def injection_sample(root: Path, defects: List[dict], receipts: List[dict], head: str, snapshot: str, key: str,
                      env_fp: str) -> Tuple[List[dict], List[dict]]:
     """(sample members newest first, skipped not-applicable). Up to 2 members, no picking (§2.5.2)."""
     members, skipped = [], []
     for defect in defects:
-        latest = _latest_inject(receipts, defect, head, snapshot, key, env_fp)
+        latest = _latest_inject(root, receipts, defect, head, snapshot, key, env_fp)
         if latest and latest[1] == "not-applicable":
             skipped.append(defect)
             continue
@@ -893,12 +1080,12 @@ def injection_summary(root: Path, profile: Profile, cid: str, events: List[dict]
     head = gitio.head(root) or ""
     judge = profile.judge(cid) or {}
     snapshot, key, env_fp = code_snapshot(root, profile), judge_key(judge), env_fingerprint(env_record(judge))
-    members, skipped = injection_sample(machine_defects(events, cid, evidence_checker(root)), receipts, head, snapshot,
-                                        key, env_fp)
+    members, skipped = injection_sample(root, machine_defects(events, cid, evidence_checker(root)), receipts, head,
+                                        snapshot, key, env_fp)
     by_id = {r.get("id"): r for r in receipts}
     rows = []
     for defect in members:
-        found = _latest_inject(receipts, defect, head, snapshot, key, env_fp)
+        found = _latest_inject(root, receipts, defect, head, snapshot, key, env_fp)
         latest, outcome = found if found else (None, "not-run")
         if latest and outcome == "blocked" and latest.get("current_receipt"):
             current = by_id.get(latest["current_receipt"])
@@ -969,7 +1156,8 @@ def apply_log_conclusion(entry: Optional[dict], receipt_id: Optional[str]) -> Tu
     return kind, None
 
 
-def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect: dict, log_stem: str = "") -> dict:
+def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect: dict, log_stem: str = "",
+                     identity: Optional[dict] = None) -> dict:
     """Make the copy the pre-fix product. Returns {method, ..., outcome?: not-applicable|pending, reason}."""
     kind, target = parse_fix(defect.get("fix"))  # type: ignore[misc]
     regression = defect.get("regression", "")
@@ -1018,12 +1206,13 @@ def construct_prefix(root: Path, profile: Profile, cid: str, copy: Copy, defect:
     if not paths:
         construction.update({"outcome": "pending", "reason": "修复里没有产品（非测试）路径，造不出修复前的产品"})
         return construction
-    patch = gitio.copy_git(root, "diff", "--binary", "--no-renames", "--no-textconv", "--no-ext-diff", ref_a, ref_b,
-                           "--", *paths)
+    # Made in the copy with the isolated configuration and explicit prefixes (r13): no local diff.noprefix.
+    patch = gitio.copy_git(copy.repo, "diff", "--binary", "--no-renames", "--no-textconv", "--no-ext-diff",
+                           "--src-prefix=a/", "--dst-prefix=b/", ref_a, ref_b, "--", *paths)
     failure = _apply_patch(copy.repo, patch, reverse=reverse)
     if failure is not None:
         log = receipts_dir(root) / f"{log_stem}.apply.log"
-        data = json.dumps(failure, ensure_ascii=False).encode("utf-8") + b"\n" + patch
+        data = json.dumps(dict(identity or {}, **failure), ensure_ascii=False).encode("utf-8") + b"\n" + patch
         write_file(root, log, data, mode="atomic")
         evidence = {"log": str(log), "log_sha256": hashlib.sha256(data).hexdigest()}
         last = (failure["stderr"].strip().splitlines() or ["—"])[-1]
@@ -1055,26 +1244,34 @@ def _targeted_problem(result: dict, case: str) -> Optional[str]:
 
 
 def _targeted_run(root: Path, profile: Profile, cid: str, commit: str, case: str, work_root: Optional[Path],
-                  log_stem: str, construct: Optional[dict] = None) -> dict:
-    """Run one case in a fresh copy (optionally after building the pre-fix product)."""
+                  log_stem: str, construct: Optional[dict] = None, identity: Optional[dict] = None) -> dict:
+    """Run one case in a fresh copy (optionally after building the pre-fix product).
+
+    Every fact of the run lands in a tool-written file (r13): the stage logs' headers, and
+    `<log_stem>.construction.json` / `<log_stem>.cleanup.json`; each carries `identity`.
+    """
+    identity = identity or {}
     judge = profile.judge(cid)
     before = gitio.registry(root)
     copy = make_copy(root, commit, work_root)
     outcome: dict = {}
+    directory = receipts_dir(root)
     try:
         extra: Dict[str, str] = {}
         if construct is not None:
-            built = construct_prefix(root, profile, cid, copy, construct, log_stem)
+            built = construct_prefix(root, profile, cid, copy, construct, log_stem, identity)
             outcome["construction"] = built
+            _write_fact(root, directory / f"{log_stem}.construction.json", "construction", built, identity)
             extra.update(built.get("env") or {})
             if built.get("outcome"):
                 return outcome
         extra[CASE_ENV] = case
         outcome["environment"] = env_record(judge, extra)
-        outcome.update(_run_in_copy(root, copy, judge, run_env(copy, judge, extra), log_stem))
+        outcome.update(_run_in_copy(root, copy, judge, run_env(copy, judge, extra), log_stem, identity))
         outcome.pop("_text", None)
     finally:
         outcome["cleanup"] = remove_copy(root, copy, before)
+        _write_fact(root, directory / f"{log_stem}.cleanup.json", "cleanup", outcome["cleanup"], identity)
     return outcome
 
 
@@ -1102,7 +1299,8 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     snapshot = code_snapshot(root, profile)
     receipts = load_receipts(root)
     env_fp = env_fingerprint(env_record(judge))
-    members, _ = injection_sample(machine_defects(events, cid, check), receipts, head, snapshot, judge_key(judge), env_fp)
+    members, _ = injection_sample(root, machine_defects(events, cid, check), receipts, head, snapshot, judge_key(judge),
+                                  env_fp)
     if defect_id not in [m["id"] for m in members]:
         raise AgentReadyError(f"取样不挑：组件 {cid} 当前应取 {[m['id'] for m in members]}，不是 {defect_id}")
     evidence_path, evidence_anchor = split_pointer(evidence or "")
@@ -1112,7 +1310,7 @@ def inject(root: Path, profile: Profile, defect_id: str, *, not_applicable: Opti
     if not_applicable is not None and (evidence_sha is None or not (by or "").strip() or not not_applicable.strip()):
         raise AgentReadyError("手工标“不适用”必须带 --by（谁）、原因和 --evidence（能回读的证据文件，或 `文件#小节`）")
     if not_applicable is not None:
-        found = _latest_inject(receipts, defect, head, snapshot, judge_key(judge), env_fp)
+        found = _latest_inject(root, receipts, defect, head, snapshot, judge_key(judge), env_fp)
         if found is not None and found[1] == "not-blocked":
             raise AgentReadyError(f"{defect_id} 在当前快照上注入过而且没拦住（{found[0]['id']}），不能改标不适用；"
                                   "快照或缺陷内容变了以后重新注入")
@@ -1177,13 +1375,13 @@ def run_problems(ran: dict) -> List[str]:
     return problems
 
 
-def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id):
+def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id, identity=None):
     """Does the case pass on the current version? (None = cannot tell, details)."""
     current, problems = current_receipt(root, profile, cid, receipts, snapshot, head)
     clean = current is not None and not any(f.get("blacklist") for f in current.get("findings") or [])
     if clean and not problems and current.get("outcome") == "ran" and (current.get("evidence") or {}).get("ok"):
         return case in current["result"]["passed"], {"receipt": current["id"]}
-    ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-current")
+    ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-current", identity=identity)
     result = ran.get("result")
     if ran.get("setup") and ran["setup"].get("exit_code") != 0:
         return None, {"run": ran, "reason": "现行版本的 setup 没过"}
@@ -1203,8 +1401,9 @@ _ENVIRONMENT = re.compile(r"No such file or directory|not found|找不到|缺少
 
 
 def _log_text(entry: Optional[dict]) -> str:
+    """A log's output (without the tool's header line); '' when it does not hold."""
     data = _log_bytes(entry)
-    return data.decode("utf-8", "replace") if data is not None else ""
+    return split_log(data)[1].decode("utf-8", "replace") if data is not None else ""
 
 
 def _current_setup_ok(current: dict, receipts: List[dict]) -> bool:
@@ -1288,7 +1487,12 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
         for text in reruns:
             out["findings"].append({"q": "Q3", "blacklist": True, "text": text})  # type: ignore[union-attr]
         return pending("命中失败重跑黑名单，注入结果不可信", "去掉失败重跑参数后重做 verify 和注入")
-    passes, current = _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id)
+    judge = profile.judge(cid) or {}
+    identity = {"receipt": receipt_id, "defect": defect["id"], "defect_sha256": defect_digest(defect), "case": case,
+                "component": cid, "commit": head, "snapshot": snapshot, "judge_key": judge_key(judge),
+                "env_fp": env_fingerprint(env_record(judge))}
+    passes, current = _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id,
+                                      identity)
     out["current_receipt"] = current.get("receipt")
     out["current_run"] = current.get("run") or {}
     if passes is None:
@@ -1296,7 +1500,8 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
     if not passes:
         # Not "not-blocked": nothing about the pre-fix product was shown (r5 ruling 5).
         return pending(f"现行版本这条用例没通过：{case}", "先让现行版本通过这条回归，再做注入")
-    ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-prefix", construct=defect)
+    ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-prefix", construct=defect,
+                        identity=dict(identity, current_receipt=current.get("receipt")))
     out["prefix"] = ran
     construction = ran.get("construction") or {}
     out["construction"] = construction
@@ -1308,14 +1513,11 @@ def _run_injection(root, profile, cid, defect, case, head, snapshot, receipts, w
         return pending(construction["reason"],
                        construction.get("how") or "更正这条缺陷的 fix，或让修复提交只含能判清的产品和测试路径")
     current_setup_ok = _current_setup_ok(current, receipts)
-    out["current_setup_ok"] = current_setup_ok
     verdict = prefix_verdict(ran.get("setup"), ran.get("run"), ran.get("result") or {}, case, current_setup_ok,
                              _log_text(ran.get("setup")), _log_text(ran.get("run")))
     out.update({"outcome": verdict["outcome"], "reason": verdict["reason"]})
     if verdict["outcome"] == "pending":
         return pending(verdict["reason"], verdict.get("how") or "核对后重做注入")
-    failure = (ran.get("result") or {}).get("failed", {}).get(case)
-    out["case_result"] = failure
     if out["outcome"] == "not-blocked":
         out["findings"].append({"q": "Q4", "blacklist": False,  # type: ignore[union-attr]
                                 "text": f"注入未拦住 {defect['id']}：{out['reason']}"})

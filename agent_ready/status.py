@@ -179,8 +179,8 @@ class Evaluation:
                     continue
                 if receipt.get("outcome") == "pending" or receipt.get("pending"):
                     since = since or receipt.get("created_at")
-                elif receipt.get("outcome") == "blocked" and receipt.get("defect_sha256") == digest \
-                        and not inject_evidence_problems(receipt, by_id):  # r6 ruling 12
+                elif receipt.get("outcome") == "blocked" and receipt.get("defect_sha256") == digest and current \
+                        and not inject_evidence_problems(receipt, by_id, self.root, current):  # r6 ruling 12, r13
                     since = None
         return since
 
@@ -871,7 +871,7 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
                                  evaluation.entropy_now["findings"], evaluation.evidence_check),
         "ledger_problems": list(dict.fromkeys(issue["text"] for issue in evaluation.issues)),
         "downgrades": downgrades(evaluation.raw_events, evaluation.evidence_check),
-        "manual_not_applicable": manual_not_applicable(evaluation.receipts),
+        "manual_not_applicable": manual_not_applicable(root, evaluation.receipts),
         "receipts_used": sorted(set(evaluation.used_receipts)),
     }
 

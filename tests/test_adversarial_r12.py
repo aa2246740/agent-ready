@@ -77,7 +77,8 @@ class R12Base(RepoTestCase):
 
     def problems(self, data):
         by_id = {r.get("id"): r for r in verify.load_receipts(self.root)}
-        return verify.inject_evidence_problems(data, by_id)
+        # Since r13 the re-read rebuilds the runs from the tool's files under the repository's state directory.
+        return verify.inject_evidence_problems(data, by_id, self.root)
 
     def report(self):
         return self.cli_json("status")
