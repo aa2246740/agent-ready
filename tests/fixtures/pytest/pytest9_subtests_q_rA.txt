@@ -1,0 +1,14 @@
+...s                                                                 [100%]
+==================================== PASSES ====================================
+___________________________ SubTestSuite.test_pairs ____________________________
+----------------------------- Captured stdout call -----------------------------
+uuu
+_______________________ SubTestSuite.test_single_subtest _______________________
+----------------------------- Captured stdout call -----------------------------
+u
+=========================== short test summary info ============================
+PASSED tests/test_subtests.py::SubTestSuite::test_pairs
+PASSED tests/test_subtests.py::SubTestSuite::test_plain
+PASSED tests/test_subtests.py::SubTestSuite::test_single_subtest
+SKIPPED [1] tests/test_subtests.py:17: optional
+3 passed, 1 skipped, 4 subtests passed in 0.01s

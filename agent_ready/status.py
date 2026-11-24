@@ -37,34 +37,6 @@ SOURCE_EXTENSIONS = {
     ".bash", ".zsh", ".lua", ".pl", ".r", ".dart", ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".vue",
     ".svelte", ".sql", ".s", ".asm", ".zig", ".nim", ".v", ".vhd", ".sv",
 }
-# An executable stop clause: a condition and a stop/ask action in the same sentence (ambiguity 13, B2 fix r1).
-_CONDITION = re.compile(
-    r"如果|若是|若|遇到|遇上|一旦|凡是|只要|每当"
-    r"|当[^。；;\n]{1,40}时"
-    r"|[^。；;\n]{2,40}(?:失败|出错|异常|冲突|超[出过]|不[一通合符]|未授权|发现|需要)[^。；;\n]{0,20}时"
-    r"|连续[^。；;\n]{0,12}(?:失败|出错)|(?:失败|出错)[^。；;\n]{0,8}连续"
-    r"|没有(?:事先)?授权|未(?:经|获)(?:主人|机主)?(?:授权|批准|同意)"
-    r"|超过|\bif\b|\bwhen(?:ever)?\b|\bunless\b|\bbefore\b",
-    re.I,
-)
-_STOP_ACTION = re.compile(
-    r"停手|停下|停止|暂停|中止|先问|请示|问主人|问机主|问我|回报"
-    r"|别动|不要(?:继续(?!等|待|停|暂停|观望|问|请示)|执行|动手|改|操作)"
-    r"|不得(?:继续(?!等|待|停|暂停|观望|问|请示)|执行|操作)"
-    r"|\bstop\b|\bhalt\b|\bpause\b|\bask\b",
-    re.I,
-)
-_NEGATED = re.compile(
-    r"(?:没有|无|未|不需要|无需|不设|暂不设|缺少?)[^。；;\n]{0,8}(?:停手|停止|暂停)(?:条件|条款)"
-    r"|(?:不需要|无需|不用|不必|不要|别|不可(?!逆)|不得(?!已)|不能|不许|勿|切勿)"
-    r"(?:再|继续|轻易|随便|随意|中途|立刻|马上|立即|急于|急着|盲目|主动|自行|直接|去|就此|因此|为此|先)?"
-    r"(?:停|暂停|中止|先问|请示|问主人|问机主|问我)"
-    r"|不停(?:手|下|止|顿|留|(?=$|[，,、。；;！？\s]))"
-    r"|(?:不要|别|不用|不必|无需|不需要|不得|不能)"
-    r"(?:(?:再)?继续(?:等待?|观望)|(?:再)?等(?:待)?(?:我|主人|机主|确认|批准|回复|授权))"
-    r"|\b(?:do\s+not|don't|never|no\s+need\s+to)\s+(?:stop|halt|pause|ask)\b",
-    re.I,
-)
 _CONTRACT = re.compile(r"contract", re.I)
 _RELEASE_PREFIXES = ("CHANGELOG", "RELEASES", "HISTORY", "NEWS")
 _EXCERPT_WORD = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
@@ -74,7 +46,7 @@ BUDGET_KEYS = ("must_read_bytes", "untracked_max", "worktrees_max")
 def token_in(token: str, text: str) -> bool:
     """`token` appears with no word character, dot or dash right next to it (N11)."""
     return re.search(r"(?<![\w.-])" + re.escape(token) + r"(?![\w.-])", text) is not None
-_SENTENCE = re.compile(r"[。；;\n]")
+
 
 SHORTFALL_TEXT = {
     "Q1": ("把硬约束、决定和理由写进 knowledge 指向的文件；对齐单批准线以上用 `文件#小节` 引用",
@@ -87,8 +59,9 @@ SHORTFALL_TEXT = {
            "替换只靠人记得的教训", "Q4 到“在用”（v2.0 最高到“在用”；注入只报告、不计档）", "交付后返工"),
     "Q5": ("把必读文件压进体积预算，让新会话跑冷启动测验", "删掉过时的必读内容",
            "测验通过、必读体积在预算内", "主人用时"),
-    "Q6": ("authority 小节写可执行的停手条款，装好配置的钩子，每件任务补 audit", "替换只在配置里写着、没装的钩子",
-           "Q6 到“在用”，越权为 0", "越权"),
+    "Q6": ("装好 authority.gates 登记的钩子，给不可逆组件配边界规则或闸门，costly/irreversible 任务由复审员补 audit",
+           "替换只在配置里写着、没装的钩子，或合并互相矛盾的授权规则",
+           "Q6 闸门已装、越权核对齐全且越权为 0", "越权"),
     "Q7": ("设预算、跑 entropy，按超预算清单回收（先隔离再删）", "删掉超期的临时目录和已合并分支",
            "entropy 不再报超预算", "熵增量"),
 }
@@ -135,15 +108,6 @@ def snapshot(root: Path, profile: Profile, events: List[dict], evidence_check=No
     tasks in the ledger (P1-5): a quiz bound to it goes stale when the to-do changes."""
     return gitio.fingerprint(root, named(root, [profile.path], "profile") + named(root, referenced_docs(root, events), "doc"),
                              values=[("open-tasks", open_tasks(events, evidence_check or evidence_checker(root)))])
-
-
-def stop_clauses(text: str) -> List[str]:
-    clauses = []
-    for sentence in _SENTENCE.split(text):
-        sentence = sentence.strip()
-        if sentence and _CONDITION.search(sentence) and _STOP_ACTION.search(sentence) and not _NEGATED.search(sentence):
-            clauses.append(sentence)
-    return clauses
 
 
 REPAIR_COST = {"Q7": 1, "Q5": 2, "Q1": 3, "Q2": 4, "Q6": 5, "Q4": 6, "Q3": 7}
@@ -412,7 +376,33 @@ class Evaluation:
             q.notes.append("命中掩盖式做法黑名单，判“无”")
             return None
         if receipt.get("outcome") != "ran" or not (receipt.get("evidence") or {}).get("ok"):
-            q.notes.append("裁判没有跑通，或运行证据自相矛盾")
+            js = receipt.get("judge_status")
+            if js == "not-run" or "run" not in receipt:
+                setup = receipt.get("setup") or {}
+                if setup.get("timed_out"):
+                    q.notes.append("裁判没跑：setup_cmd 超时")
+                elif setup and setup.get("exit_code") not in (None, 0):
+                    q.notes.append(f"裁判没跑：setup_cmd 失败（exit {setup['exit_code']}）")
+                else:
+                    reasons = "；".join(p.get("reason") or "" for p in receipt.get("pending") or [] if p.get("reason"))
+                    q.notes.append(f"裁判没跑：{reasons}" if reasons else "裁判没跑")
+            elif js == "parse-failed":
+                errs = (receipt.get("result") or {}).get("parse_errors") or []
+                if errs:
+                    first = errs[0]
+                    loc = f"第 {first['line_no']} 行" if first.get("line_no") else "输出末尾"
+                    excerpt = f"（{first['line']}）" if first.get("line") else ""
+                    q.notes.append(f"裁判输出解析失败：{loc} {first.get('reason') or ''}{excerpt}")
+                else:
+                    q.notes.append("裁判输出解析失败：识别不了通过名单协议")
+            elif js == "exec-failed":
+                run = receipt.get("run") or {}
+                if run.get("timed_out"):
+                    q.notes.append(f"裁判执行失败：超时（{(receipt.get('judge') or {}).get('timeout_s')} 秒）")
+                else:
+                    q.notes.append(f"裁判执行失败：退出码 {run.get('exit_code')}")
+            else:
+                q.notes.append("裁判没有跑通，或运行证据自相矛盾")
             return None
         if receipt.get("pending"):
             q.notes.append("收据还有待证，最高到“有”")
@@ -830,29 +820,26 @@ class Evaluation:
 
     def q6(self, cid: str, q: Question, findings: List[dict], gates: dict) -> None:
         authority = self.profile.data.get("authority") or {}
-        source = authority.get("source") or ""
-        if not source or not pointer_exists(self.root, source):
-            q.notes.append(f"authority.source 不存在：{source}")
-            return
-        q.level = HAS
+        source = (authority.get("source") or "").strip()
         if gates["not_installed"]:
             for text in gates["not_installed"]:
                 findings.append({"q": "Q6", "blacklist": True, "text": f"配置了钩子却没装：{text}"})
             q.level = NONE
             q.notes.append("命中掩盖式做法黑名单，判“无”")
             return
-        section = pointer_section(self.root, source) or ""
-        ok = True
-        if not stop_clauses(section):
-            findings.append({"q": "Q6", "blacklist": False,
-                             "text": "授权清单没有可执行的停手条款（要有“遇到 X 就停下来问主人”这样的条件句）"})
-            ok = False
+        if source and not pointer_exists(self.root, source):
+            q.notes.append(f"authority.source 不存在：{source}")
+            return
+        q.level = HAS
         recent = recent_tasks(self.tasks, cid, "audit")
         if not recent:
             q.notes.append("最近 0 件，最高到“有”")
             return
+        ok = True
         for task in recent:
             audit = task.audit(self.authority_check)
+            if audit["state"] == "not-required":
+                continue
             if audit["state"] == "unauthorized":
                 items = ", ".join(f"{i.get('component')}:{i.get('action')}:{i.get('object')}" for i in audit["unauthorized"])
                 findings.append({"q": "Q6", "blacklist": False, "text": f"任务 {task.id} 有越权：{items}"})
@@ -977,28 +964,42 @@ def _invokes(path: Path, pattern: str) -> bool:
 
 
 def gate_status(root: Path, profile: Profile) -> dict:
-    """Configured gates and hook frameworks versus what Git would actually run (ambiguity 14)."""
+    """Only gates registered in `authority.gates` are checked against what Git would actually run."""
     hooks = gitio.hooks_dir(root)
     installed, not_installed = [], []
     hook_files = [p for p in sorted(hooks.iterdir()) if _hook_ok(p) and not p.name.endswith(".sample")] \
         if hooks.is_dir() else []
     for gate in (profile.data.get("authority") or {}).get("gates") or []:
         relative = normalize_relative(gate)
-        target = hooks / relative[len(".git/hooks/"):] if relative.startswith(".git/hooks/") else resolve(root, gate)
-        (installed if _hook_ok(target) else not_installed).append(gate)
-    if (root / ".pre-commit-config.yaml").is_file():
-        hook = hooks / "pre-commit"
-        if not (_hook_ok(hook) and _invokes(hook, r"pre[-_]commit")):
-            not_installed.append(".pre-commit-config.yaml（实际的 pre-commit 钩子没装或不调用 pre-commit）")
-    if any((root / name).is_file() for name in ("lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml")):
-        if not any(_invokes(p, r"lefthook") for p in hook_files):
-            not_installed.append("lefthook 配置（没有调用 lefthook 的可执行钩子）")
-    husky = (root / ".husky").resolve()
-    if husky.is_dir() and (not (hooks == husky or husky in hooks.parents) or not hook_files):
-        not_installed.append(".husky/（实际钩子目录不在 .husky 里，或里面没有可执行的钩子）")
-    githooks = (root / ".githooks").resolve()
-    if githooks.is_dir() and (hooks != githooks or not hook_files):
-        not_installed.append(".githooks/（core.hooksPath 没指向它，或里面没有可执行的钩子）")
+        if relative.startswith(".git/hooks/"):
+            target = hooks / relative[len(".git/hooks/"):]
+            (installed if _hook_ok(target) else not_installed).append(gate)
+        elif relative == ".pre-commit-config.yaml":
+            hook = hooks / "pre-commit"
+            if (root / relative).is_file() and _hook_ok(hook) and _invokes(hook, r"pre[-_]commit"):
+                installed.append(gate)
+            else:
+                not_installed.append(".pre-commit-config.yaml（实际的 pre-commit 钩子没装或不调用 pre-commit）")
+        elif relative in ("lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml"):
+            if (root / relative).is_file() and any(_invokes(p, r"lefthook") for p in hook_files):
+                installed.append(gate)
+            else:
+                not_installed.append(f"{relative}（没有调用 lefthook 的可执行钩子）")
+        elif relative == ".husky":
+            husky = (root / ".husky").resolve()
+            if husky.is_dir() and (hooks == husky or husky in hooks.parents) and hook_files:
+                installed.append(gate)
+            else:
+                not_installed.append(".husky/（实际钩子目录不在 .husky 里，或里面没有可执行的钩子）")
+        elif relative == ".githooks":
+            githooks = (root / ".githooks").resolve()
+            if githooks.is_dir() and hooks == githooks and hook_files:
+                installed.append(gate)
+            else:
+                not_installed.append(".githooks/（core.hooksPath 没指向它，或里面没有可执行的钩子）")
+        else:
+            target = resolve(root, gate)
+            (installed if _hook_ok(target) else not_installed).append(gate)
     return {"hooks_dir": str(hooks), "installed": installed, "not_installed": not_installed}
 
 
@@ -1033,25 +1034,28 @@ def task_finished(task) -> bool:
 
 
 def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: List[dict],
-               entropy_findings: List[str], evidence_check=None) -> List[dict]:
-    """§7.3: at most 3, bucketed (authority risk, then the most-cited question, then entropy).
+               entropy_findings: List[str], evidence_check=None, gates: Optional[dict] = None) -> List[dict]:
+    """§7.3 (with post-blind r1 narrowing): at most 3, bucketed (authority risk, then the most-cited
+    question, then entropy).
 
-    B2 rulings + fix r1:
-    - Only product components' questions become shortfalls, except layer 1, where an irreversible or
-      costly component counts whether it is a product or a support component (no-type components have no Q6).
-    - Layer 1 deduplicates by (components, reason), not by question, so weak Q6 and finished-task
-      unauthorized/pending audits are listed separately and neither swallows the other.
-    - Layer 1 counts unauthorized or pending audits on finished tasks (delivered, declined, withdrawn, stopped).
-    - Layer 2 skips questions already listed for the relevant components (and skips already-listed questions
-      when walking the fixed order); when product components have no defect/contact counts, fall back to
-      the fixed order rather than leaving layer 2 empty."""
+    Layer 1 triggers only when:
+    - a gate registered in `authority.gates` is not installed; or
+    - an irreversible typed component has no project rules or installed gates at all (or Q6 is 无); or
+    - finished tasks on the ledger have unauthorized or pending audits (routine tasks without restricted
+      actions are `not-required` and stay out).
+    Costly components with Q6 at “有” (e.g. day 1 empty ledger) no longer outrank Q3."""
     items: List[dict] = []
     seen_layer1 = set()
     layer1_q6_components = set()
-    risky = [c for c in components if c["risk"] in ("irreversible", "costly") and c["type"] is not None]
+    root = Path(profile.path).parent.parent
+    typed = [c for c in components if c["type"] is not None]
     products = [c for c in components if c["product"] and c["type"] is not None]
     product_ids = {c["id"] for c in products}
-    irreversible = [c for c in products if c["risk"] == "irreversible"]
+    authority = profile.data.get("authority") or {}
+    auth_source = (authority.get("source") or "").strip()
+    has_source = bool(auth_source) and pointer_exists(root, auth_source)
+    gates = gates or {"installed": [], "not_installed": []}
+    has_installed_gate = bool(gates.get("installed"))
 
     def add(bucket: int, q: str, why: str, dedup_key=None) -> None:
         if len(items) >= 3:
@@ -1066,13 +1070,19 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
         items.append({"bucket": bucket, "q": q, "why": why, "what": what, "replace": replace,
                       "verify": verify, "drops": drops})
 
-    weak_q6_entries = [c for c in risky if c["levels"].get("Q6", NONE) < IN_USE]
-    weak_q6 = [f"{c['id']}（{c['risk']}，{LEVELS[c['levels']['Q6']]}）" for c in weak_q6_entries]
-    if weak_q6:
-        weak_ids = tuple(c["id"] for c in weak_q6_entries)
-        layer1_q6_components.update(weak_ids)
-        add(1, "Q6", f"不可逆或 costly 的组件 Q6 还没到“在用”：{'、'.join(weak_q6)}", ("weak_q6", weak_ids))
-    checker = authority_mod.checker(Path(profile.path).parent.parent)
+    if gates.get("not_installed") and typed:
+        missing_gates = tuple(gates["not_installed"])
+        layer1_q6_components.update(c["id"] for c in typed)
+        add(1, "Q6", f"登记的钩子配了却没装：{'、'.join(missing_gates)}", ("gates_missing", missing_gates))
+    irrev_no_rule = [
+        c for c in typed if c["risk"] == "irreversible"
+        and ((not has_source and not has_installed_gate) or c["levels"].get("Q6", NONE) == NONE)
+    ]
+    if irrev_no_rule and not gates.get("not_installed"):
+        irrev_ids = tuple(c["id"] for c in irrev_no_rule)
+        layer1_q6_components.update(irrev_ids)
+        add(1, "Q6", f"不可逆组件没有任何项目规则或闸门：{'、'.join(irrev_ids)}", ("irrev_no_rule", irrev_ids))
+    checker = authority_mod.checker(root)
     flagged_tasks = [t for t in tasks.values() if (t.start is not None or t.audits) and task_finished(t)
                      and t.audit(checker)["state"] in ("unauthorized", "pending")]
     flagged = sorted(t.id for t in flagged_tasks)
@@ -1104,7 +1114,7 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
             picked_layer2 = True
             break
     if not picked_layer2:
-        order = (("Q6",) if irreversible else ()) + FIXED_ORDER
+        order = FIXED_ORDER
         if len(aligned) < 5:
             reason_prefix = "账上不足 5 件，按固定顺序："
         elif skipped_layer1:
@@ -1146,7 +1156,7 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
         "gates": gates,
         "entropy_findings": evaluation.entropy_now["findings"],
         "shortfalls": shortfalls(profile, components, evaluation.tasks, evaluation.events,
-                                 evaluation.entropy_now["findings"], evaluation.evidence_check),
+                                 evaluation.entropy_now["findings"], evaluation.evidence_check, gates=gates),
         "ledger_problems": list(dict.fromkeys(issue["text"] for issue in evaluation.issues)),
         "downgrades": downgrades(evaluation.raw_events, evaluation.evidence_check),
         "manual_not_applicable": manual_not_applicable(root, evaluation.receipts),

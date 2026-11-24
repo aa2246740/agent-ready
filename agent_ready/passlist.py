@@ -30,12 +30,18 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _SESSION = re.compile(r"^=+ test session starts =+$")
 _SUMMARY = re.compile(r"^=+ short test summary info =+$")
 _BANNER = re.compile(r"^=+ .* =+$")
-_COUNTS = r"(?:no tests ran|\d+ [a-z]+(?:, \d+ [a-z]+)*)"
+_COUNT_PHRASE = (
+    r"(?:subtests?\s+(?:passed|failed|skipped|xfailed|xpassed|errors?)"
+    r"|passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|reruns?)"
+)
+_COUNTS = r"(?:no tests ran|\d+ " + _COUNT_PHRASE + r"(?:, \d+ " + _COUNT_PHRASE + r")*)"
 _FINAL = re.compile(r"^(?:=+ )?(" + _COUNTS + r") in [0-9.]+s(?: \([^)]*\))?(?: =+)?$")
-_COUNT = re.compile(r"(\d+) (passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|rerun)")
+_FINAL_CANDIDATE = re.compile(r"^(?:=+\s*)?(?:\d+\s+[A-Za-z]|no tests ran).*\bin\s+[0-9.]+s(?:\s*\([^)]*\))?(?:\s*=+)?$")
+_COUNT = re.compile(r"(\d+) (" + _COUNT_PHRASE + r")")
 _COLLECTED_HEADER = re.compile(r"collected (\d+) items?(?: / (\d+) deselected)?")
 _WORDS = ("PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS")
 _SUMMARY_LINE = re.compile(r"^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS) (.+)$")
+_SUBFAILED_LINE = re.compile(r"^SUBFAILED(?:\[[^\]]*\])?(?:\s*\([^)]*\))?\s+(.+)$")
 _PERCENT = re.compile(r"\s*\[\s*\d+%\]$")
 _PROTOCOL_LINE = re.compile(r"^(PASS|FAIL|SKIP|ERROR|DESELECTED) (\S.*)$")
 _PROTOCOL_COLLECTED = re.compile(r"^COLLECTED (\d+)$")
@@ -152,6 +158,7 @@ class JudgeOutput:
         self.collection_source = ""
         self.final_counts: Optional[Dict[str, int]] = None
         self.problems: List[str] = []
+        self.parse_errors: List[dict] = []
         self.fail_aliases: set = set()
         self.names_missing = False
         self.ambiguous: List[dict] = []
@@ -197,6 +204,7 @@ class JudgeOutput:
                           "source": self.collection_source},
             "final_counts": self.final_counts,
             "problems": self.problems,
+            "parse_errors": self.parse_errors,
             "names_missing": self.names_missing,
             "ambiguous": self.ambiguous,
         }
@@ -256,12 +264,29 @@ def _is_pytest(lines: List[str]) -> bool:
     return any(_SESSION.match(line) or _SUMMARY.match(line) or _FINAL.match(line) for line in lines)
 
 
+def _count_key(kind: str) -> str:
+    parts = kind.split()
+    if len(parts) == 2:
+        sub = "error" if parts[1].startswith("error") else parts[1]
+        return f"subtests_{sub}"
+    if kind.startswith("error"):
+        return "error"
+    if kind.startswith("warning"):
+        return "warning"
+    if kind.startswith("rerun"):
+        return "rerun"
+    return kind
+
+
 def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
     result.protocol = "pytest"
     in_summary = False
     summed_skips = 0
     statuses: Dict[str, set] = {}
     verbose_names: List[str] = []
+    regular_failed: set = set()
+    subfailed_entries = 0
+    bad_final: Optional[Tuple[int, str]] = None
     header_count = header_deselected = None
     section = "start"  # start -> progress (after the session banner) -> other sections
     # Only the LAST short test summary is pytest's own; earlier ones were printed by tests (N13).
@@ -280,9 +305,13 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
         if final:
             counts: Dict[str, int] = {}
             for number, kind in _COUNT.findall(final.group(1)):
-                key = "error" if kind.startswith("error") else ("warning" if kind.startswith("warning") else kind)
+                key = _count_key(kind)
                 counts[key] = counts.get(key, 0) + int(number)
             result.final_counts = counts
+            in_summary = False
+            continue
+        if _FINAL_CANDIDATE.match(line) and (section in ("start", "progress", "summary") or index >= len(lines) - 3):
+            bad_final = (index + 1, line)
             in_summary = False
             continue
         if _BANNER.match(line):
@@ -297,6 +326,18 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
         if in_summary:
             match = _SUMMARY_LINE.match(line)
             if not match:
+                subfail = _SUBFAILED_LINE.match(line)
+                if subfail:
+                    rest = subfail.group(1)
+                    chosen = _resolve("FAILED", rest, verbose, titles)
+                    if chosen is None:
+                        result.ambiguous.append({"word": "FAILED", "line": rest[:300],
+                                                 "candidates": [c[0] for c in split_candidates(rest)]})
+                        continue
+                    name, tail = chosen
+                    message = tail.split(" - ", 1)[1] if " - " in tail else ""
+                    _record(result, "FAILED", name, message, statuses)
+                    subfailed_entries += 1
                 continue
             word, rest = match.groups()
             if word == "SKIPPED":
@@ -315,6 +356,8 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
                 name, tail = chosen
             message = tail.split(" - ", 1)[1] if " - " in tail else ""
             _record(result, word, name, message, statuses)
+            if word == "FAILED":
+                regular_failed.add(name)
             continue
         # `-v` per-test line: "<nodeid> STATUS [...] [ NN%]"
         if section in ("start", "progress") and "::" in line and _PERCENT.search(line):
@@ -324,6 +367,8 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
                 verbose_names.append(name)
                 if word != "SKIPPED" or name not in result.skipped:
                     _record(result, word, name, "", statuses)
+                if word == "FAILED":
+                    regular_failed.add(name)
     counts = result.final_counts or {}
     result.skipped_count = counts.get("skipped", max(summed_skips, len(set(result.skipped))))
     result.deselected_count = counts.get("deselected", header_deselected or 0)
@@ -343,15 +388,25 @@ def _parse_pytest(lines: List[str], result: JudgeOutput) -> None:
     # (pending), not "zero passes" and not a contradiction.
     result.names_missing = counts.get("passed", 0) > 0 and not result.passed and not verbose_names
     if result.final_counts is None:
-        result.problems.append("pytest 输出没有最后的计数行，核对不了收集数")
+        if bad_final is not None:
+            lineno, raw = bad_final
+            result.parse_errors.append({"line_no": lineno, "line": raw[:200], "reason": "pytest 汇总行格式解析不了"})
+            result.problems.append(f"第 {lineno} 行解析失败（pytest 汇总行格式不认识）：{raw[:200]}")
+        else:
+            last_no = len(lines)
+            last_line = lines[-1][:200] if lines else ""
+            result.parse_errors.append({"line_no": last_no, "line": last_line, "reason": "pytest 输出没有最后的计数行"})
+            result.problems.append(f"pytest 输出没有最后的计数行，核对不了收集数（共 {last_no} 行）")
     else:
         passed_names = set(result.passed)
         if not result.names_missing and len(passed_names) != counts.get("passed", 0):
             result.problems.append(f"通过名单 {len(passed_names)} 条，和最后计数行的 {counts.get('passed', 0)} passed 不一致")
         failed_names = {n for n, v in result.failed.items() if v["kind"] != "error"}
         unresolved = sum(1 for entry in result.ambiguous if entry["word"] == "FAILED")
-        if len(failed_names) + unresolved != counts.get("failed", 0):
-            result.problems.append(f"失败名单 {len(failed_names)} 条，和最后计数行的 {counts.get('failed', 0)} failed 不一致")
+        failed_total = (len(regular_failed) + subfailed_entries + unresolved) if subfailed_entries \
+            else (len(failed_names) + unresolved)
+        if failed_total != counts.get("failed", 0):
+            result.problems.append(f"失败名单 {failed_total} 条，和最后计数行的 {counts.get('failed', 0)} failed 不一致")
 
 
 def _parse_protocol(lines: List[str], result: JudgeOutput) -> None:
@@ -402,6 +457,12 @@ def parse_output(text: str) -> JudgeOutput:
     else:
         _parse_protocol(lines, result)
     result.finish()
+    if result.protocol == "unknown":
+        first = next(((idx + 1, ln) for idx, ln in enumerate(lines) if ln.strip()), None)
+        if first is not None:
+            result.parse_errors.append({"line_no": first[0], "line": first[1][:200], "reason": "识别不了通过名单协议"})
+        else:
+            result.parse_errors.append({"line_no": 0, "line": "", "reason": "裁判没有任何输出"})
     if result.protocol == "pass-lines" and result.collected_count is not None:
         reported = set(result.reported())
         if len(reported) != result.collected_count:

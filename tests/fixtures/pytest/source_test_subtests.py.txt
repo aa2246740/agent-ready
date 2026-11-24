@@ -1,0 +1,19 @@
+import unittest
+
+
+class SubTestSuite(unittest.TestCase):
+    def test_pairs(self):
+        for a, b, want in ((1, 2, 3), (2, 3, 5), (-1, 1, 0)):
+            with self.subTest(a=a, b=b):
+                self.assertEqual(a + b, want)
+
+    def test_single_subtest(self):
+        with self.subTest(case="only"):
+            self.assertEqual(2 * 2, 4)
+
+    def test_plain(self):
+        self.assertTrue(True)
+
+    @unittest.skip("optional")
+    def test_skipped(self):
+        pass

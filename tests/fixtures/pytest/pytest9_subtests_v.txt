@@ -1,0 +1,14 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.14.7, pytest-9.1.1, pluggy-1.6.0 -- /opt/homebrew/opt/python@3.14/bin/python3.14
+rootdir: /Volumes/Workspace/Scratch/tmp/arv2-neon-pbfix/pt9_repo
+plugins: anyio-4.13.0
+collecting ... collected 4 items
+
+tests/test_subtests.py::SubTestSuite::test_pairs 
+tests/test_subtests.py::SubTestSuite::test_pairs PASSED                  [ 25%]
+tests/test_subtests.py::SubTestSuite::test_plain PASSED                  [ 50%]
+tests/test_subtests.py::SubTestSuite::test_single_subtest 
+tests/test_subtests.py::SubTestSuite::test_single_subtest PASSED         [ 75%]
+tests/test_subtests.py::SubTestSuite::test_skipped SKIPPED (optional)    [100%]
+
+=============== 3 passed, 1 skipped, 4 subtests passed in 0.02s ================

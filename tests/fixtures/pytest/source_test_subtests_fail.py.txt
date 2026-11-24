@@ -1,0 +1,18 @@
+import unittest
+
+
+class SubFailSuite(unittest.TestCase):
+    def test_partial_sub_fail(self):
+        for i in (1, 2, 3):
+            with self.subTest(i=i):
+                self.assertLess(i, 3)
+
+    def test_ok(self):
+        with self.subTest(case="ok"):
+            self.assertTrue(True)
+
+
+def test_fixture_sub_fail(subtests):
+    for i in (1, 2):
+        with subtests.test("check", i=i):
+            assert i == 1

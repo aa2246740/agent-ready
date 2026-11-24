@@ -285,7 +285,12 @@ class Q6Test(StatusTestCase):
 
     def test_hook_framework_configured_but_not_installed(self):
         self.write(".pre-commit-config.yaml", "repos: []\n")
+        # Post-blind Q6: only gates registered in authority.gates are checked.
         self.write_profile(commit=True)
+        self.assertEqual(self.status_report()["app"]["questions"]["Q6"]["level"], "有")
+        data = base_profile()
+        data["authority"]["gates"] = [".pre-commit-config.yaml"]
+        self.write_profile(data, commit=True)
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q6"]["level"], "无")
         self.assertTrue(any("pre-commit" in f["text"] for f in report["findings"]))

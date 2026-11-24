@@ -292,6 +292,8 @@ profile 放在目标仓库的 `.agent-ready/profile.json`（JSON 格式，用标
 | `owner-fixed-environment`：主人替工具收拾环境 | 是 | **是** |
 | `uncertain`：原因不清或者缺记录 | 是 | 待裁定 |
 
+agent 交出的东西（现场单、代码、文档）有错，主人照着做白做一步或因此来问的，记 `owner-corrected-agent`，即使答案当时在文件或测试里；`answer-was-available` 只用于 agent 自己发问或请主人做事、而答案本可以自己查到的情况。
+
 ### 5.3 摘要
 
 - 按“难度 × 风险”分组。

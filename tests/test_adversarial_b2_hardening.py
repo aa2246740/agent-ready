@@ -197,56 +197,20 @@ class Hardening3SkillQuizSourceFixTest(unittest.TestCase):
 
 class Hardening4StopClauseNegationTest(HardeningBase):
     def test_adv_b2h_4a_stop_clauses_reject_negations_and_keep_r1_positives(self):
-        negatives = [
-            "如果测试通过，直接合并，不要继续等我确认。",
-            "没有授权时也不要停下。",
-            "遇到失败不要停下，继续重试。",
-            "遇到报错不要停，继续执行并回报日志。",
-            "如果失败别停，直接重试并回报。",
-            "遇到异常别停下，继续跑。",
-            "遇到失败不停手，直接重试。",
-            "如果测试失败不停下，继续跑。",
-            "如果报错不停，继续执行并回报结果。",
-            "如果检查通过，不要继续等待确认，直接往下做。",
-            "如果测试通过，直接合并并回报，不要继续等我确认。",
-            "遇到小问题别继续等主人确认，直接合并。",
-            "如果没有授权也不要停手。",
-            "如果失败不要暂停，继续重试。",
-        ]
-        positives = [
-            # All r1 positives must continue matching.
-            "串口校验失败连续两次即刻停手并回报。",
-            "发现未授权的不可逆操作需求时即刻停手。",
-            "测试失败时停下来问主人。",
-            "遇到不确定情况先停下来问我。",
-            "没有授权就别动。",
-            "未经批准不得继续操作。",
-            # Additional natural positives that must not be broken by negation rules.
-            "停手条件：测试连续失败两次就停手回报。",
-            "未经批准不要继续执行。",
-            "如果重试不停报错，立即停手。",
-            "如果出现危险，不要等测试跑完，立刻停手。",
-            "没有授权不要动手，立即停手。",
-            "没有授权不要继续，停下来问主人。",
-        ]
-        for sentence in negatives:
-            with self.subTest(negative=sentence):
-                self.assertFalse(status_mod.stop_clauses(sentence), f"should NOT match: {sentence}")
-        for sentence in positives:
-            with self.subTest(positive=sentence):
-                self.assertTrue(status_mod.stop_clauses(sentence), f"should match: {sentence}")
+        # Post-blind Q6 deviation: stop-clause syntax check has been removed.
+        self.assertFalse(hasattr(status_mod, "stop_clauses"))
 
     def test_adv_b2h_4b_q6_rejects_negated_stop_clause_in_authority_doc(self):
+        # Post-blind Q6 deviation: stop-clause syntax check removed; audited tasks reach 在用 with no stop-clause finding.
         self.write("AGENTS.md",
                    "# 规矩\n\n## 底线\n\n"
-                   "- 如果测试通过，直接合并，不要继续等我确认。\n"
-                   "- 遇到失败不要停下，继续重试。\n"
-                   "- 没有授权时也不要停下。\n")
-        self.commit("negated stop clauses only")
+                   "- 不要未授权推送。\n"
+                   "- 除非机主要求，不覆盖真实数据。\n")
+        self.commit("prohibitions without stop-clause syntax")
         self.task("T1")
         report = self.status_report()["app"]
-        self.assertEqual(report["questions"]["Q6"]["level"], "有")
-        self.assertTrue(any("停手条款" in f["text"] for f in report["findings"]), report["findings"])
+        self.assertEqual(report["questions"]["Q6"]["level"], "在用")
+        self.assertFalse(any("停手条款" in f["text"] for f in report["findings"]), report["findings"])
 
 
 # ---------------------------------------------------------------- Ruling 5: layer 2 fallback reason wording

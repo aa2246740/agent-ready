@@ -303,7 +303,7 @@ def validate_profile_data(data) -> List[str]:
             if "source" not in authority:
                 problems.add("profile.authority.source: 缺少字段")
             else:
-                _pointer(authority["source"], "profile.authority.source", problems)
+                _pointer(authority["source"], "profile.authority.source", problems, allow_empty=True)
             if "gates" not in authority:
                 problems.add("profile.authority.gates: 缺少字段（没有闸门写 []）")
             else:

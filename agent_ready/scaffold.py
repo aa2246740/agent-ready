@@ -44,8 +44,6 @@ def _has_pytest(root: Path) -> bool:
 def _detected_gates(root: Path) -> List[str]:
     gates = []
     hooks = gitio.hooks_dir(root)
-    if (root / ".pre-commit-config.yaml").is_file():
-        gates.append(".git/hooks/pre-commit")
     if hooks.is_dir():
         for path in sorted(hooks.iterdir()):
             if path.is_file() and os.access(path, os.X_OK) and not path.name.endswith(".sample"):
@@ -78,7 +76,8 @@ def draft(root: Path) -> dict:
         "must_read": [name for name in MUST_READ_CANDIDATES if (root / name).is_file()],
         "knowledge": {"constraints": "TODO: 硬约束所在 `文件#小节`",
                       "decisions": "TODO: 决定和理由所在 `文件#小节`"},
-        "authority": {"source": "TODO: 授权清单和停手条件所在 `文件#小节`", "gates": _detected_gates(root)},
+        "authority": {"source": "TODO: 本项目特有且反复发生的授权或禁令所在 `文件#小节`（没有可写空串，默认禁止由 align 技能内置）",
+                      "gates": _detected_gates(root)},
         "alignment_records": "TODO: 对齐单存放目录（建议在仓库外或已忽略的目录）",
         "temp_roots": [],
         "budgets": {"must_read_bytes": "TODO: 必读总字节上限", "untracked_max": "TODO: 未跟踪条目上限",

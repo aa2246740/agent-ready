@@ -116,9 +116,13 @@ def cmd_verify(args) -> int:
     if args.json:
         _print_json(receipts)
     else:
+        status_words = {"not-run": "裁判没跑", "exec-failed": "执行失败",
+                        "parse-failed": "解析失败", "ran": "跑通"}
         for receipt in receipts:
             passed = len((receipt.get("result") or {}).get("passed", []))
-            line = f"{receipt['component']}：{receipt['outcome']}，通过 {passed} 个用例"
+            js = receipt.get("judge_status")
+            tag = f"（{status_words.get(js, js)}）" if js else ""
+            line = f"{receipt['component']}：{receipt['outcome']}{tag}，通过 {passed} 个用例"
             if receipt.get("run"):
                 line += f"，耗时 {receipt['run']['elapsed_s']} 秒"
             print(line + f"（收据 {receipt['id']}）")

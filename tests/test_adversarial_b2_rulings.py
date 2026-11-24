@@ -57,17 +57,22 @@ class Ruling1ProductOnlyTest(RulingBase):
         self.assertNotIn("tools", bucket2[0]["why"])
 
     def test_adv_b2r_1_costly_support_component_is_layer_1(self):
+        # Post-blind §7.3 narrowing: costly components with Q6 at 有 no longer enter layer 1 or outrank Q3.
         self.write_profile(commit=True)  # base profile: tools is a costly support component, Q6 有
-        layer1 = self.shortfalls(1)
-        self.assertEqual([s["q"] for s in layer1], ["Q6"])
-        self.assertIn("tools", layer1[0]["why"])
+        self.assertEqual(self.shortfalls(1), [])
+        self.assertEqual([s["q"] for s in self.shortfalls(2)], ["Q3"])
 
     def test_adv_b2r_1_normal_use_reversible_support_component_is_not_layer_1(self):
         self.write_profile(profile(tools="reversible"), commit=True)
         self.assertEqual(self.shortfalls(1), [])
 
     def test_adv_b2r_1_irreversible_support_component_is_layer_1(self):
+        # Post-blind §7.3 narrowing: an irreversible component enters layer 1 only when it has no rules/gates at all.
         self.write_profile(profile(tools="irreversible"), commit=True)
+        self.assertEqual(self.shortfalls(1), [])
+        data = profile(tools="irreversible")
+        data["authority"] = {"source": "", "gates": []}
+        self.write_profile(data, commit=True)
         layer1 = self.shortfalls(1)
         self.assertEqual([s["q"] for s in layer1], ["Q6"])
         self.assertIn("tools", layer1[0]["why"])

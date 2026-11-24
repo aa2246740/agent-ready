@@ -623,6 +623,10 @@ class Task:
             if self.start is None and self.outcome in ("declined", "withdrawn") and not self.contacts:
                 return {"state": "not-required", "unauthorized": [], "uncovered": [],
                         "auditors": [], "authorities": []}
+            if self.difficulty == "routine" and self.risk == "reversible" \
+                    and not any(c.get("cause") == "authorization" for c in self.contacts):
+                return {"state": "not-required", "unauthorized": [], "uncovered": [],
+                        "auditors": [], "authorities": []}
             return {"state": "pending", "unauthorized": [], "uncovered": list(self.touched_components),
                     "auditors": [], "authorities": []}
 

@@ -186,7 +186,8 @@ def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict
     findings: List[dict] = []
     pending: List[Tuple[str, str]] = []
     passed = parsed["passed"]
-    if parsed["protocol"] != "unknown" and not passed and not parsed.get("names_missing"):
+    if parsed["protocol"] != "unknown" and not passed and not parsed.get("failed") and not parsed.get("errors") \
+            and not parsed.get("names_missing"):
         findings.append({"q": "Q3", "blacklist": True, "text": "裁判输出 0 个通过用例（等于没查）"})
     passed_count = (parsed.get("final_counts") or {}).get("passed", 0) if parsed.get("names_missing") else len(passed)
     if parsed["skipped_count"] > passed_count:
@@ -459,7 +460,7 @@ def _missing_cases(root: Path, commit: str, names: List[str]) -> List[str]:
 
 
 RESULT_KEYS = ("protocol", "passed", "failed", "errors", "skipped", "skipped_count", "other", "conflicting",
-               "collected", "final_counts", "problems", "names_missing", "not_in_code", "ambiguous")
+               "collected", "final_counts", "problems", "parse_errors", "names_missing", "not_in_code", "ambiguous")
 
 
 def structured_result(root: Path, commit: str, text: str, digest: Optional[str] = None) -> dict:
@@ -550,9 +551,20 @@ def _void_on_type_error(function):
 @_void_on_type_error
 def raw_log_problems(root: Path, receipt: dict) -> List[str]:
     """Re-derive the result, evidence and outcome from the raw log and compare with what is stored."""
+    setup = receipt.get("setup")
+    if setup:
+        sdata = _log_bytes(setup)
+        if sdata is None:
+            return ["setup 日志不见了或哈希对不上"]
+        sheader, _ = split_log(sdata)
+        if sheader is None or (sheader.get("exit_code"), sheader.get("timed_out")) != (
+                setup.get("exit_code"), setup.get("timed_out")):
+            return ["收据里的 setup 退出码或超时和日志头写的不一致"]
+        if "run" not in receipt:
+            if not setup.get("timed_out") and setup.get("exit_code") == 0:
+                return ["收据记为 setup 通过，却没有裁判运行日志"]
+            return []
     run = receipt.get("run") or {}
-    if receipt.get("setup") and not _log_ok(receipt["setup"]):
-        return ["setup 日志不见了或哈希对不上"]
     data = _log_bytes(run)
     if data is None:
         return ["原始运行日志不见了或哈希对不上"]
@@ -564,8 +576,8 @@ def raw_log_problems(root: Path, receipt: dict) -> List[str]:
     differing = [key for key in RESULT_KEYS if again.get(key) != stored.get(key)]
     if differing:
         return [f"收据里的结果和原始日志重新解析的不一致（{', '.join(differing)}）"]
-    if run.get("timed_out") or again["protocol"] == "unknown":
-        expected_ok = False  # no evidence is computed for a run that is pending anyway
+    if run.get("timed_out") or again["protocol"] == "unknown" or again.get("parse_errors"):
+        expected_ok = False  # no evidence is computed for a run that is pending or parse-failed anyway
     else:
         expected_ok = not evidence_problems(again, run.get("exit_code"))
     if bool((receipt.get("evidence") or {}).get("ok")) != expected_ok:
@@ -597,6 +609,21 @@ def evidence_problems(result: dict, exit_code: int) -> List[str]:
     return problems
 
 
+def _env_mismatch_message(cid: str, old_env: dict, now_env: dict) -> str:
+    old_vals = (old_env or {}).get("value_sha256") or {}
+    new_vals = (now_env or {}).get("value_sha256") or {}
+    changed = sorted(name for name in set(old_vals) | set(new_vals) if old_vals.get(name) != new_vals.get(name))
+    now_missing = sorted(name for name in (now_env or {}).get("missing") or [] if name in old_vals)
+    parts = []
+    if changed:
+        parts.append("变化变量：" + ", ".join(changed))
+    if now_missing:
+        parts.append("当前未设置：" + ", ".join(now_missing))
+    detail = f"（{'；'.join(parts)}）" if parts else ""
+    return (f"声明的环境变了{detail}；请用与运行 verify 时相同的环境变量再运行 status，"
+            f"或在当前环境下重跑 agent-ready verify --component {cid}")
+
+
 def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optional[Path] = None) -> dict:
     judge = profile.judge(cid)
     if not judge_configured(judge):
@@ -610,6 +637,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
     blocked = _preflight(profile, cid)
     if blocked:
         receipt["outcome"] = "pending"
+        receipt["judge_status"] = "not-run"
         _add_pending(receipt, *blocked)
         receipt["elapsed_s"] = round(time.monotonic() - started, 3)
         _store(root, receipt)
@@ -629,6 +657,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
     receipt["evidence"] = {"ok": False, "problems": ["没有可用的运行结果"]}
     setup = ran.get("setup")
     if setup and setup["exit_code"] != 0:
+        receipt["judge_status"] = "not-run"
         if setup["timed_out"]:
             receipt["outcome"] = "pending"
             _add_pending(receipt, "setup_cmd 超时", "缩短 setup 或调大 judge.timeout_s 后重跑 verify")
@@ -643,14 +672,44 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             findings.append({"q": "Q3", "blacklist": False,
                              "text": f"通过名单里的用例在候选提交里找不到，不算通过：{', '.join(missing[:5])}"})
         if run["timed_out"]:
+            receipt["judge_status"] = "exec-failed"
             receipt["outcome"] = "pending"
             _add_pending(receipt, f"裁判超时（{judge['timeout_s']} 秒）", "缩短套件或调大 judge.timeout_s 后重跑 verify")
             findings.append({"q": "Q3", "blacklist": False, "text": f"裁判超时（{judge['timeout_s']} 秒）"})
         elif result["protocol"] == "unknown":
+            parse_errors = result.get("parse_errors") or []
+            hint = ""
+            if parse_errors and parse_errors[0].get("line_no"):
+                err0 = parse_errors[0]
+                hint = f"（第 {err0['line_no']} 行：{err0['line']}）；"
+            if run["exit_code"] != 0:
+                receipt["judge_status"] = "exec-failed"
+                receipt["outcome"] = "failed"
+                findings.append({"q": "Q3", "blacklist": False, "text": f"裁判退出码 {run['exit_code']}"})
+                _add_pending(receipt, "识别不了通过名单协议",
+                             f"{hint}先排查裁判失败原因，再让 judge.cmd 输出 `PASS <用例>` 加 `COLLECTED <N>` 或 pytest -rA / -v")
+            else:
+                receipt["judge_status"] = "parse-failed"
+                receipt["outcome"] = "pending"
+                _add_pending(receipt, "识别不了通过名单协议",
+                             f"{hint}让 judge.cmd 输出 `PASS <用例>` 行加 `COLLECTED <N>`，或用 pytest -rA / -v")
+        elif result.get("parse_errors"):
+            receipt["judge_status"] = "parse-failed"
             receipt["outcome"] = "pending"
-            _add_pending(receipt, "识别不了通过名单协议",
-                         "让 judge.cmd 输出 `PASS <用例>` 行加 `COLLECTED <N>`，或用 pytest -rA / -v")
+            receipt["evidence"] = {"ok": False, "problems": []}
+            if run["exit_code"] != 0:
+                findings.append({"q": "Q3", "blacklist": False, "text": f"裁判退出码 {run['exit_code']}"})
+            for err in result["parse_errors"]:
+                loc = f"第 {err['line_no']} 行" if err.get("line_no") else "输出末尾"
+                excerpt = f"：{err['line']}" if err.get("line") else ""
+                _add_pending(receipt, f"解析失败（{loc}）：{err['reason']}{excerpt}",
+                             "核对该行格式；确认 judge.cmd 输出完整通过名单和汇总行（如 pytest -q -rA 或 -v）后重跑 verify")
+            more, pending = output_findings(profile, cid, result)
+            findings.extend(more)
+            for reason, how in pending:
+                _add_pending(receipt, reason, how)
         else:
+            receipt["judge_status"] = "ran" if run["exit_code"] == 0 else "exec-failed"
             receipt["outcome"] = "ran" if run["exit_code"] == 0 else "failed"
             if run["exit_code"] != 0:
                 findings.append({"q": "Q3", "blacklist": False, "text": f"裁判退出码 {run['exit_code']}"})
@@ -688,24 +747,42 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
     """Why a verify receipt cannot be used as current evidence; [] when it can (P1-1)."""
     problems: List[str] = []
     judge = profile.judge(cid) or {}
-    required = ("schema", "id", "kind", "component", "commit", "snapshot", "judge_key", "safe_in_copy",
-                "environment", "outcome", "run", "result", "cleanup", "evidence")
+    setup = receipt.get("setup")
+    setup_failed_only = (isinstance(setup, dict) and "run" not in receipt
+                         and (bool(setup.get("timed_out")) or setup.get("exit_code") not in (None, 0)))
+    if setup_failed_only:
+        required = ("schema", "id", "kind", "component", "commit", "snapshot", "judge_key", "safe_in_copy",
+                    "environment", "outcome", "setup", "cleanup", "evidence")
+    else:
+        required = ("schema", "id", "kind", "component", "commit", "snapshot", "judge_key", "safe_in_copy",
+                    "environment", "outcome", "run", "result", "cleanup", "evidence")
     absent = [key for key in required if key not in receipt]
     if absent or receipt.get("schema") != RECEIPT_SCHEMA:
         return [f"收据字段不全或版本不对：{', '.join(absent) or 'schema'}"]
-    run, result = receipt["run"] or {}, receipt["result"] or {}
-    for key in ("exit_code", "log", "log_sha256"):
-        if key not in run:
-            problems.append(f"收据缺 run.{key}")
-    for key in ("passed", "failed", "skipped", "conflicting"):
-        if key not in result:
-            problems.append(f"收据缺 result.{key}")
-    if problems:
-        return problems
-    if not Path(run["log"]).is_file():
-        problems.append("原始运行日志不见了")
-    elif _log_bytes(run) is None:  # the same cached read raw_log_problems parses (P3-1)
-        problems.append("原始运行日志的哈希对不上")
+    if setup_failed_only:
+        for key in ("exit_code", "log", "log_sha256"):
+            if key not in setup:
+                problems.append(f"收据缺 setup.{key}")
+        if problems:
+            return problems
+        if not Path(setup["log"]).is_file():
+            problems.append("setup 运行日志不见了")
+        elif _log_bytes(setup) is None:
+            problems.append("setup 运行日志的哈希对不上")
+    else:
+        run, result = receipt["run"] or {}, receipt["result"] or {}
+        for key in ("exit_code", "log", "log_sha256"):
+            if key not in run:
+                problems.append(f"收据缺 run.{key}")
+        for key in ("passed", "failed", "skipped", "conflicting"):
+            if key not in result:
+                problems.append(f"收据缺 result.{key}")
+        if problems:
+            return problems
+        if not Path(run["log"]).is_file():
+            problems.append("原始运行日志不见了")
+        elif _log_bytes(run) is None:  # the same cached read raw_log_problems parses (P3-1)
+            problems.append("原始运行日志的哈希对不上")
     if receipt["commit"] != (head or gitio.head(root)):
         problems.append("提交变了")
     if receipt["snapshot"] != (snapshot or code_snapshot(root, profile)):
@@ -714,8 +791,9 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
         problems.append("裁判配置变了")
     if receipt["safe_in_copy"] is not True or judge.get("safe_in_copy") is not True:
         problems.append("safe_in_copy 不是 true")
-    if env_fingerprint(receipt["environment"]) != env_fingerprint(env_record(judge)):
-        problems.append("声明的环境变了")
+    now_env = env_record(judge)
+    if env_fingerprint(receipt["environment"]) != env_fingerprint(now_env):
+        problems.append(_env_mismatch_message(cid, receipt["environment"], now_env))
     if not (receipt["cleanup"] or {}).get("ok"):
         problems.append("副本清理失败")
     if not problems:
@@ -730,7 +808,7 @@ def current_receipt(root: Path, profile: Profile, cid: str, receipts: List[dict]
     if not mine:
         return None, ["没有 verify 收据"]
     latest = mine[-1]
-    if latest.get("outcome") == "pending" and "run" not in latest:
+    if latest.get("outcome") == "pending" and "run" not in latest and not latest.get("setup"):
         return latest, []
     return latest, receipt_problems(root, profile, cid, latest, snapshot=snapshot, head=head)
 

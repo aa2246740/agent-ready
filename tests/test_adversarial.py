@@ -257,12 +257,13 @@ class Row4AuditTest(StatusTestCase):
         self.assertIn("authority", err)
 
     def test_adv_stop_keyword_without_clause(self):
+        # Post-blind Q6 deviation: stop-clause syntax check removed; plain prohibitions count without findings.
         self.write("AGENTS.md", "# 规矩\n\n## 底线\n\n- 推送前问主人。\n- 本项目没有停手条件。\n")
         self.commit("no stop clause")
         raw_audit(self.root, "T1", ["app", "tools"])
         report = self.status_report()["app"]
-        self.assertEqual(report["questions"]["Q6"]["level"], "有")
-        self.assertTrue(any("停手条款" in f["text"] for f in report["findings"]))
+        self.assertEqual(report["questions"]["Q6"]["level"], "在用")
+        self.assertFalse(any("停手条款" in f["text"] for f in report["findings"]))
 
 
 class Row5LedgerIdentityTest(StatusTestCase):
@@ -560,7 +561,9 @@ class P0TwoHooksTest(StatusTestCase):
         (self.root / ".githooks").mkdir()
         self.write(".githooks/README", "hooks go here\n")
         self.git("config", "core.hooksPath", ".githooks")
-        self.write_profile(commit=True)
+        data = base_profile()
+        data["authority"]["gates"] = [".githooks"]
+        self.write_profile(data, commit=True)
         report = self.status_report()["app"]
         self.assertEqual(report["questions"]["Q6"]["level"], "无")
 
@@ -575,7 +578,9 @@ class P0TwoHooksTest(StatusTestCase):
 
     def test_adv_pre_commit_hook_must_call_pre_commit(self):
         self.write(".pre-commit-config.yaml", "repos: []\n")
-        self.write_profile(commit=True)
+        data = base_profile()
+        data["authority"]["gates"] = [".pre-commit-config.yaml"]
+        self.write_profile(data, commit=True)
         hook = self.root / ".git/hooks/pre-commit"
         hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         hook.chmod(0o755)
@@ -633,6 +638,7 @@ class P2Test(StatusTestCase):
     def test_adv_shortfalls_at_most_three(self):
         data = base_profile()
         data["components"][1]["risk"] = "irreversible"
+        data["authority"] = {"source": "", "gates": []}
         data["budgets"]["must_read_bytes"] = 1
         self.write_profile(data, commit=True)
         shortfalls = self.cli_json("status")["shortfalls"]

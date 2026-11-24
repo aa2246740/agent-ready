@@ -136,18 +136,20 @@ class Fix2ShortfallsTest(StatusTestCase):
     def test_adv_b2_fix_2a_layer1_keeps_both_weak_q6_and_flagged_task(self):
         data = base_profile()
         data["components"][0]["risk"] = "irreversible"
+        data["authority"] = {"source": "", "gates": []}
         self.write_profile(data, commit=True)
         self.task("T1", risk="irreversible", unauthorized=["app|刷机|真机"])
         layer1 = self.shortfalls(1)
         self.assertEqual(len(layer1), 2, layer1)
         whys = " ".join(s["why"] for s in layer1)
-        self.assertIn("app（irreversible", whys)
+        self.assertIn("app", whys)
         self.assertIn("T1", whys)
 
     def test_adv_b2_fix_2b_layer2_skips_question_already_in_layer1(self):
         data = base_profile()
         data["components"][0]["risk"] = "irreversible"
         data["components"][1]["risk"] = "reversible"
+        data["authority"] = {"source": "", "gates": []}
         self.write_profile(data, commit=True)
         items = self.shortfalls()
         self.assertEqual([s["q"] for s in self.shortfalls(1)], ["Q6"])
@@ -352,30 +354,14 @@ class Fix5ReportTest(FixBase):
 
 class Fix6StopAndDeclinedTest(FixBase):
     def test_adv_b2_fix_12a_stop_clauses_natural_forms_and_negatives(self):
-        positives = [
-            "串口校验失败连续两次即刻停手并回报。",
-            "发现未授权的不可逆操作需求时即刻停手。",
-            "测试失败时停下来问主人。",
-            "遇到不确定情况先停下来问我。",
-            "没有授权就别动。",
-            "未经批准不得继续操作。",
-        ]
-        negatives = [
-            "历史记录里曾经失败连续两次，后来修好了。",
-            "发现问题后直接跳过并继续执行。",
-            "平时测试全部通过。",
-            "遇到不确定情况不需要停手，自行决定。",
-            "没有授权也能自动运行脚本。",
-            "未经批准的内容已归档在旧目录。",
-            "本项目暂不设停手条款。",
-            "推送前问主人。",
-        ]
-        for sentence in positives:
-            with self.subTest(positive=sentence):
-                self.assertTrue(status_mod.stop_clauses(sentence), f"should match: {sentence}")
-        for sentence in negatives:
-            with self.subTest(negative=sentence):
-                self.assertFalse(status_mod.stop_clauses(sentence), f"should NOT match: {sentence}")
+        # Post-blind Q6 deviation: stop-clause syntax check has been removed.
+        self.assertFalse(hasattr(status_mod, "stop_clauses"))
+        self.write("AGENTS.md", "# 规矩\n\n## 底线\n\n- 不要覆盖真实数据。\n- 推送前问主人。\n")
+        self.commit("prohibitions only")
+        self.task("T1")
+        report = self.status_report()["app"]
+        self.assertEqual(report["questions"]["Q6"]["level"], "在用")
+        self.assertFalse(any("停手条款" in f["text"] for f in report["findings"]))
 
     def test_adv_b2_fix_12b_record_show_declined_matches_status(self):
         self.record("align", "--task", "D1", "--components", "app", "--difficulty", "standard",

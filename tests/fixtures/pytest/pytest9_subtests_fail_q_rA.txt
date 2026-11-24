@@ -1,0 +1,40 @@
+..uuF                                                                [100%]
+=================================== FAILURES ===================================
+___________________ SubFailSuite.test_partial_sub_fail (i=3) ___________________
+
+self = <test_subtests_fail.SubFailSuite testMethod=test_partial_sub_fail>
+
+    def test_partial_sub_fail(self):
+        for i in (1, 2, 3):
+            with self.subTest(i=i):
+>               self.assertLess(i, 3)
+E               AssertionError: 3 not less than 3
+
+tests/test_subtests_fail.py:8: AssertionError
+_____________________ test_fixture_sub_fail [check] (i=2) ______________________
+
+subtests = <_pytest.subtests.Subtests object at 0x1089552b0>
+
+    def test_fixture_sub_fail(subtests):
+        for i in (1, 2):
+            with subtests.test("check", i=i):
+>               assert i == 1
+E               assert 2 == 1
+
+tests/test_subtests_fail.py:18: AssertionError
+____________________________ test_fixture_sub_fail _____________________________
+contains 1 failed subtest
+==================================== PASSES ====================================
+_____________________________ SubFailSuite.test_ok _____________________________
+----------------------------- Captured stdout call -----------------------------
+u
+______________________ SubFailSuite.test_partial_sub_fail ______________________
+----------------------------- Captured stdout call -----------------------------
+uuu
+=========================== short test summary info ============================
+PASSED tests/test_subtests_fail.py::SubFailSuite::test_ok
+PASSED tests/test_subtests_fail.py::SubFailSuite::test_partial_sub_fail
+SUBFAILED(i=3) tests/test_subtests_fail.py::SubFailSuite::test_partial_sub_fail
+SUBFAILED[check] (i=2) tests/test_subtests_fail.py::test_fixture_sub_fail - a...
+FAILED tests/test_subtests_fail.py::test_fixture_sub_fail - contains 1 failed...
+3 failed, 2 passed, 4 subtests passed in 0.02s

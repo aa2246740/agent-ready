@@ -450,7 +450,9 @@ class N19To25MiscTest(StatusTestCase):
         (self.root / ".husky").mkdir()
         executable(self.root / ".husky-evil" / "pre-commit", "#!/bin/sh\nexit 0\n")
         self.git("config", "core.hooksPath", ".husky-evil")
-        self.write_profile(commit=True)
+        data = base_profile()
+        data["authority"]["gates"] = [".husky"]
+        self.write_profile(data, commit=True)
         self.assertEqual(self.levels("app")["Q6"], "无")
         shutil.rmtree(self.root / ".husky")
         self.git("config", "--unset", "core.hooksPath")
