@@ -217,3 +217,11 @@ Sol 的“实现时注意”：注入测试取样按 `defect.component` 来取�
 - **`record gaps`**：`withdrawn`/`declined` 任务不算缺口；对每个缺口调 `approval_record` 回读出处并将问题记入 `problems`；按 `# 对齐单` / `## 对齐单` 切分单文件多任务；任务号支持中文与 `-_.`。
 - **`status --report` 与 `status --json`**：表格先转义 `\` 再转义 `|`，列表项折叠换行并转义反引号，状态行安全包裹代码段，阻断标题和表格注入；指向已存在目录报 `AgentReadyError`（退出码 2）；`status --json` 每组件输出 `recent_tasks` 清单供技能第 4 步取样。
 - **低级加固与技能**：`stop_clauses()` 放宽自然停手句式并配正反例测试；`record show` 对未开工无 audit 的 `declined`/`withdrawn` 任务统一报 `not-required`；`skills/agent-ready-assess/SKILL.md` 补全 `safe_in_copy`、测验各题边界、按组件 `recent_tasks` 补核并重跑 `status`、增量复评重跑全部产品组件 `verify` 与按需 `entropy` 以及第 21 节表头修正。
+
+## 第 2 批加固记录（hardening，2026-11-24）
+
+按 Opus 复核加固清单（第 2 条留作盲测协议）及 root 裁定 1–5 完成盲测前加固：
+
+- **测验第 1 题发布记录与 `quiz_sources`**：`_release_record_files()` 只认仓库根目录或产品组件根目录下已跟踪、且不在必读文件里的 `CHANGELOG`/`RELEASES`/`HISTORY`/`NEWS` 开头文件（不区分大小写）；`status --json` 新增 `quiz_sources` 字段，逐题列出 `independent` 和 `allow_fallback`；CLI 提示文字与实际判断对齐（不再在发布记录位于必读文件里时误报“没有标签或发布记录文件”）。
+- **技能第 3 步边界统一**：直接引用 `quiz_sources` 并写明“必读文件不算独立来源”；统一第 4 题口径（`stopped`、`awaiting-hitl` 等所有未交付任务都要提到，仅在账上一件未交付任务都没有时才可答“没有进行中的任务”）；明确 CLI 报判题来源写错时只改 `judged_against` 和 `judge_source` 后重跑，新会话给出的答案、摘录和出处一律不许改。
+- **停手句否定规则与短板第 2 层说明**：`_STOP_ACTION` 与 `_NEGATED` 排除“不要停”“别停”“不要停下”“不停”以及“不要继续等”类放行说法，同时保留 r1 全部正例；短板第 2 层因计数仅有已在第 1 层列出的问而回退固定顺序时，如实写清原因（如“计数只有已在第 1 层列出的 Q6”），不再一律写成“没有计数”。

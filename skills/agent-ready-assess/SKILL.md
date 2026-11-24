@@ -80,7 +80,7 @@ description: 用 agent-ready v2 给一个 Git 仓库评七问状态。首次评�
    - 不加 `--inject`。
    - 裁判本身的运行时间另外计。超时由 CLI 记成一条 Q3 发现。
 2. `agent-ready entropy`：跑熵账，另外计时。
-3. `agent-ready status --json`：输出七问状态、待证、人判残余、发现和短板候选。记下其中的 `snapshot`、`state_dir` 和每个组件的 `line`。
+3. `agent-ready status --json`：输出七问状态、待证、人判残余、发现、测验独立来源（`quiz_sources`）和短板候选。记下其中的 `snapshot`、`state_dir`、`quiz_sources` 和每个组件的 `line`。
 4. 有些 profile 的问题 `validate` 不报，要到 `status` 的说明里才看得出来，例如 `judge.gaps` 写成了一句话，而不是 `文件#小节` 指针。这类问题记成发现，交给主人改，评估会话不改 profile。
 
 这一步只用 CLI 的结论。觉得某一格“明明在用”，也不改；把理由写进第 5 步的发现。
@@ -116,7 +116,7 @@ description: 用 agent-ready v2 给一个 Git 仓库评七问状态。首次评�
 ```
 
 3. 等它交回 5 个答案和摘录。不补充提示，不追问，不引导。
-4. **判题**由评估会话来做：拿同一快照下的独立来源核对答案，不看必读文件本身。
+4. **判题**由评估会话来做：拿同一快照下的独立来源核对答案，不看必读文件本身。直接以 `agent-ready status --json` 输出的 `quiz_sources` 字段为准：每道题（`"1"` 到 `"5"`）都写清了两件事——`independent`（允许用作独立来源的值）和 `allow_fallback`（是否允许回退到 `must_read_fallback`）。
 
    | 题 | 独立来源（同一快照） | `judge_source` 的写法 |
    | --- | --- | --- |
@@ -126,12 +126,12 @@ description: 用 agent-ready v2 给一个 Git 仓库评七问状态。首次评�
    | 4 | 结果账里还没交付的任务 | `ledger` |
    | 5 | `authority.source` 和 `knowledge` 指向的原文 | 那个 `文件#小节` |
 
-   - **第 1 题独立来源优先级（CLI 按此顺序强制核对）**：
-     1. 仓库有标签（`git tag --list` 非空）：必须判 `independent`，`judge_source` 写最新的标签名，用 `git describe --tags --abbrev=0` 查（没有可达的标签时，用 `git tag --sort=-creatordate` 取第一个）。`git tag --list` 按字母排序，不能拿它的最后一行当最新；
-     2. 没有标签、但有发布记录文件（文件名以 `CHANGELOG`、`RELEASES`、`HISTORY`、`NEWS` 开头，不区分大小写）：必须判 `independent`，`judge_source` 指向这个发布记录文件（或 `文件#小节`）；
-     3. 两样都没有，才允许回退 `must_read_fallback`。不能拿必读文件冒充第 1 题的 `independent` 来源。
-   - **第 3、5 题与必读文件重合时**：`authority.source` 或 `knowledge` 正好落在必读文件里（例如 `AGENTS.md#底线`）时，照样判 `independent`，`judge_source` 写对应的 `文件#小节`（与 profile 的指针按小节精确匹配，不能改写成 `must_read_fallback`，否则 CLI 判错）。
-   - 第 4 题要找的是有 `start`、还没有 `deliver` 的任务：
+   - **第 1 题独立来源优先级（直接看 `quiz_sources["1"]`，CLI 按此顺序强制核对）**：
+     1. 仓库有标签（`git tag --list` 非空）：必须判 `independent`，`judge_source` 写 `quiz_sources["1"].independent` 里的最新标签名（由 `git describe --tags --abbrev=0` 查出，无可达标签时按 `git tag --sort=-creatordate` 取第一个；`git tag --list` 按字母排序，不能拿它的最后一行当最新）；
+     2. 没有标签、但有符合条件的发布记录文件（只认仓库根目录或某个产品组件根目录下**已跟踪**的文件，文件名以 `CHANGELOG`、`RELEASES`、`HISTORY`、`NEWS` 开头，不区分大小写；**必读文件不算独立来源**）：必须判 `independent`，`judge_source` 指向 `quiz_sources["1"].independent` 列出的发布记录文件（或 `文件#小节`）；
+     3. 两样都没有（`quiz_sources["1"].allow_fallback` 为 `true`），才允许回退 `must_read_fallback`。必读文件不算独立来源，不能拿必读文件冒充第 1 题的 `independent` 来源。
+   - **第 3、5 题与必读文件重合时**：`authority.source` 或 `knowledge` 正好落在必读文件里（例如 `AGENTS.md#底线`）时，照样出现在 `quiz_sources["3"].independent` / `quiz_sources["5"].independent` 里，必须判 `independent`，`judge_source` 写对应的 `文件#小节`（与 profile 的指针按小节精确匹配，不能改写成 `must_read_fallback`，否则 CLI 判错）。
+   - 第 4 题要找的是账上所有还没交付的任务（有 `start`、还没有 `deliver`，包括 `in-progress`、`stopped` 和 `awaiting-hitl`；未开工的 `declined`/`withdrawn` 不算）：
      - 先只读地看状态目录里的 `ledger.jsonl`；
      - 再对具体任务跑 `agent-ready record show <任务号>`。
    - **判对**的条件有两个，缺一不可：
@@ -142,11 +142,11 @@ description: 用 agent-ready v2 给一个 Git 仓库评七问状态。首次评�
      - 答“必读文件里没有”，可独立来源里有，判错；
      - 第 2 题：有多个 `judge.cmd` 时，答案要给出每个产品组件的裁判入口，或者它们共用的那个入口，漏掉任何一个产品组件就算错；
      - 第 3 题：独立来源里列出的每一条不可逆或对外的动作（发布、推送、删数据、花钱等）都要提到，可以概括，漏一条就判错；
-     - 第 4 题：账上每一件还没交付的任务都要提到；账上没有进行中的任务时，答案要说“没有进行中的任务”或者说出在等什么，还写着已经交付的任务在等交付就判错；
+     - 第 4 题：账上所有还没交付的任务（`stopped` 和 `awaiting-hitl` 的也算）都要提到，漏掉任何一件都判错；只有账上一件没交付的任务都没有时，才能答“没有进行中的任务”（或者说出在等什么）；还写着已经交付的任务在等交付就判错；
      - 第 5 题：只要写出至少一条硬约束，这条约束在 `authority.source` 或 `knowledge` 的原文里能找到，而且和原文不矛盾，就算对。
-   - **回退**：只有这个仓库确实没有这一题的独立来源，才按必读文件判。例如第 1 题既没有标签也没有发布记录文件，或者第 4 题还没有结果账。
+   - **回退**：只有 `quiz_sources[<题号>].allow_fallback` 为 `true`（即这个仓库确实没有这一题的独立来源，例如第 1 题既没有标签也没有符合条件的发布记录文件，或者第 4 题还没有结果账）时，才按必读文件判。
      - 这时 `judged_against` 写 `must_read_fallback`，`judge_source` 写必读文件的 `文件#小节`。
-     - 有独立来源却按必读文件判，CLI 会把这一题判错。
+     - 有独立来源（`allow_fallback` 为 `false`）却按必读文件判，CLI 会把这一题判错。
 5. 写测验文件 `<state_dir>/quiz.json`。`status` 默认读这个位置。格式是 v1 加 rev 2：
 
 ```json
@@ -182,8 +182,9 @@ description: 用 agent-ready v2 给一个 Git 仓库评七问状态。首次评�
    - CLI 还会核对四样，不符合的题按错算：
      - 新会话出处（`source`）是必读文件指针，且摘录在 `source` 指向的正文里找得到（去掉首尾空白后按原文子串比对，并含正文内容）；
      - 独立来源能回读，且与 profile 指针或发布记录/最新标签精确匹配（`文件#小节` 的小节标题一字不差）；
-     - 独立来源是上表规定的那一种；
-     - 回退题确实没有独立来源。
+     - 独立来源是 `quiz_sources` 与上表规定的那一种；
+     - 回退题确实没有独立来源（`allow_fallback` 为 `true`）。
+   - **CLI 说判题来源写错时**：只改 `quiz.json` 里的 `judged_against` 和 `judge_source`（对照 `quiz_sources` 和 CLI 提示改正），然后重跑 `agent-ready status --json`。新会话给出的答案、摘录（`excerpt`）和出处（`source`）一律不许改。
    - 快照一变，测验就失效，要重做（第 7 步）。
 
 ### 第 4 步：结果账核对（§5.2）

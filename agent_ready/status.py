@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional
 
 from . import entropy as entropy_mod
@@ -49,13 +49,21 @@ _CONDITION = re.compile(
 )
 _STOP_ACTION = re.compile(
     r"停手|停下|停止|暂停|中止|先问|请示|问主人|问机主|问我|回报"
-    r"|别动|不要(?:继续|执行|动手|改|操作)|不得(?:继续|执行|操作)"
+    r"|别动|不要(?:继续(?!等|待|停|暂停|观望|问|请示)|执行|动手|改|操作)"
+    r"|不得(?:继续(?!等|待|停|暂停|观望|问|请示)|执行|操作)"
     r"|\bstop\b|\bhalt\b|\bpause\b|\bask\b",
     re.I,
 )
 _NEGATED = re.compile(
     r"(?:没有|无|未|不需要|无需|不设|暂不设|缺少?)[^。；;\n]{0,8}(?:停手|停止|暂停)(?:条件|条款)"
-    r"|(?:不需要|无需|不用|不必)[^。；;\n]{0,4}(?:停手|停下|停止|暂停|先问|请示|问主人|问机主|问我)"
+    r"|(?:不需要|无需|不用|不必|不要|别|不可(?!逆)|不得(?!已)|不能|不许|勿|切勿)"
+    r"(?:再|继续|轻易|随便|随意|中途|立刻|马上|立即|急于|急着|盲目|主动|自行|直接|去|就此|因此|为此|先)?"
+    r"(?:停|暂停|中止|先问|请示|问主人|问机主|问我)"
+    r"|不停(?:手|下|止|顿|留|(?=$|[，,、。；;！？\s]))"
+    r"|(?:不要|别|不用|不必|无需|不需要|不得|不能)"
+    r"(?:(?:再)?继续(?:等待?|观望)|(?:再)?等(?:待)?(?:我|主人|机主|确认|批准|回复|授权))"
+    r"|\b(?:do\s+not|don't|never|no\s+need\s+to)\s+(?:stop|halt|pause|ask)\b",
+    re.I,
 )
 _CONTRACT = re.compile(r"contract", re.I)
 _RELEASE_PREFIXES = ("CHANGELOG", "RELEASES", "HISTORY", "NEWS")
@@ -162,6 +170,8 @@ class Evaluation:
         self.quiz_path = quiz_path or (repo_state_dir(root, create=False) / "quiz.json")
         self.quiz = read_json(self.quiz_path) if self.quiz_path.is_file() else None
         self._quiz_result = None
+        self._latest_tags: Optional[List[str]] = None
+        self._quiz_sources: Optional[Dict[str, dict]] = None
         self.quiz_summary: dict = {"present": False}
         self.used_receipts: List[str] = []
         self.human_judgments: dict = {}
@@ -576,32 +586,39 @@ class Evaluation:
         q.notes.append(f"注入取 {summary['taken']} 个、拦住 {summary['blocked']} 个（实验功能，v2.0 不计档，见“注入”一节）")
 
     def _release_record_files(self, must_read_paths: set) -> List[str]:
-        """Release-record files whose basename starts with CHANGELOG/RELEASES/HISTORY/NEWS (case-insensitive)."""
-        candidates = set(gitio.tracked_files(self.root))
-        try:
-            for child in self.root.iterdir():
-                if child.is_file() and not child.is_symlink():
-                    candidates.add(child.name)
-        except OSError:
-            pass
+        """Tracked release-record files at the repo root or a product component root, excluding must_read."""
+        product_ids = {cid for cid, comp in self.profile.components.items()
+                       if comp.get("product") and comp.get("type") is not None}
+        product_roots = set()
+        for cid in product_ids:
+            for item in self.profile.components[cid].get("paths") or []:
+                product_roots.add(normalize_relative(item))
         found = []
-        for rel in candidates:
+        for rel in gitio.tracked_files(self.root):
             norm = normalize_relative(rel)
             if not norm or norm in must_read_paths:
                 continue
-            name = Path(norm).name.upper()
+            parent_raw = str(PurePosixPath(norm).parent)
+            parent = "" if parent_raw == "." else normalize_relative(parent_raw)
+            if parent != "" and (parent not in product_roots or self.profile.owner(norm) not in product_ids):
+                continue
+            name = PurePosixPath(norm).name.upper()
             if any(name.startswith(prefix) for prefix in _RELEASE_PREFIXES) and (self.root / norm).is_file():
                 found.append(norm)
         return sorted(set(found))
 
-    def quiz_sources(self) -> Dict[str, List[str]]:
-        """The independent sources §7.4 checks each question against, as far as this repository has them.
+    def _get_latest_tags(self) -> List[str]:
+        if self._latest_tags is None:
+            self._latest_tags = gitio.latest_tags(self.root)
+        return self._latest_tags
 
-        An empty list means the question has no independent source here: only then may it be judged against
-        the must-read files (`must_read_fallback`)."""
+    def quiz_sources(self) -> Dict[str, dict]:
+        """For each §7.4 question: the allowed independent `judge_source` values and whether fallback is allowed."""
+        if self._quiz_sources is not None:
+            return self._quiz_sources
         must_read_paths = {normalize_relative(split_pointer(p)[0])
                            for p in (self.profile.data.get("must_read") or []) if split_pointer(p)[0]}
-        latest_tags = gitio.latest_tags(self.root)
+        latest_tags = self._get_latest_tags()
         release_files = [] if latest_tags else self._release_record_files(must_read_paths)
         authority = (self.profile.data.get("authority") or {}).get("source") or ""
         knowledge = self.profile.data.get("knowledge") if isinstance(self.profile.data.get("knowledge"), dict) else {}
@@ -609,17 +626,19 @@ class Evaluation:
         originals = list(dict.fromkeys(t.strip() for t in texts if t and pointer_exists(self.root, t)))
         judged = any((c.get("judge") or {}).get("cmd") for c in self.profile.components.values())
         ledger_file = ledger_path(self.root, create=False)
-        return {
-            "1": ["tag"] if latest_tags else release_files,
-            "2": [normalize_relative(gitio.evidence_name(self.root, self.profile.path, str(self.profile.path)))]
-            if judged else [],
+        profile_ref = normalize_relative(gitio.evidence_name(self.root, self.profile.path, str(self.profile.path)))
+        raw = {
+            "1": latest_tags if latest_tags else release_files,
+            "2": [profile_ref] if judged else [],
             "3": originals,
             "4": ["ledger"] if ledger_file.is_file() else [],
             "5": originals,
         }
+        self._quiz_sources = {key: {"independent": items, "allow_fallback": not items} for key, items in raw.items()}
+        return self._quiz_sources
 
     def _independent_problem(self, key: str, source: str, allowed: List[str],
-                             latest_tags: List[str]) -> Optional[str]:
+                             latest_tags: List[str], must_read_paths: set) -> Optional[str]:
         """None when `source` is an independent source §7.4 allows for question `key` and it reads back."""
         if key == "4":
             if source != "ledger":
@@ -630,25 +649,38 @@ class Evaluation:
                 if not split_pointer(source)[1] and source in latest_tags:
                     return None
                 if not split_pointer(source)[1] and gitio.is_tag(self.root, source):
-                    return f"的独立来源应是最新的标签 {latest_tags[0]}，不是旧标签 {source}"
+                    return f"的独立来源应是最新的标签 {'、'.join(latest_tags)}，不是旧标签 {source}"
                 if not pointer_exists(self.root, source):
                     return f"独立来源回读不到：{source}"
-                return f"仓库已有标签，独立来源应是最新的标签 {latest_tags[0]}，不能用 {source}"
+                return f"仓库已有标签，独立来源应是最新的标签 {'、'.join(latest_tags)}，不能用 {source}"
+            path_part = normalize_relative(split_pointer(source)[0])
             if allowed:
                 if not pointer_exists(self.root, source):
                     return f"独立来源回读不到：{source}"
-                path_part = normalize_relative(split_pointer(source)[0])
                 if path_part not in allowed:
-                    return f"的独立来源应指向发布记录文件（{'、'.join(allowed)}），不是 {source}"
+                    if path_part in must_read_paths:
+                        return f"的 {source} 在必读文件里，不算独立来源；应指向发布记录文件（{'、'.join(allowed)}）"
+                    return (f"的独立来源应指向仓库根目录或产品组件根目录下已跟踪的发布记录文件"
+                            f"（{'、'.join(allowed)}），不是 {source}")
                 return None
-            return f"仓库没有标签或发布记录文件，不能按 independent 判（{source}），应使用 must_read_fallback"
+            if path_part in must_read_paths:
+                return (f"的 {source} 在必读文件里，不算独立来源；仓库也没有标签或其他位于仓库根目录"
+                        f"或产品组件根目录下已跟踪的发布记录文件，应使用 must_read_fallback")
+            return (f"没有可用的独立来源（没有标签，也没有仓库根目录或产品组件根目录下已跟踪、"
+                    f"且不在必读文件里的发布记录文件），不能按 independent 判（{source}），应使用 must_read_fallback")
         if not pointer_exists(self.root, source):  # section binding as everywhere else (r6): exact heading
             return f"独立来源回读不到：{source}"
         if key == "2":
+            if not allowed:
+                return (f"没有可用的独立来源（profile 里没有配置 judge.cmd），"
+                        f"不能按 independent 判（{source}），应使用 must_read_fallback")
             path_part = normalize_relative(split_pointer(source)[0])
             if path_part not in allowed:
                 return f"第 2 题的独立来源要是 profile（judge.cmd），不是 {source}"
             return None
+        if not allowed:
+            return (f"没有可用的独立来源（authority.source 和 knowledge 指向的原文都不存在），"
+                    f"不能按 independent 判（{source}），应使用 must_read_fallback")
         # Questions 3 & 5: exact section match (`same_pointer`) when profile pointer has `#section`;
         # when profile pointer names a whole file without `#section`, that file or any readable section in it fits.
         src_path = normalize_relative(split_pointer(source)[0])
@@ -703,7 +735,7 @@ class Evaluation:
             problems.append(f"bytes_read 必须等于必读文件的实际总字节 {total}（冷启动要读完必读文件）")
         answers = quiz.get("answers") if isinstance(quiz.get("answers"), dict) else {}
         sources = self.quiz_sources()
-        latest_tags = gitio.latest_tags(self.root)
+        latest_tags = self._get_latest_tags()
         ok = {}
         for key in ("1", "2", "3", "4", "5"):
             # One question's missing, empty or unreadable source only makes that question wrong (r6 ruling 14).
@@ -743,7 +775,7 @@ class Evaluation:
         return problems, notes, fallback
 
     def _rev2_problem(self, key: str, answer: dict, answer_source: str, must_read_paths: set,
-                      sources: Dict[str, List[str]], latest_tags: List[str]) -> Optional[str]:
+                      sources: Dict[str, dict], latest_tags: List[str]) -> Optional[str]:
         if normalize_relative(split_pointer(answer_source)[0]) not in must_read_paths:
             return f"的新会话出处不在必读文件里：{answer_source}" if answer.get("ok") else "_silent_wrong"
         excerpt = answer.get("excerpt")
@@ -762,10 +794,13 @@ class Evaluation:
             return f"的 judged_against 不是 {' 或 '.join(QUIZ_JUDGED)}"
         if not source:
             return "没写判题来源 judge_source"
+        allowed = sources[key]["independent"]
         if judged == "independent":
-            return self._independent_problem(key, source, sources[key], latest_tags)
-        if sources[key]:
-            return f"有独立来源（{'、'.join(sources[key])}），不能按必读文件判"
+            return self._independent_problem(key, source, allowed, latest_tags, must_read_paths)
+        if not sources[key]["allow_fallback"]:
+            if key == "1" and latest_tags:
+                return f"有独立来源（tag），不能按必读文件判（应使用最新标签 {'、'.join(latest_tags)}）"
+            return f"有独立来源（{'、'.join(allowed)}），不能按必读文件判"
         if not pointer_exists(self.root, source) or normalize_relative(split_pointer(source)[0]) not in must_read_paths:
             return f"按必读文件判（回退），但 judge_source 不是能回读的必读文件指针：{source}"
         return None
@@ -1049,6 +1084,7 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
     aligned = [t for t in tasks.values() if t.by_type["align"]]  # declined and withdrawn count too (P2-2)
     effective, _ = apply_corrections(events, evidence_check)
     picked_layer2 = False
+    skipped_layer1: List[str] = []
     if len(aligned) >= 5:
         counts: Dict[str, int] = {}
         q_components: Dict[str, set] = {}
@@ -1062,13 +1098,19 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
         # Same count: the cheaper repair first (REPAIR_COST); skip questions already covered for those components.
         for q, count in sorted(counts.items(), key=lambda kv: (-kv[1], REPAIR_COST[kv[0]])):
             if q == "Q6" and q_components.get("Q6", set()) <= layer1_q6_components:
+                skipped_layer1.append(q)
                 continue
             add(2, q, f"结果账里 defect 和 contact 归到 {q} 的最多（{count} 条）")
             picked_layer2 = True
             break
     if not picked_layer2:
         order = (("Q6",) if irreversible else ()) + FIXED_ORDER
-        reason_prefix = "账上不足 5 件，按固定顺序：" if len(aligned) < 5 else "账上产品组件没有 defect 或 contact 计数，按固定顺序："
+        if len(aligned) < 5:
+            reason_prefix = "账上不足 5 件，按固定顺序："
+        elif skipped_layer1:
+            reason_prefix = f"账上产品组件的 defect 和 contact 计数只有已在第 1 层列出的 {'、'.join(skipped_layer1)}，按固定顺序："
+        else:
+            reason_prefix = "账上产品组件没有 defect 或 contact 计数，按固定顺序："
         for q in order:
             if q in shown_qs:
                 continue
@@ -1112,6 +1154,7 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
                       "note": "v2.0 不给“被证实”档；注入只报告、不计档", "components": evaluation.injection},
         "receipt_problems": evaluation.receipt_problems,
         "receipts_used": sorted(set(evaluation.used_receipts)),
+        "quiz_sources": evaluation.quiz_sources(),
         "quiz": dict(evaluation.quiz_summary, path=str(evaluation.quiz_path), passed=evaluation.quiz is not None
                      and not quiz_problems, problems=quiz_problems, notes=quiz_notes),
     }
