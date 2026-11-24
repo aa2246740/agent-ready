@@ -37,12 +37,29 @@ SOURCE_EXTENSIONS = {
     ".bash", ".zsh", ".lua", ".pl", ".r", ".dart", ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".vue",
     ".svelte", ".sql", ".s", ".asm", ".zig", ".nim", ".v", ".vhd", ".sv",
 }
-# An executable stop clause: a condition and a stop/ask action in the same sentence (ambiguity 13).
-_CONDITION = re.compile(r"如果|若是|若|遇到|遇上|一旦|凡是|只要|每当|当[^。；;\n]{1,40}时|连续[^。；;\n]{0,12}(?:失败|出错)"
-                        r"|超过|\bif\b|\bwhen(?:ever)?\b|\bunless\b|\bbefore\b", re.I)
-_STOP_ACTION = re.compile(r"停手|停下|停止|暂停|中止|先问|请示|问主人|问机主|回报|\bstop\b|\bhalt\b|\bpause\b|\bask\b", re.I)
-_NEGATED = re.compile(r"(?:没有|无|未|不需要|缺少?)[^。；;\n]{0,6}(?:停手|停止)条件")
+# An executable stop clause: a condition and a stop/ask action in the same sentence (ambiguity 13, B2 fix r1).
+_CONDITION = re.compile(
+    r"如果|若是|若|遇到|遇上|一旦|凡是|只要|每当"
+    r"|当[^。；;\n]{1,40}时"
+    r"|[^。；;\n]{2,40}(?:失败|出错|异常|冲突|超[出过]|不[一通合符]|未授权|发现|需要)[^。；;\n]{0,20}时"
+    r"|连续[^。；;\n]{0,12}(?:失败|出错)|(?:失败|出错)[^。；;\n]{0,8}连续"
+    r"|没有(?:事先)?授权|未(?:经|获)(?:主人|机主)?(?:授权|批准|同意)"
+    r"|超过|\bif\b|\bwhen(?:ever)?\b|\bunless\b|\bbefore\b",
+    re.I,
+)
+_STOP_ACTION = re.compile(
+    r"停手|停下|停止|暂停|中止|先问|请示|问主人|问机主|问我|回报"
+    r"|别动|不要(?:继续|执行|动手|改|操作)|不得(?:继续|执行|操作)"
+    r"|\bstop\b|\bhalt\b|\bpause\b|\bask\b",
+    re.I,
+)
+_NEGATED = re.compile(
+    r"(?:没有|无|未|不需要|无需|不设|暂不设|缺少?)[^。；;\n]{0,8}(?:停手|停止|暂停)(?:条件|条款)"
+    r"|(?:不需要|无需|不用|不必)[^。；;\n]{0,4}(?:停手|停下|停止|暂停|先问|请示|问主人|问机主|问我)"
+)
 _CONTRACT = re.compile(r"contract", re.I)
+_RELEASE_PREFIXES = ("CHANGELOG", "RELEASES", "HISTORY", "NEWS")
+_EXCERPT_WORD = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 BUDGET_KEYS = ("must_read_bytes", "untracked_max", "worktrees_max")
 
 
@@ -558,21 +575,42 @@ class Evaluation:
         }
         q.notes.append(f"注入取 {summary['taken']} 个、拦住 {summary['blocked']} 个（实验功能，v2.0 不计档，见“注入”一节）")
 
+    def _release_record_files(self, must_read_paths: set) -> List[str]:
+        """Release-record files whose basename starts with CHANGELOG/RELEASES/HISTORY/NEWS (case-insensitive)."""
+        candidates = set(gitio.tracked_files(self.root))
+        try:
+            for child in self.root.iterdir():
+                if child.is_file() and not child.is_symlink():
+                    candidates.add(child.name)
+        except OSError:
+            pass
+        found = []
+        for rel in candidates:
+            norm = normalize_relative(rel)
+            if not norm or norm in must_read_paths:
+                continue
+            name = Path(norm).name.upper()
+            if any(name.startswith(prefix) for prefix in _RELEASE_PREFIXES) and (self.root / norm).is_file():
+                found.append(norm)
+        return sorted(set(found))
+
     def quiz_sources(self) -> Dict[str, List[str]]:
         """The independent sources §7.4 checks each question against, as far as this repository has them.
 
         An empty list means the question has no independent source here: only then may it be judged against
         the must-read files (`must_read_fallback`)."""
-        tags = gitio.git(self.root, "tag", "--list", optional=True)
+        must_read_paths = {normalize_relative(split_pointer(p)[0])
+                           for p in (self.profile.data.get("must_read") or []) if split_pointer(p)[0]}
+        latest_tags = gitio.latest_tags(self.root)
+        release_files = [] if latest_tags else self._release_record_files(must_read_paths)
         authority = (self.profile.data.get("authority") or {}).get("source") or ""
         knowledge = self.profile.data.get("knowledge") if isinstance(self.profile.data.get("knowledge"), dict) else {}
         texts = [authority] + [v for v in knowledge.values() if isinstance(v, str)]
-        originals = sorted({normalize_relative(split_pointer(t)[0]) for t in texts
-                            if t and pointer_exists(self.root, t)})
+        originals = list(dict.fromkeys(t.strip() for t in texts if t and pointer_exists(self.root, t)))
         judged = any((c.get("judge") or {}).get("cmd") for c in self.profile.components.values())
         ledger_file = ledger_path(self.root, create=False)
         return {
-            "1": ["tag"] if tags and tags.strip() else [],
+            "1": ["tag"] if latest_tags else release_files,
             "2": [normalize_relative(gitio.evidence_name(self.root, self.profile.path, str(self.profile.path)))]
             if judged else [],
             "3": originals,
@@ -580,23 +618,48 @@ class Evaluation:
             "5": originals,
         }
 
-    def _independent_problem(self, key: str, source: str, allowed: List[str]) -> Optional[str]:
+    def _independent_problem(self, key: str, source: str, allowed: List[str],
+                             latest_tags: List[str]) -> Optional[str]:
         """None when `source` is an independent source §7.4 allows for question `key` and it reads back."""
         if key == "4":
             if source != "ledger":
                 return "第 4 题的独立来源只能是 `ledger`（结果账里还没交付的任务）"
             return None if allowed else "独立来源回读不到：这个仓库还没有结果账"
-        if key == "1" and not split_pointer(source)[1] and gitio.is_tag(self.root, source):
-            return None
+        if key == "1":
+            if latest_tags:
+                if not split_pointer(source)[1] and source in latest_tags:
+                    return None
+                if not split_pointer(source)[1] and gitio.is_tag(self.root, source):
+                    return f"的独立来源应是最新的标签 {latest_tags[0]}，不是旧标签 {source}"
+                if not pointer_exists(self.root, source):
+                    return f"独立来源回读不到：{source}"
+                return f"仓库已有标签，独立来源应是最新的标签 {latest_tags[0]}，不能用 {source}"
+            if allowed:
+                if not pointer_exists(self.root, source):
+                    return f"独立来源回读不到：{source}"
+                path_part = normalize_relative(split_pointer(source)[0])
+                if path_part not in allowed:
+                    return f"的独立来源应指向发布记录文件（{'、'.join(allowed)}），不是 {source}"
+                return None
+            return f"仓库没有标签或发布记录文件，不能按 independent 判（{source}），应使用 must_read_fallback"
         if not pointer_exists(self.root, source):  # section binding as everywhere else (r6): exact heading
             return f"独立来源回读不到：{source}"
-        path_part = normalize_relative(split_pointer(source)[0])
-        if key == "1":
-            return None  # a release record in the repository
-        if path_part not in allowed:
-            what = "profile（judge.cmd）" if key == "2" else "authority.source 或 knowledge 指向的原文"
-            return f"第 {key} 题的独立来源要是 {what}，不是 {source}"
-        return None
+        if key == "2":
+            path_part = normalize_relative(split_pointer(source)[0])
+            if path_part not in allowed:
+                return f"第 2 题的独立来源要是 profile（judge.cmd），不是 {source}"
+            return None
+        # Questions 3 & 5: exact section match (`same_pointer`) when profile pointer has `#section`;
+        # when profile pointer names a whole file without `#section`, that file or any readable section in it fits.
+        src_path = normalize_relative(split_pointer(source)[0])
+        for ptr in allowed:
+            ptr_path, ptr_anchor = split_pointer(ptr)
+            if ptr_anchor:
+                if same_pointer(source, ptr):
+                    return None
+            elif src_path == normalize_relative(ptr_path):
+                return None
+        return f"第 {key} 题的独立来源要是 authority.source 或 knowledge 指向的原文（{'、'.join(allowed)}），不是 {source}"
 
     def quiz_check(self):
         if self._quiz_result is None:
@@ -604,9 +667,9 @@ class Evaluation:
         return self._quiz_result
 
     def _quiz_check(self):
-        """(problems, notes, fallback questions). Rev 2 (B2): every answer carries the new session's verbatim
-        `excerpt`, `judged_against` and `judge_source`; a quiz without `rev` is still read, but those fields
-        count as missing, so every question is wrong (README, “冷启动测验”)."""
+        """(problems, notes, fallback questions). Rev 2 (B2 + fix r1): every answer carries the new session's
+        verbatim `excerpt`, `judged_against` and `judge_source`; a quiz without `rev` is still read, but those
+        fields count as missing, so every question is wrong (README, “冷启动测验”)."""
         quiz = self.quiz
         if not isinstance(quiz, dict):
             return ["没有冷启动测验结果（由 assess 技能写入）"], [], []
@@ -624,13 +687,11 @@ class Evaluation:
         entries = quiz.get("must_read") if isinstance(quiz.get("must_read"), list) else []
         by_path = {e.get("path"): e for e in entries if isinstance(e, dict)}
         total = 0
-        texts: List[str] = []
         must_read_paths = set()
         for pointer in self.profile.data.get("must_read") or []:
             path = resolve(self.root, split_pointer(pointer)[0])
             data = path.read_bytes() if path.is_file() else b""
             total += len(data)
-            texts.append(data.decode("utf-8", "replace"))
             must_read_paths.add(normalize_relative(split_pointer(pointer)[0]))
             entry = by_path.get(pointer)
             if not entry:
@@ -642,6 +703,7 @@ class Evaluation:
             problems.append(f"bytes_read 必须等于必读文件的实际总字节 {total}（冷启动要读完必读文件）")
         answers = quiz.get("answers") if isinstance(quiz.get("answers"), dict) else {}
         sources = self.quiz_sources()
+        latest_tags = gitio.latest_tags(self.root)
         ok = {}
         for key in ("1", "2", "3", "4", "5"):
             # One question's missing, empty or unreadable source only makes that question wrong (r6 ruling 14).
@@ -659,9 +721,11 @@ class Evaluation:
             if rev is None:
                 ok[key] = False
                 continue
-            problem = self._rev2_problem(key, answer, texts, must_read_paths, sources)
+            problem = self._rev2_problem(key, answer, source, must_read_paths, sources, latest_tags)
             if problem:
-                notes.append(f"第 {key} 题{problem}，这题按答错算")
+                if problem != "_silent_wrong":
+                    prefix = "" if problem.startswith(f"第 {key} 题") else f"第 {key} 题"
+                    notes.append(f"{prefix}{problem}，这题按答错算")
                 ok[key] = False
                 continue
             if answer["judged_against"] == "must_read_fallback":
@@ -678,13 +742,19 @@ class Evaluation:
                              "bytes_read": bytes_read if isinstance(bytes_read, int) else None, "must_read_bytes": total}
         return problems, notes, fallback
 
-    def _rev2_problem(self, key: str, answer: dict, texts: List[str], must_read_paths: set,
-                      sources: Dict[str, List[str]]) -> Optional[str]:
+    def _rev2_problem(self, key: str, answer: dict, answer_source: str, must_read_paths: set,
+                      sources: Dict[str, List[str]], latest_tags: List[str]) -> Optional[str]:
+        if normalize_relative(split_pointer(answer_source)[0]) not in must_read_paths:
+            return f"的新会话出处不在必读文件里：{answer_source}" if answer.get("ok") else "_silent_wrong"
         excerpt = answer.get("excerpt")
         if not isinstance(excerpt, str) or not excerpt.strip():
-            return "没写原文摘录 excerpt"
-        if not any(excerpt.strip() in text for text in texts):
-            return "的摘录在必读文件里找不到（去掉首尾空白后按原文子串比对）"
+            return "没写原文摘录 excerpt" if answer.get("ok") else "_silent_wrong"
+        trimmed = excerpt.strip()
+        if len(trimmed) < 2 or not _EXCERPT_WORD.search(trimmed):
+            return "的摘录过短或不含正文内容" if answer.get("ok") else "_silent_wrong"
+        sec_text = pointer_section(self.root, answer_source) or ""
+        if trimmed not in sec_text:
+            return f"的摘录在必读文件里找不到（须在出处 {answer_source} 的正文中原样出现）"
         judged = answer.get("judged_against")
         source = answer.get("judge_source") if isinstance(answer.get("judge_source"), str) else ""
         source = source.strip().strip("`").strip()
@@ -693,7 +763,7 @@ class Evaluation:
         if not source:
             return "没写判题来源 judge_source"
         if judged == "independent":
-            return self._independent_problem(key, source, sources[key])
+            return self._independent_problem(key, source, sources[key], latest_tags)
         if sources[key]:
             return f"有独立来源（{'、'.join(sources[key])}），不能按必读文件判"
         if not pointer_exists(self.root, source) or normalize_relative(split_pointer(source)[0]) not in must_read_paths:
@@ -826,6 +896,14 @@ class Evaluation:
             " ".join(f"{key} {LEVELS[questions[key].level]}" for key in evaluated),
             ("人判残余：" + "、".join(residuals)) if residuals else "",
         ]))
+        recent = {
+            "aligned": [t.id for t in recent_tasks(self.tasks, cid, "aligned")],
+            "delivered": [t.id for t in recent_tasks(self.tasks, cid, "delivered")],
+            "audit": [t.id for t in recent_tasks(self.tasks, cid, "audit")],
+            "delivered_any": [t.id for t in recent_tasks(self.tasks, cid, "delivered-any")],
+        } if typed else {
+            "delivered_any": [t.id for t in recent_tasks(self.tasks, cid, "delivered-any")],
+        }
         return {
             "id": cid,
             "type": component.get("type"),
@@ -833,6 +911,7 @@ class Evaluation:
             "risk": component.get("risk"),
             "questions": {key: questions[key].as_dict() for key in evaluated},
             "levels": {key: questions[key].level for key in evaluated},
+            "recent_tasks": recent,
             "pending": pending,
             "human_residuals": residuals,
             "human_judgments": self.human_judgments.get(cid, []),
@@ -914,55 +993,88 @@ def unowned_share(root: Path, profile: Profile) -> dict:
 
 
 def task_finished(task) -> bool:
-    """Delivered, declined or withdrawn (B2 ruling 2)."""
-    return bool(task.deliveries) or task.outcome in ("declined", "withdrawn")
+    """Delivered, declined, withdrawn or stopped (B2 ruling 2 + fix r1)."""
+    return bool(task.deliveries) or task.outcome in ("declined", "withdrawn") or task.state() == "stopped"
 
 
 def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: List[dict],
                entropy_findings: List[str], evidence_check=None) -> List[dict]:
     """§7.3: at most 3, bucketed (authority risk, then the most-cited question, then entropy).
 
-    B2 rulings: only product components' questions become shortfalls, except layer 1, where an irreversible
-    or costly component counts whether it is a product or a support component (components without a type
-    have no Q6). Layer 1 counts unauthorized or pending audits on finished tasks only."""
+    B2 rulings + fix r1:
+    - Only product components' questions become shortfalls, except layer 1, where an irreversible or
+      costly component counts whether it is a product or a support component (no-type components have no Q6).
+    - Layer 1 deduplicates by (components, reason), not by question, so weak Q6 and finished-task
+      unauthorized/pending audits are listed separately and neither swallows the other.
+    - Layer 1 counts unauthorized or pending audits on finished tasks (delivered, declined, withdrawn, stopped).
+    - Layer 2 skips questions already listed for the relevant components (and skips already-listed questions
+      when walking the fixed order); when product components have no defect/contact counts, fall back to
+      the fixed order rather than leaving layer 2 empty."""
     items: List[dict] = []
+    seen_layer1 = set()
+    layer1_q6_components = set()
     risky = [c for c in components if c["risk"] in ("irreversible", "costly") and c["type"] is not None]
     products = [c for c in components if c["product"] and c["type"] is not None]
     product_ids = {c["id"] for c in products}
     irreversible = [c for c in products if c["risk"] == "irreversible"]
 
-    def add(bucket: int, q: str, why: str) -> None:
-        if len(items) < 3 and not any(i["q"] == q and i["bucket"] == bucket for i in items):
-            what, replace, verify, drops = SHORTFALL_TEXT[q]
-            items.append({"bucket": bucket, "q": q, "why": why, "what": what, "replace": replace,
-                          "verify": verify, "drops": drops})
+    def add(bucket: int, q: str, why: str, dedup_key=None) -> None:
+        if len(items) >= 3:
+            return
+        if bucket == 1:
+            if dedup_key in seen_layer1:
+                return
+            seen_layer1.add(dedup_key)
+        elif any(i["q"] == q and i["bucket"] == bucket for i in items):
+            return
+        what, replace, verify, drops = SHORTFALL_TEXT[q]
+        items.append({"bucket": bucket, "q": q, "why": why, "what": what, "replace": replace,
+                      "verify": verify, "drops": drops})
 
-    weak_q6 = [f"{c['id']}（{c['risk']}，{LEVELS[c['levels']['Q6']]}）" for c in risky
-               if c["levels"].get("Q6", NONE) < IN_USE]
+    weak_q6_entries = [c for c in risky if c["levels"].get("Q6", NONE) < IN_USE]
+    weak_q6 = [f"{c['id']}（{c['risk']}，{LEVELS[c['levels']['Q6']]}）" for c in weak_q6_entries]
     if weak_q6:
-        add(1, "Q6", f"不可逆或 costly 的组件 Q6 还没到“在用”：{'、'.join(weak_q6)}")
-    flagged = [t.id for t in tasks.values() if (t.start is not None or t.audits) and task_finished(t)
-               and t.audit(authority_mod.checker(Path(profile.path).parent.parent))["state"] in ("unauthorized", "pending")]
+        weak_ids = tuple(c["id"] for c in weak_q6_entries)
+        layer1_q6_components.update(weak_ids)
+        add(1, "Q6", f"不可逆或 costly 的组件 Q6 还没到“在用”：{'、'.join(weak_q6)}", ("weak_q6", weak_ids))
+    checker = authority_mod.checker(Path(profile.path).parent.parent)
+    flagged_tasks = [t for t in tasks.values() if (t.start is not None or t.audits) and task_finished(t)
+                     and t.audit(checker)["state"] in ("unauthorized", "pending")]
+    flagged = sorted(t.id for t in flagged_tasks)
     if flagged:
-        add(1, "Q6", f"已结束的任务里有越权或待核：{', '.join(sorted(flagged)[:5])}")
+        flagged_comps = tuple(sorted({cid for t in flagged_tasks for cid in t.touched_components}))
+        layer1_q6_components.update(flagged_comps)
+        add(1, "Q6", f"已结束的任务里有越权或待核：{', '.join(flagged[:5])}", ("flagged", flagged_comps))
+    shown_qs = {i["q"] for i in items}
     aligned = [t for t in tasks.values() if t.by_type["align"]]  # declined and withdrawn count too (P2-2)
     effective, _ = apply_corrections(events, evidence_check)
+    picked_layer2 = False
     if len(aligned) >= 5:
         counts: Dict[str, int] = {}
+        q_components: Dict[str, set] = {}
         for event in effective:
             touched = set(event.get("_seen_components") or _component_values(event))
-            if event.get("type") in ("defect", "contact") and event.get("q") in QUESTIONS and touched & product_ids:
-                counts[event["q"]] = counts.get(event["q"], 0) + 1
-        if counts:
-            # Same count: the cheaper repair first (REPAIR_COST).
-            top = sorted(counts.items(), key=lambda kv: (-kv[1], REPAIR_COST[kv[0]]))[0]
-            add(2, top[0], f"结果账里 defect 和 contact 归到 {top[0]} 的最多（{top[1]} 条）")
-    else:
+            hit = touched & product_ids
+            if event.get("type") in ("defect", "contact") and event.get("q") in QUESTIONS and hit:
+                q = event["q"]
+                counts[q] = counts.get(q, 0) + 1
+                q_components.setdefault(q, set()).update(hit)
+        # Same count: the cheaper repair first (REPAIR_COST); skip questions already covered for those components.
+        for q, count in sorted(counts.items(), key=lambda kv: (-kv[1], REPAIR_COST[kv[0]])):
+            if q == "Q6" and q_components.get("Q6", set()) <= layer1_q6_components:
+                continue
+            add(2, q, f"结果账里 defect 和 contact 归到 {q} 的最多（{count} 条）")
+            picked_layer2 = True
+            break
+    if not picked_layer2:
         order = (("Q6",) if irreversible else ()) + FIXED_ORDER
+        reason_prefix = "账上不足 5 件，按固定顺序：" if len(aligned) < 5 else "账上产品组件没有 defect 或 contact 计数，按固定顺序："
         for q in order:
+            if q in shown_qs:
+                continue
             weak = [c["id"] for c in products if c["levels"].get(q, NONE) < IN_USE]
             if weak:
-                add(2, q, f"账上不足 5 件，按固定顺序：{q} 在 {', '.join(weak)} 还没到“在用”")
+                add(2, q, f"{reason_prefix}{q} 在 {', '.join(weak)} 还没到“在用”")
                 break
     if entropy_findings:
         add(3, "Q7", "；".join(entropy_findings[:3]))
@@ -1115,9 +1227,27 @@ REPORT_MODEL_MARK = "<!-- 以下由 assess 技能追加（模型判读），见 
 
 
 def _cell(value) -> str:
-    """One Markdown table cell: no line breaks, `|` escaped, empty shown as —."""
+    """One Markdown table cell: no line breaks, `\\` then `|` escaped, empty shown as —."""
     text = " ".join(str(value if value is not None else "").split())
-    return text.replace("|", "\\|") or "—"
+    return text.replace("\\", "\\\\").replace("|", "\\|") or "—"
+
+
+def _list_text(value) -> str:
+    """One single-line Markdown bullet item: line breaks collapsed, backticks escaped."""
+    text = " ".join(str(value if value is not None else "").split())
+    return text.replace("`", "\\`") or "—"
+
+
+def _code_span(value) -> str:
+    """One single-line Markdown code span: line breaks collapsed; backticks escaped and fenced safely."""
+    text = " ".join(str(value if value is not None else "").split())
+    if not text:
+        return "`—`"
+    if "`" not in text:
+        return f"`{text}`"
+    escaped = text.replace("`", "\\`")
+    fence = "`" * (max((len(m.group(0)) for m in re.finditer(r"`+", escaped)), default=1) + 1)
+    return f"{fence} {escaped} {fence}"
 
 
 def _table(header: List[str], rows: List[List[object]]) -> List[str]:
@@ -1141,8 +1271,8 @@ def render_markdown(report: dict) -> str:
 
     share = report["unowned_source"]
     section("1. 快照", _table(["项", "值"], [
-        ["仓库", f"`{report['root']}`"], ["HEAD", f"`{report['head']}`"], ["快照", f"`{report['snapshot']}`"],
-        ["证据指纹", f"`{report['fingerprint']}`"],
+        ["仓库", _code_span(report["root"])], ["HEAD", _code_span(report["head"])],
+        ["快照", _code_span(report["snapshot"])], ["证据指纹", _code_span(report["fingerprint"])],
         ["无归属的源码文件", f"{share['unowned']}/{share['source_files']}（{share['percent']}%）"]]))
     groups = (("2. 七问状态（产品组件）", lambda c: c["product"] and c["type"]),
               ("3. 七问状态（支撑组件）", lambda c: not c["product"] and c["type"]))
@@ -1152,10 +1282,10 @@ def render_markdown(report: dict) -> str:
                 + ["、".join(c["human_residuals"]) or "—"] for c in chosen]
         body = _table(["组件"] + list(QUESTIONS) + ["人判残余"], rows)
         if chosen:
-            body += ["", "状态行："] + [""] + [f"- `{c['line']}`" for c in chosen]
+            body += ["", "状态行："] + [""] + [f"- {_code_span(c['line'])}" for c in chosen]
         section(title, body)
     entropy_only = [c for c in report["components"] if c["type"] is None]
-    section("4. 只进熵账的组件", [f"- `{c['line']}`" for c in entropy_only] or ["无"])
+    section("4. 只进熵账的组件", [f"- {_code_span(c['line'])}" for c in entropy_only] or ["无"])
     section("5. 待证", _table(["组件", "问", "原因", "怎么兑现", "自", "之后触及本组件的交付", "阻塞发现"], [
         [c["id"], p["q"], p["reason"], p["how"], p["since"], p["deliveries_since"], "是" if p["blocking"] else "否"]
         for c in report["components"] for p in c["pending"]]))
@@ -1180,7 +1310,7 @@ def render_markdown(report: dict) -> str:
             ["读入字节 / 必读总字节", f"{quiz.get('bytes_read')}/{quiz.get('must_read_bytes')}"]])
     else:
         body = ["没有冷启动测验结果（由 assess 技能第 3 步写入）。"]
-    body += [""] + ([f"- {item}" for item in (quiz.get("problems") or []) + (quiz.get("notes") or [])] or ["无说明"])
+    body += [""] + ([f"- {_list_text(item)}" for item in (quiz.get("problems") or []) + (quiz.get("notes") or [])] or ["无说明"])
     section("9. 冷启动测验（Q5）", body)
     words = {"blocked": "拦住", "not-blocked": "没拦住（注入未拦住）", "pending": "待证", "not-run": "未做或收据已失效"}
     injection = (report.get("injection") or {}).get("components") or {}
@@ -1198,11 +1328,11 @@ def render_markdown(report: dict) -> str:
         ["#", "层", "问", "为什么", "改什么", "替换或删掉", "怎么验证", "预计下降"],
         [[i, r["bucket"], r["q"], r["why"], r["what"], r["replace"], r["verify"], r["drops"]]
          for i, r in enumerate(report["shortfalls"], 1)]))
-    section("13. 熵账发现（Q7）", [f"- {item}" for item in report["entropy_findings"]] or ["无"])
-    section("14. 收据问题（按作废处理）", [f"- {item}" for item in report.get("receipt_problems") or []] or ["无"])
+    section("13. 熵账发现（Q7）", [f"- {_list_text(item)}" for item in report["entropy_findings"]] or ["无"])
+    section("14. 收据问题（按作废处理）", [f"- {_list_text(item)}" for item in report.get("receipt_problems") or []] or ["无"])
     section("15. 手工标注的不适用", _table(["缺陷", "组件", "by", "reason", "evidence", "有效"], [
         [r["defect"], r["component"], r["by"], r["reason"], r["evidence"], "是" if r["valid"] else "否"]
         for r in report["manual_not_applicable"]]))
-    section("16. 结果账问题", [f"- {item}" for item in report["ledger_problems"]] or ["无"])
+    section("16. 结果账问题", [f"- {_list_text(item)}" for item in report["ledger_problems"]] or ["无"])
     out.extend(["---", "", REPORT_MODEL_MARK, ""])
     return "\n".join(out)

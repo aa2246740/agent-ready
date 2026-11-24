@@ -620,6 +620,9 @@ class Task:
         """Cumulative audit over the whole task (P0-2). `authority_check(task, item)` (authority.checker)
         re-reads each checked authority; any problem makes the task 待核 (r5 ruling 2)."""
         if not self.audits:
+            if self.start is None and self.outcome in ("declined", "withdrawn") and not self.contacts:
+                return {"state": "not-required", "unauthorized": [], "uncovered": [],
+                        "auditors": [], "authorities": []}
             return {"state": "pending", "unauthorized": [], "uncovered": list(self.touched_components),
                     "auditors": [], "authorities": []}
 

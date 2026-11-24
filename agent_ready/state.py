@@ -221,6 +221,12 @@ def write_file(root: Path, path: Path, data: bytes, *, mode: str = "atomic", ins
         if mode == "atomic":
             try:
                 os.replace(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            except OSError as exc:
+                try:
+                    os.unlink(name, dir_fd=directory)
+                except OSError:
+                    pass
+                raise AgentReadyError(f"写不了 {path}（{exc.strerror}）") from exc
             except BaseException:
                 try:
                     os.unlink(name, dir_fd=directory)

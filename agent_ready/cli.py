@@ -346,6 +346,8 @@ def cmd_status(args) -> int:
     if args.report:
         # Outside every worktree and the shared git dir, written through the checked-directory primitive.
         target = ensure_outside(root, Path(args.report), "报告")
+        if target.is_dir():
+            raise AgentReadyError(f"报告路径是已存在的目录，请指定文件路径：{target}")
         target.parent.mkdir(parents=True, exist_ok=True)
         write_file(root, target, status_mod.render_markdown(public).encode("utf-8"))
         print(f"报告的确定性部分已写到 {target}", file=sys.stderr)

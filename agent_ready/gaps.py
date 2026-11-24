@@ -11,12 +11,12 @@ from pathlib import Path
 from typing import List
 
 from . import gitio
-from .docs import approvals, plain_lines
+from .docs import approval_record, approvals, plain_lines, separator_index
 from .ledger import evidence_checker, fold, ledger_path, read_events
 from .profile import Profile, resolve, split_pointer
 
-_TITLE = re.compile(r"^ {0,3}#[ \t]+对齐单")
-_TASK = re.compile(r"任务号[ \t]*[:：]?[ \t]*([A-Za-z0-9][\w.-]*)")
+_TITLE = re.compile(r"^ {0,3}#{1,2}[ \t]+对齐单")
+_TASK = re.compile(r"任务号[ \t]*[:：]?[ \t]*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]*)")
 _MARKDOWN = (".md", ".markdown")
 
 
@@ -30,8 +30,21 @@ def record_files(root: Path, profile: Profile) -> List[Path]:
     return sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() in _MARKDOWN)
 
 
+def split_records(content: str) -> List[tuple]:
+    """Split a file containing multiple `# 对齐单` / `## 对齐单` headings into `(line_offset, chunk)` slices."""
+    lines = content.splitlines()
+    starts = [i for i, line, plain in plain_lines(content) if plain and _TITLE.match(line)]
+    if len(starts) <= 1:
+        return [(0, content)]
+    slices = []
+    for idx, start in enumerate(starts):
+        end = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
+        slices.append((start, "\n".join(lines[start:end])))
+    return slices
+
+
 def task_of(content: str, path: Path) -> tuple:
-    """(task id, where it came from): the `任务号` in the `# 对齐单` heading, else the file name."""
+    """(task id, where it came from): the `任务号` in the `# 对齐单` / `## 对齐单` heading, else the file name."""
     for _, line, plain in plain_lines(content):
         if plain and _TITLE.match(line):
             found = _TASK.search(line)
@@ -39,6 +52,16 @@ def task_of(content: str, path: Path) -> tuple:
                 return found.group(1), "标题"
             break
     return path.stem, "文件名"
+
+
+def _approval_line_number(chunk: str, offset: int, target_line: str):
+    cut = separator_index(chunk)
+    for i, text, plain in plain_lines(chunk):
+        if cut is not None and i >= cut:
+            break
+        if plain and text.strip() == target_line:
+            return offset + i + 1
+    return None
 
 
 def scan(root: Path, profile: Profile) -> dict:
@@ -52,23 +75,32 @@ def scan(root: Path, profile: Profile) -> dict:
         except OSError:
             continue
         name = gitio.evidence_name(root, path, str(path))
-        found = approvals(content)
-        first = found["first"]
-        is_record = first is not None or any(plain and _TITLE.match(line) for _, line, plain in plain_lines(content))
-        if not is_record:
-            continue  # neither an alignment record nor an approval line: e.g. an approvals file
-        task, origin = task_of(content, path)
-        if first is None or first["problem"]:
-            reason = "没有 `主人批准：` 行（代码块和引用里的不算）" if first is None else f"批准行{first['problem']}"
-            result["not_approved"].append({"task": task, "file": name, "reason": reason})
-            continue
-        line = next((i + 1 for i, text, plain in plain_lines(content) if plain and text.strip() == first["line"]), None)
-        entry = {"task": task, "task_from": origin, "file": name, "line": line, "approval": first["line"],
-                 "problems": list(found["problems"])}
-        folded = tasks.get(task)
-        present = {"align": bool(folded and folded.by_type.get("align")), "start": bool(folded and folded.start)}
-        entry["missing"] = [kind for kind in ("align", "start") if not present[kind]]
-        (result["gaps"] if entry["missing"] else result["recorded"]).append(entry)
+        for offset, chunk in split_records(content):
+            found = approvals(chunk)
+            first = found["first"]
+            is_record = first is not None or any(plain and _TITLE.match(line) for _, line, plain in plain_lines(chunk))
+            if not is_record:
+                continue  # neither an alignment record nor an approval line: e.g. an approvals file
+            task, origin = task_of(chunk, path)
+            if first is None or first["problem"]:
+                reason = "没有 `主人批准：` 行（代码块和引用里的不算）" if first is None else f"批准行{first['problem']}"
+                result["not_approved"].append({"task": task, "file": name, "reason": reason})
+                continue
+            line = _approval_line_number(chunk, offset, first["line"])
+            problems = list(found["problems"])
+            entry = {"task": task, "task_from": origin, "file": name, "line": line, "approval": first["line"],
+                     "problems": problems}
+            folded = tasks.get(task)
+            has_align = bool(folded and folded.by_type.get("align"))
+            closed_without_start = bool(folded and folded.outcome in ("declined", "withdrawn"))
+            present = {"align": has_align,
+                       "start": bool(folded and folded.start) or (has_align and closed_without_start)}
+            entry["missing"] = [kind for kind in ("align", "start") if not present[kind]]
+            if entry["missing"]:
+                _, rec_problem = approval_record(root, first["source"], task, first["time"])
+                if rec_problem:
+                    entry["problems"].append(rec_problem)
+            (result["gaps"] if entry["missing"] else result["recorded"]).append(entry)
     return result
 
 

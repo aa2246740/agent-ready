@@ -207,3 +207,13 @@ Sol 的“实现时注意”：注入测试取样按 `defect.component` 来取�
 - **第 1 批遗留**：
   - `SHORTFALL_TEXT["Q4"]` 去掉了“注入全部拦住后‘被证实’”的说法。
   - `status.py` 里还有两处和 `PROVEN` 比较：`component()` 的上限判断和 `tier()` 的 A2。v2.0 不给“被证实”，这两处永远不成立。也就是说，**v2.0 的 A2 达不到**，试点数据里最高是 A1。计算照规格保留，到 v2.1 恢复“被证实”时不用改结构。代码里加了注释。
+
+## 第 2 批复审修复记录（fix r1，2026-11-24）
+
+按 Neon 复审（4 条拦合并、9 条加固）及 root 裁定 1–10 全部修复：
+
+- **测验 rev 2**：第 1 题强制按“最新标签 → 发布记录文件（`CHANGELOG`/`RELEASES`/`HISTORY`/`NEWS` 开头）→ 回退”顺序核对，禁止用必读文件冒充 `independent`；第 3、5 题对带 `#小节` 的 `authority.source`/`knowledge` 指针按 `same_pointer` 精确匹配小节；`source` 须在必读文件内且 `excerpt` 须含正文内容并在 `source` 正文中匹配；去掉 `ok: false` 空 `excerpt` 的冗余提示。
+- **短板与已结束任务**：第 1 层按 `(组件, 原因)` 去重，组件 Q6 未到“在用”与已结束任务越权/待核分开列；第 2 层跳过本组件已列之问，走固定顺序时跳过已出之问；`task_finished()` 纳入 `stopped`；产品组件无 `defect`/`contact` 计数时回到固定顺序。
+- **`record gaps`**：`withdrawn`/`declined` 任务不算缺口；对每个缺口调 `approval_record` 回读出处并将问题记入 `problems`；按 `# 对齐单` / `## 对齐单` 切分单文件多任务；任务号支持中文与 `-_.`。
+- **`status --report` 与 `status --json`**：表格先转义 `\` 再转义 `|`，列表项折叠换行并转义反引号，状态行安全包裹代码段，阻断标题和表格注入；指向已存在目录报 `AgentReadyError`（退出码 2）；`status --json` 每组件输出 `recent_tasks` 清单供技能第 4 步取样。
+- **低级加固与技能**：`stop_clauses()` 放宽自然停手句式并配正反例测试；`record show` 对未开工无 audit 的 `declined`/`withdrawn` 任务统一报 `not-required`；`skills/agent-ready-assess/SKILL.md` 补全 `safe_in_copy`、测验各题边界、按组件 `recent_tasks` 补核并重跑 `status`、增量复评重跑全部产品组件 `verify` 与按需 `entropy` 以及第 21 节表头修正。

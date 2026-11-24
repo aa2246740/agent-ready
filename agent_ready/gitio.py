@@ -127,6 +127,27 @@ def is_tag(root: Path, name: str) -> bool:
     return bool(name) and git(root, "show-ref", "--verify", "--quiet", "refs/tags/" + name, optional=True) is not None
 
 
+def latest_tags(root: Path) -> List[str]:
+    """Latest tag name(s) for Q5 question 1: `git describe --tags --abbrev=0` (and any tag on the same
+    commit), falling back to the most recent tag by creatordate when no tag is reachable from HEAD."""
+    listed = text(root, "tag", "--list", optional=True) or ""
+    if not listed:
+        return []
+    primary = text(root, "describe", "--tags", "--abbrev=0", optional=True)
+    if not primary:
+        ordered = [line.strip() for line in (text(root, "tag", "--sort=-creatordate", optional=True) or "").splitlines()
+                   if line.strip()]
+        primary = ordered[0] if ordered else None
+    if not primary:
+        return []
+    commit = resolve_commit(root, primary)
+    if not commit:
+        return [primary]
+    peers = [line.strip() for line in (text(root, "tag", "--points-at", commit, optional=True) or "").splitlines()
+             if line.strip()]
+    return [primary] + [name for name in peers if name != primary]
+
+
 def hooks_dir(root: Path) -> Path:
     """Hook directory Git would use for this worktree.
 
