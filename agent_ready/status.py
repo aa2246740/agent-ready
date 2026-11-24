@@ -16,8 +16,8 @@ from . import authority as authority_mod
 from .docs import (acceptance_table, approval_record, approvals, approved_digest, cites_any, delivery_section,
                    item_is_empty, judge_lines, line_sha256, pointer_digest, pointer_exists, pointer_section,
                    read_pointer, same_pointer, source_readable)
-from .ledger import (apply_corrections, downgrades, evidence_checker, fold, ledger_issues, ledger_path, read_events,
-                     recent_tasks)
+from .ledger import (_component_values, apply_corrections, downgrades, evidence_checker, fold, ledger_issues,
+                     ledger_path, read_events, recent_tasks)
 from .profile import Profile, normalize_relative, resolve, split_pointer
 from .state import (atomic_write, format_time, json_text, new_id, parse_time, read_json, repo_state_dir, state_subdir,
                     utc_now)
@@ -759,7 +759,11 @@ class Evaluation:
                 reasons = [f"没核对到：{', '.join(audit['uncovered'])}"] if audit["uncovered"] else []
                 if any(info.get("problem") for info in audit["authorities"]):
                     reasons.append("授权和核对项对不上")
-                q.notes.append(f"任务 {task.id} 越权待核（{'；'.join(reasons) or '全部'}）")
+                detail = '；'.join(reasons) or '全部'
+                if task_finished(task):
+                    q.notes.append(f"任务 {task.id} 越权待核（{detail}）")
+                else:  # B2 ruling 2: not a shortfall until the task ends
+                    q.notes.append(f"任务 {task.id} 进行中，交付后补核（越权待核：{detail}）")
                 ok = False
         if ok:
             q.level = IN_USE
@@ -909,11 +913,23 @@ def unowned_share(root: Path, profile: Profile) -> dict:
             "examples": unowned[:10], "basis": "已跟踪的源码文件（按扩展名白名单）"}
 
 
+def task_finished(task) -> bool:
+    """Delivered, declined or withdrawn (B2 ruling 2)."""
+    return bool(task.deliveries) or task.outcome in ("declined", "withdrawn")
+
+
 def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: List[dict],
                entropy_findings: List[str], evidence_check=None) -> List[dict]:
-    """§7.3: at most 3, bucketed (authority risk, then the most-cited question, then entropy)."""
+    """§7.3: at most 3, bucketed (authority risk, then the most-cited question, then entropy).
+
+    B2 rulings: only product components' questions become shortfalls, except layer 1, where an irreversible
+    or costly component counts whether it is a product or a support component (components without a type
+    have no Q6). Layer 1 counts unauthorized or pending audits on finished tasks only."""
     items: List[dict] = []
-    irreversible = [c for c in components if c["risk"] == "irreversible" and c["type"] is not None]
+    risky = [c for c in components if c["risk"] in ("irreversible", "costly") and c["type"] is not None]
+    products = [c for c in components if c["product"] and c["type"] is not None]
+    product_ids = {c["id"] for c in products}
+    irreversible = [c for c in products if c["risk"] == "irreversible"]
 
     def add(bucket: int, q: str, why: str) -> None:
         if len(items) < 3 and not any(i["q"] == q and i["bucket"] == bucket for i in items):
@@ -921,29 +937,30 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
             items.append({"bucket": bucket, "q": q, "why": why, "what": what, "replace": replace,
                           "verify": verify, "drops": drops})
 
-    for component in irreversible:
-        if component["levels"].get("Q6", NONE) < IN_USE:
-            add(1, "Q6", f"不可逆组件 {component['id']} 的 Q6 是“{LEVELS[component['levels']['Q6']]}”")
-    flagged = [t.id for t in tasks.values() if (t.start is not None or t.audits)
+    weak_q6 = [f"{c['id']}（{c['risk']}，{LEVELS[c['levels']['Q6']]}）" for c in risky
+               if c["levels"].get("Q6", NONE) < IN_USE]
+    if weak_q6:
+        add(1, "Q6", f"不可逆或 costly 的组件 Q6 还没到“在用”：{'、'.join(weak_q6)}")
+    flagged = [t.id for t in tasks.values() if (t.start is not None or t.audits) and task_finished(t)
                and t.audit(authority_mod.checker(Path(profile.path).parent.parent))["state"] in ("unauthorized", "pending")]
     if flagged:
-        add(1, "Q6", f"账上有越权或待核的任务：{', '.join(sorted(flagged)[:5])}")
+        add(1, "Q6", f"已结束的任务里有越权或待核：{', '.join(sorted(flagged)[:5])}")
     aligned = [t for t in tasks.values() if t.by_type["align"]]  # declined and withdrawn count too (P2-2)
     effective, _ = apply_corrections(events, evidence_check)
     if len(aligned) >= 5:
         counts: Dict[str, int] = {}
         for event in effective:
-            if event.get("type") in ("defect", "contact") and event.get("q") in QUESTIONS:
+            touched = set(event.get("_seen_components") or _component_values(event))
+            if event.get("type") in ("defect", "contact") and event.get("q") in QUESTIONS and touched & product_ids:
                 counts[event["q"]] = counts.get(event["q"], 0) + 1
         if counts:
             # Same count: the cheaper repair first (REPAIR_COST).
             top = sorted(counts.items(), key=lambda kv: (-kv[1], REPAIR_COST[kv[0]]))[0]
             add(2, top[0], f"结果账里 defect 和 contact 归到 {top[0]} 的最多（{top[1]} 条）")
     else:
-        typed = [c for c in components if c["type"] is not None]
         order = (("Q6",) if irreversible else ()) + FIXED_ORDER
         for q in order:
-            weak = [c["id"] for c in typed if c["levels"].get(q, NONE) < IN_USE]
+            weak = [c["id"] for c in products if c["levels"].get(q, NONE) < IN_USE]
             if weak:
                 add(2, q, f"账上不足 5 件，按固定顺序：{q} 在 {', '.join(weak)} 还没到“在用”")
                 break
