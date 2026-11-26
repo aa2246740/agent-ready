@@ -15,7 +15,12 @@ by substring matching:
   the collection evidence.
 * pass lines: whole lines `PASS|FAIL|SKIP|ERROR|DESELECTED <name>` plus a
   `COLLECTED <N>` declaration as the collection evidence.
-* unknown: neither protocol recognised. This is not "zero passes".
+* unittest: `python -m unittest -v` (SPEC §7.5): result lines `method (module.Class) ... ok` (3.10 and
+  earlier) or `method (module.Class.method) ... ok` (3.11+), the failure titles `FAIL: ...` /
+  `ERROR: ...` / `UNEXPECTED SUCCESS: ...`, `Ran N tests in ...` as the collection evidence and the
+  `OK` / `FAILED (...)` line after it. Names stay `module.Class.method` here; the verify step maps the
+  module to a tracked file (`path.py::Class::method`).
+* unknown: none of these recognised. This is not "zero passes".
 
 SKIPPED, XFAIL and XPASS never count as passed. A name reported in more
 than one outcome is a conflict and does not count as passed.
@@ -449,6 +454,138 @@ def _parse_protocol(lines: List[str], result: JudgeOutput) -> None:
     result.deselected_count = len(set(result.deselected))
 
 
+_UT_HEAD = r"(?P<method>[A-Za-z_]\w*) \((?P<id>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\)"
+# A result starts the line, or (3.10 and earlier, after a subtest failure) right after the previous `... `.
+_UT_START = re.compile(r"(?:^|(?<=\.\.\. ))(?=[A-Za-z_]\w* \([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\)(?: \([^)]*\))?(?: \.\.\.|$))")
+_UT_SEGMENT = re.compile(r"^" + _UT_HEAD + r"(?P<sub> \(.*?\))?(?: \.\.\.(?: (?P<status>.*))?)?$")
+_UT_STATUS = re.compile(r"^(ok|FAIL|ERROR|skipped(?: .*)?|expected failure|unexpected success)$")
+_UT_TAIL = re.compile(r"^(?P<text>.*) \.\.\. (?P<status>ok|FAIL|ERROR|skipped(?: .*)?|expected failure|unexpected success)$")
+_UT_TITLE = re.compile(r"^(FAIL|ERROR|UNEXPECTED SUCCESS): " + _UT_HEAD + r"(?: \(.*\))?$")
+_UT_RAN = re.compile(r"^Ran (\d+) tests? in [0-9.]+s$")
+_UT_FINAL = re.compile(r"^(OK|FAILED)(?: \((.*)\))?$")
+_UT_COUNT = re.compile(r"(failures|errors|skipped|expected failures|unexpected successes)=(\d+)")
+
+
+def _ut_name(method: str, ident: str) -> str:
+    """`module.Class.method` from either bracket form (3.11+ repeats the method)."""
+    return ident if ident.endswith("." + method) and ident.count(".") >= 2 else f"{ident}.{method}"
+
+
+def _is_unittest(lines: List[str]) -> bool:
+    return any(_UT_RAN.match(line) for line in lines) or any(
+        (m := _UT_SEGMENT.match(line)) and m.group("status") is not None and _UT_STATUS.match(m.group("status") or "")
+        for line in lines)
+
+
+def _parse_unittest(lines: List[str], result: JudgeOutput) -> None:
+    result.protocol = "unittest"
+    statuses: Dict[str, str] = {}
+    order: List[str] = []
+    titles: Dict[str, str] = {}
+    waiting: Optional[str] = None  # the last test whose result is not on its own line yet
+    ran = final = None
+    for number, line in enumerate(lines, 1):
+        title = _UT_TITLE.match(line)
+        if title:
+            titles.setdefault(_ut_name(title.group("method"), title.group("id")), title.group(1))
+            waiting = None
+            continue
+        match = _UT_RAN.match(line)
+        if match:
+            ran = (number, int(match.group(1)))
+            waiting = None
+            continue
+        if ran is not None and final is None:
+            done = _UT_FINAL.match(line)
+            if done:
+                final = (done.group(1), {k: int(v) for k, v in _UT_COUNT.findall(done.group(2) or "")})
+                continue
+        stripped = line.strip()
+        pieces = [piece for piece in _UT_START.split(stripped) if piece] if _UT_START.match(stripped) else []
+        if pieces:
+            for piece in pieces:
+                seg = _UT_SEGMENT.match(piece.rstrip())
+                if not seg:
+                    continue
+                name = _ut_name(seg.group("method"), seg.group("id"))
+                status = (seg.group("status") or "").strip()
+                if seg.group("sub"):  # a failing subtest (3.11+): the whole test does not pass
+                    if status in ("FAIL", "ERROR"):
+                        titles.setdefault(name, status)
+                    continue
+                if name not in statuses:
+                    order.append(name)
+                    statuses[name] = ""
+                if _UT_STATUS.match(status):
+                    statuses[name] = status
+                    waiting = None
+                else:
+                    waiting = name  # docstring line, or the test's own output after `...`: result comes later
+            continue
+        if waiting is not None:
+            tail = _UT_TAIL.match(stripped)
+            status = tail.group("status") if tail else (stripped if _UT_STATUS.match(stripped) else None)
+            if status:
+                statuses[waiting] = status
+                waiting = None
+    for name in order:
+        status = statuses[name]
+        if name in titles:
+            if titles[name] == "UNEXPECTED SUCCESS":
+                result.other.append(name)
+            elif titles[name] == "ERROR":
+                result.errors.append(name)
+            else:
+                result.failed[name] = {"kind": "assertion", "message": ""}
+        elif status == "ok":
+            result.add_pass(name)
+        elif status == "FAIL":
+            result.failed[name] = {"kind": "assertion", "message": ""}
+        elif status == "ERROR":
+            result.errors.append(name)
+        elif status.startswith("skipped"):
+            result.skipped.append(name)
+        elif status in ("expected failure", "unexpected success"):
+            result.other.append(name)
+        else:
+            result.ambiguous.append({"word": "unittest", "line": name, "candidates": [name]})
+    for name, kind in titles.items():  # a failure title for a test with no result line (e.g. a load error)
+        if name not in statuses:
+            if kind == "ERROR":
+                result.errors.append(name)
+            elif kind == "FAIL":
+                result.failed[name] = {"kind": "assertion", "message": ""}
+            else:
+                result.other.append(name)
+    result.skipped_count = len(set(result.skipped))
+    if order:
+        result.collected_names = sorted(set(order) | set(titles))
+    if ran is None or final is None:
+        missing = "`Ran N tests` 这一行" if ran is None else "`Ran` 后面的 `OK` 或 `FAILED (…)` 汇总行"
+        last = (len(lines), lines[-1][:200]) if lines else (0, "")
+        result.parse_errors.append({"line_no": last[0], "line": last[1], "reason": f"unittest 输出没有 {missing}（可能中途崩溃）"})
+        result.problems.append(f"unittest 输出没有 {missing}，核对不了收集数")
+        return
+    result.collected_count = ran[1]
+    result.collection_source = "unittest Ran N tests"
+    word, counts = final
+    result.final_counts = {"passed": len(set(result.passed)), "failed": counts.get("failures", 0),
+                           "error": counts.get("errors", 0), "skipped": counts.get("skipped", 0)}
+    result.skipped_count = counts.get("skipped", result.skipped_count)
+    if not order and ran[1] > 0:
+        result.names_missing = True  # dots only: unittest without -v
+        return
+    if len(set(order)) != ran[1]:
+        result.problems.append(f"unittest 结果行 {len(set(order))} 条，和 `Ran {ran[1]} tests` 不一致")
+    fail_titles = sum(1 for line in lines if line.startswith("FAIL: "))
+    error_titles = sum(1 for line in lines if line.startswith("ERROR: "))
+    if (fail_titles, error_titles) != (counts.get("failures", 0), counts.get("errors", 0)):
+        result.problems.append(f"unittest 汇总行的失败 {counts.get('failures', 0)}、错误 {counts.get('errors', 0)}，"
+                               f"和详情标题的 {fail_titles}、{error_titles} 不一致")
+    if word == "OK" and (result.failed or result.errors):
+        result.problems.append("unittest 汇总行写 OK，但有失败或错误")
+
+
 def parse_output(text: str) -> JudgeOutput:
     lines = [strip_ansi(line).rstrip("\r") for line in strip_ansi(text).splitlines()]
     result = JudgeOutput()
@@ -456,6 +593,8 @@ def parse_output(text: str) -> JudgeOutput:
         _parse_pytest(lines, result)
     else:
         _parse_protocol(lines, result)
+        if result.protocol == "unknown" and _is_unittest(lines):
+            _parse_unittest(lines, result)
     result.finish()
     if result.protocol == "unknown":
         first = next(((idx + 1, ln) for idx, ln in enumerate(lines) if ln.strip()), None)

@@ -294,7 +294,7 @@ def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict
     pending: List[Tuple[str, str]] = []
     passed = parsed["passed"]
     if parsed["protocol"] != "unknown" and not passed and not parsed.get("failed") and not parsed.get("errors") \
-            and not parsed.get("names_missing"):
+            and not parsed.get("names_missing") and not parsed.get("unmapped"):
         findings.append({"q": "Q3", "blacklist": True, "text": "裁判输出 0 个通过用例（等于没查）"})
     passed_count = (parsed.get("final_counts") or {}).get("passed", 0) if parsed.get("names_missing") else len(passed)
     if parsed["skipped_count"] > passed_count:
@@ -311,8 +311,16 @@ def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict
                              "text": "产品组件的裁判只跑了组件路径以外的测试（拿别处的测试冒充产品行为验收）"})
     if parsed.get("ambiguous"):
         lines = "；".join(entry["line"] for entry in parsed["ambiguous"][:3])
-        pending.append((f"pytest 摘要里有用例名拆不出唯一结果，既不算通过也不算失败：{lines}",
-                        "加 -v，或保留失败详情（不要 --tb=no）后重跑 verify"))
+        if parsed["protocol"] == "unittest":
+            pending.append((f"unittest 有用例认不出结果，既不算通过也不算失败：{lines}",
+                            "确认 judge.cmd 带 -v，测试自己的输出不要和结果行混在一行，然后重跑 verify"))
+        else:
+            pending.append((f"pytest 摘要里有用例名拆不出唯一结果，既不算通过也不算失败：{lines}",
+                            "加 -v，或保留失败详情（不要 --tb=no）后重跑 verify"))
+    for entry in parsed.get("unmapped") or []:
+        found = "一个都没找到" if not entry["matches"] else f"找到 {entry['matches']} 个"
+        pending.append((f"unittest 的模块 {entry['module']} 对不上已跟踪的 .py 文件（{found}），它的用例不算通过",
+                        "让 discover 的起点能唯一确定文件（例如加 -t . 让模块名带上目录），或改名避免重名后重跑 verify"))
     if parsed.get("conflicting"):
         findings.append({"q": "Q3", "blacklist": False,
                          "text": f"同一用例报了两种结果，不算通过：{', '.join(parsed['conflicting'][:5])}"})
@@ -614,7 +622,52 @@ def _missing_cases(root: Path, commit: str, names: List[str]) -> List[str]:
 
 
 RESULT_KEYS = ("protocol", "passed", "failed", "errors", "skipped", "skipped_count", "other", "conflicting",
-               "collected", "final_counts", "problems", "parse_errors", "names_missing", "not_in_code", "ambiguous")
+               "collected", "final_counts", "problems", "parse_errors", "names_missing", "not_in_code", "ambiguous",
+               "unmapped")
+
+_PY_FILES: Dict[tuple, List[str]] = {}
+
+
+def _tracked_py(root: Path, commit: str) -> List[str]:
+    key = (str(root), commit)
+    if key not in _PY_FILES:
+        listing = gitio.git(root, "ls-tree", "-r", "-z", "--name-only", commit, optional=True) or b""
+        _PY_FILES[key] = [os.fsdecode(raw) for raw in listing.split(b"\0") if raw.endswith(b".py")]
+    return _PY_FILES[key]
+
+
+def map_unittest_names(root: Path, commit: str, result: dict) -> None:
+    """`module.Class.method` -> `path.py::Class::method` by the tracked file whose path ends with the module path
+    (SPEC §7.5). A module matching no file or several is listed in `unmapped`; its tests never count as passed."""
+    files = _tracked_py(root, commit)
+    mapping: Dict[str, Optional[str]] = {}
+    unmapped: Dict[str, int] = {}
+    names = set(result["passed"]) | set(result["failed"]) | set(result["errors"]) | set(result["skipped"]) \
+        | set(result["other"]) | set(result["conflicting"]) | set((result.get("collected") or {}).get("names") or [])
+    for name in sorted(names):
+        module, _, rest = name.rpartition(".")
+        module, _, cls = module.rpartition(".")
+        if not module:
+            mapping[name] = None
+            unmapped[name] = 0
+            continue
+        tail = module.replace(".", "/") + ".py"
+        hits = [f for f in files if f == tail or f.endswith("/" + tail)]
+        if len(hits) == 1:
+            mapping[name] = f"{hits[0]}::{cls}::{rest}"
+        else:
+            mapping[name] = None
+            unmapped[module] = len(hits)
+
+    def mapped(names):
+        return [mapping[n] for n in names if mapping.get(n)]
+    result["passed"] = mapped(result["passed"])
+    result["failed"] = {mapping.get(n) or n: v for n, v in result["failed"].items()}
+    for key in ("errors", "skipped", "other", "conflicting"):
+        result[key] = sorted(mapping.get(n) or n for n in result[key])
+    if (result.get("collected") or {}).get("names") is not None:
+        result["collected"]["names"] = sorted(mapping.get(n) or n for n in result["collected"]["names"])
+    result["unmapped"] = [{"module": module, "matches": count} for module, count in sorted(unmapped.items())]
 
 
 def structured_result(root: Path, commit: str, text: str, digest: Optional[str] = None) -> dict:
@@ -623,6 +676,8 @@ def structured_result(root: Path, commit: str, text: str, digest: Optional[str] 
     The same function produces the stored result and re-derives it from the log at status time (P1-1).
     """
     result = parsed_text(text, digest)
+    if result["protocol"] == "unittest":
+        map_unittest_names(root, commit, result)
     missing = _missing_cases(root, commit, result["passed"])
     result["not_in_code"] = missing
     if missing:
@@ -639,6 +694,7 @@ def clear_log_cache() -> None:
     _LOG_CACHE.clear()
     _PARSE_CACHE.clear()
     _SCOPED_CACHE.clear()
+    _PY_FILES.clear()
 
 
 def _log_read(entry: Optional[dict]) -> Optional[Tuple[bytes, str]]:
@@ -761,7 +817,8 @@ def evidence_problems(result: dict, exit_code: int) -> List[str]:
         problems.append(f"名单全通过但退出码是 {exit_code}")
     if failures and exit_code == 0:
         problems.append("名单里有失败或错误，但退出码是 0")
-    if not result["passed"] and exit_code == 0 and result["protocol"] != "unknown" and not result.get("names_missing"):
+    if not result["passed"] and exit_code == 0 and result["protocol"] != "unknown" and not result.get("names_missing") \
+            and not result.get("unmapped"):
         problems.append("名单为空但退出码是 0")
     return problems
 
@@ -893,12 +950,12 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
                 receipt["outcome"] = "failed"
                 findings.append({"q": "Q3", "blacklist": False, "text": f"裁判退出码 {run['exit_code']}"})
                 _add_pending(receipt, "识别不了通过名单协议",
-                             f"{hint}先排查裁判失败原因，再让 judge.cmd 输出 `PASS <用例>` 加 `COLLECTED <N>` 或 pytest -rA / -v")
+                             f"{hint}先排查裁判失败原因，再让 judge.cmd 输出 `PASS <路径::用例>` 加 `COLLECTED <N>`，或用 pytest -rA / -v，或 python3 -m unittest ... -v")
             else:
                 receipt["judge_status"] = "parse-failed"
                 receipt["outcome"] = "pending"
                 _add_pending(receipt, "识别不了通过名单协议",
-                             f"{hint}让 judge.cmd 输出 `PASS <用例>` 行加 `COLLECTED <N>`，或用 pytest -rA / -v")
+                             f"{hint}让 judge.cmd 输出 `PASS <路径::用例>` 行加 `COLLECTED <N>`，或用 pytest -rA / -v，或 python3 -m unittest ... -v")
         elif result.get("parse_errors"):
             receipt["judge_status"] = "parse-failed"
             receipt["outcome"] = "pending"
@@ -919,12 +976,15 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             receipt["outcome"] = "ran" if run["exit_code"] == 0 else "failed"
             if run["exit_code"] != 0:
                 findings.append({"q": "Q3", "blacklist": False, "text": f"裁判退出码 {run['exit_code']}"})
-            if result.get("names_missing"):
+            if result.get("names_missing") and result["protocol"] == "unittest":
+                _add_pending(receipt, "unittest 输出里只有点号，没有用例名，需要 -v",
+                             "给 unittest 加 -v（例如 python3 -m unittest discover -s tests -v）后重跑 verify")
+            elif result.get("names_missing"):
                 _add_pending(receipt, "pytest 输出里没有通过用例的名字，需要 -rA 或 -v",
                              "给 pytest 加 -rA（或 -v）后重跑 verify")
             elif result["collected"]["count"] is None and result["collected"]["names"] is None:
                 _add_pending(receipt, "取不到收集清单，核对不了通过名单",
-                             "PASS 协议加一行 `COLLECTED <N>`；pytest 保留最后的计数行")
+                             "PASS 协议加一行 `COLLECTED <N>`；pytest 保留最后的计数行；unittest 保留 `Ran N tests` 和汇总行")
             problems = evidence_problems(result, run["exit_code"])
             receipt["evidence"] = {"ok": not problems, "problems": problems}
             for text in problems:
