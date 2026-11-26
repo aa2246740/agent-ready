@@ -211,7 +211,7 @@ SKIP_DOC = """# 对齐单：导出升级　（任务号 T5，难度 standard，�
 
 ### 4. 停手条件
 
-1. 收据出现 pending：查到收据完全有效为止，不得以手动跑脚本代替。
+1. 导出结果对不上：查到原因为止，要完全一致，不许拿手工命令顶替。
 2. 旧文件读不出：停手，绝不改旧文件。
 
 ### 5. 预算
@@ -240,7 +240,7 @@ class A3SkipPartsTest(unittest.TestCase):
         self.assertIn("1. 我理解的需求：想要一个开关，永远记住上次的导出格式。", skipped)
         self.assertIn("   导出要完全兼容旧文件。", skipped)
         self.assertNotIn("2. 我的判断：能做，三种格式都能做完。", skipped)
-        self.assertIn("1. 收据出现 pending：查到收据完全有效为止，不得以手动跑脚本代替。", skipped)
+        self.assertIn("1. 导出结果对不上：查到原因为止，要完全一致，不许拿手工命令顶替。", skipped)
         self.assertNotIn("### 5. 预算", skipped)
         self.assertIn("  - 一定不碰远端。", skipped)
         self.assertNotIn("- 预算：一定在 1 小时内。", skipped)
