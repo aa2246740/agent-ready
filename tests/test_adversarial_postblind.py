@@ -63,12 +63,14 @@ class PostBlindItem1DocsTest(unittest.TestCase):
         # SPEC.md must match 1ca507a byte-for-byte EXCEPT the one approved §5.2 contact-priority sentence.
         spec_text = SPEC.read_text(encoding="utf-8")
         self.assertIn(self.CONTACT_PRIORITY, spec_text)
-        res = subprocess.run(["git", "-C", str(ROOT), "show", "1ca507a:docs/v2/SPEC.md"],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        if res.returncode == 0:
-            base_spec = res.stdout.decode("utf-8")
-            self.assertEqual(spec_text.replace("\n" + self.CONTACT_PRIORITY + "\n\n", "\n", 1), base_spec,
-                             "docs/v2/SPEC.md must only add the approved §5.2 priority sentence")
+        # The post-blind fix (da71500) changed SPEC.md only by that sentence. Later rounds (pilot fixes v0.8.2+)
+        # edit SPEC.md on purpose, so the comparison is between the two historical commits, not the working file.
+        shows = [subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:docs/v2/SPEC.md"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False) for rev in ("1ca507a", "da71500")]
+        if all(res.returncode == 0 for res in shows):
+            base_spec, fixed_spec = (res.stdout.decode("utf-8") for res in shows)
+            self.assertEqual(fixed_spec.replace("\n" + self.CONTACT_PRIORITY + "\n\n", "\n", 1), base_spec,
+                             "the post-blind fix must only add the approved §5.2 priority sentence to SPEC.md")
 
     def test_adv_pb_6_accept_r1_align_and_spec_clarifications(self):
         align = ALIGN_SKILL.read_text(encoding="utf-8")
