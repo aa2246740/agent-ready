@@ -58,6 +58,11 @@ def cmd_validate(args) -> int:
         profile = load_profile(root)
         events = ledger.read_events(ledger.ledger_path(root, create=False))
         problems.extend(f"ledger: {item}" for item in ledger.validate_ledger(events, profile, root))
+        for cid in profile.components:
+            for tier in profile.tier_names(cid):
+                for item in verify_mod.judge_inputs(profile.judge(cid, tier)):
+                    if gitio.head(root) and gitio.object_id(root, "HEAD", item) is None:
+                        problems.append(f"profile: components[{cid}] 裁判层 {tier} 的 judge.inputs 路径在 HEAD 里不存在：{item}")
         tracked = gitio.tracked_files(root)
         for cid, component in profile.components.items():
             for item in component["paths"]:

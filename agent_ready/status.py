@@ -41,6 +41,19 @@ _CONTRACT = re.compile(r"contract", re.I)
 _TIER_CASE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*):(?!:)(.+)$")
 
 
+def same_candidate(receipt: dict, other: dict) -> bool:
+    """Two receipts of one component prove the same candidate: same commit, and the same snapshot when both bind
+    one of the same kind (receipts bound to `judge.inputs` have no comparable snapshot; each is checked on its own)."""
+    if receipt.get("commit") != other.get("commit"):
+        return False
+    scopes = (receipt.get("snapshot_scope"), other.get("snapshot_scope"))
+    if scopes == ("components", "components"):
+        return receipt.get("scoped_snapshot") == other.get("scoped_snapshot")
+    if scopes == (None, None):
+        return receipt.get("snapshot") == other.get("snapshot")
+    return True
+
+
 def split_tier_case(name: str, tiers: List[str]):
     """(tier, case) of a machine-judged case name: `<tier>:<case>` when `<tier>` is a registered non-default tier
     followed by a single colon, else (default, the whole name) (SPEC §2.3, F4)."""
@@ -575,8 +588,7 @@ class Evaluation:
                     findings.append(dict(finding, receipt=receipt["id"]))
             for item in receipt.get("pending") or []:
                 self.add_pending(cid, "Q3", item, pending, receipt["id"])
-            if receipt.get("commit") != default_receipt.get("commit") or \
-                    receipt.get("snapshot") != default_receipt.get("snapshot"):
+            if not same_candidate(receipt, default_receipt):
                 answer = (set(), f"{tier} 层的收据和默认层的收据不是同一个提交、同一个快照，不能拼在一起")
             elif any(f.get("blacklist") for f in receipt.get("findings") or []):
                 answer = (set(), f"{tier} 层的收据命中掩盖式做法黑名单")

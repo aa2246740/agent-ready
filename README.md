@@ -19,7 +19,7 @@
 | --- | --- |
 | `init` | 扫描仓库，起草 `.agent-ready/profile.json`，看不准的写 `TODO`。不覆盖已有文件。主人确认、去掉全部 TODO 后才生效。 |
 | `validate` | 校验 profile 和结果账，报出没有归属任何组件的源码文件占比（按扩展名白名单只数源码）。 |
-| `verify` | 在仓库外用 `git clone --shared --no-checkout` 建一份不在源仓库登记、git 配置独立的副本，检出候选提交，跑 `setup_cmd` 和 `judge.cmd`，按 `timeout_s` 截断，解析通过名单，签发收据，再删掉副本。`judge.safe_in_copy` 不是 `true` 时拒绝运行，记“待证（未确认副本安全）”。清理后核对副本目录已删除、源仓库的 `git worktree list` 和 `.git/config` 没变；不一致就以退出码 3 结束，并写进收据。 |
+| `verify` | 在仓库外用 `git clone --shared --no-checkout` 建一份不在源仓库登记、git 配置独立的副本，检出候选提交，跑 `setup_cmd` 和 `judge.cmd`，按 `timeout_s` 截断，解析通过名单，签发收据，再删掉副本。`judge.safe_in_copy` 不是 `true` 时拒绝运行，记“待证（未确认副本安全）”。清理后只核对 verify 自己建的东西：副本目录已删除、源仓库没有留下指向副本目录的 worktree 登记、`.git/config` 没写进副本路径；不符就以退出码 3 结束，记 Q6 并写进收据。verify 期间别人在源仓库做的事（HEAD 或分支前移、增删无关的 worktree、和副本无关的 config 改动）记进收据的 `cleanup.environment_changes`，不算 Q6。`--tier <层名>` 配合一个 `--component`，只跑 `judge.tiers` 里登记的那一层（默认层叫 `default`），层名写错直接报错并列出已登记的层。 |
 | `verify --inject <缺陷事件号>` | 注入测试（手动流程）：按缺陷的 `fix` 造出“修复前的产品 + 现行测试”，只跑这条缺陷的回归用例，判断拦没拦住。取样按组件取最近 2 个机器可判的缺陷，不挑。工具只在补丁冲突时判不适用；其他情况由人判，手工标不适用要加 `--not-applicable <原因> --evidence <证据文件或 文件#小节> --by <谁>`。 |
 | `entropy` | 熵账：必读体积、未跟踪条目、worktree 和分支（已合并、未合并）、临时目录的数量和年龄，超出预算的单列。记录里存预算的哈希和采集口径版本，预算或口径一变就要重跑。 |
 | `record <事件>` | 结果账，只追加，读、校验、写在同一把锁里：`align`、`start`、`status`、`contact`、`defect`、`deliver`、`audit`、`correction`。`record show <任务号>` 按任务折叠（含更正历史），`record summary` 按“难度 × 风险”出摘要，`record gaps` 列出对齐单已批准、账上缺 `align` 或 `start` 的任务（只读；已 `withdrawn`/`declined` 的不算缺口，并对缺口回读批准出处）。 |
@@ -30,6 +30,13 @@
 工具自己的每一次 git 调用都带 `-c core.hooksPath=/dev/null -c core.fsmonitor=false`，环境只留 PATH、HOME、USER、LOGNAME、LANG、LC_ALL、LC_CTYPE、TMPDIR、TZ，宿主的 `GIT_*` 变量一律不继承。
 
 裁判的固定基线：`PATH=/usr/bin:/bin:/usr/sbin:/sbin`，`HOME` 和 `TMPDIR` 指向副本旁边的隔离目录，`LANG=C.UTF-8`（系统没有就用 `en_US.UTF-8`）。宿主的环境变量只有写进 `judge.env` 才透传；`judge.env` 里写了 `PATH`，就把宿主的 `PATH` 放在基线前面。收据记下实际传给裁判进程的全部变量名（`passed_names`，含 `PWD`、`AGENT_READY_CASE` 和开关变量），值只记哈希。`switch:` 型的修复开关不能设置基线变量（PATH、HOME、TMPDIR、LANG、PWD）和 `LC_*`、`LD_*`、`DYLD_*`、`GIT_*`。副本里裁判留下的只读目录，清理时会先恢复写权限再删。
+
+### 裁判层、延后码和输入路径（规格 v0.8.2、v0.8.3）
+
+- `judge.tiers`：另外的裁判层 `{<层名>: {cmd, timeout_s, setup_cmd, env, gaps, safe_in_copy, defer_exit, inputs}}`；`judge` 本身是默认层。每层各出各的收据，只认本层最新那张。交付说明和验收表里写 `机器：`<层>:<用例>`` 就到这一层的收据里找（冒号前不是登记的层名，整串按默认层的用例名找）；用到的各层收据必须是同一个提交，不能拼。注入和 Q4 只用默认层。
+- `judge.defer_exit`：例如 `[75]`。退出码在列表里、没超时、输出里没有任何失败迹象（解析出的失败、错误、冲突，或任何像 `FAIL`/`ERROR`/`FAILED`/`SUBFAILED` 的行、失败数大于 0 的计数行）时，收据记 `judge_status: deferred`、待证“延后，待重跑”，不记失败、不产生 Q3 发现。有失败迹象时照失败处理。
+- `judge.inputs`：裁判的输入路径。登记后，收据按这些路径的内容（对象号、索引和工作区改动，加 profile）判断是否仍有效，可以跨过只改别处的提交；改了、删了其中任何文件，或路径不存在了，收据作废。verify 时路径不存在直接报错。不登记就照旧按整个提交判。
+- 未提交改动：只有被测组件、产品组件或本层 `inputs` 路径上的已跟踪改动才让收据待证；其余列进收据的 `unrelated_dirty`。新收据绑定的快照也只含这些路径（`snapshot_scope: components`），别处再改不让收据失效；旧收据照旧按整个仓库的快照核对。
 
 ### 裁判的通过名单
 
@@ -48,7 +55,7 @@
 
 pytest 只读最后一段 short test summary（测试自己打印的假摘要不算）；名单里有失败或错误而退出码是 0，证据作废。纯 `-q` 只给通过数、没有通过用例名，记待证（要加 `-rA` 或 `-v`），不当成 0 个通过。
 
-收据每次使用时都会从原始日志重新解析，和存下的结果逐项比对；工作区有未提交的已跟踪改动时 verify 记待证（副本跑的是 HEAD）。注入收据的现行和修复前运行日志、差异证据、清理结果也每次回读，结论按日志重新判定；工具判定的不适用同样回读，任何一项失效，样本回到待注入。定向运行的结果、退出码、收集或超时自相矛盾时，签发时就记待证；pytest 的退出码只认 0（通过）和 1（有失败），2 到 5（中断、内部错误、用法错误、没收集到用例）都记待证。“不适用”只有两种来源：**工具**只在补丁冲突时判：撤回修复的 `git apply` 用隔离配置运行（`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、`--whitespace=nowarn`），只有 git 报补丁对不上（`patch failed` / `patch does not apply`）才算，其他 git 失败记待证；回读时从工具自己写的补丁日志重新判；**手工**判其他一切，要带 `--by`、原因和 `--evidence`。修复前的产品在 setup_cmd、收集、fixture 或用例运行时出错，不论日志里写的是什么（包括 `ImportError: cannot import name`），工具都记待证，不自动认定接口变化，提示里写明阶段、pytest 摘要写明的错误类型（取不到写“未取到”）和下一步：确认是接口签名变了，就用 `verify --inject <缺陷事件号> --not-applicable <原因> --evidence <文件> --by <谁>` 手工标注，否则换一条缺陷样本（规格 §9：v2.0 的注入是手动流程）。手工标注的不适用要带 `--by`、原因和 `--evidence`，`文件#小节` 只绑定那一小节；证据不见了或变了，顺延失效。
+收据每次使用时都会从原始日志重新解析，和存下的结果逐项比对；被测组件、产品组件或 `judge.inputs` 路径上有未提交的已跟踪改动时 verify 记待证（副本跑的是 HEAD），其余路径只列出、不影响结论。注入收据的现行和修复前运行日志、差异证据、清理结果也每次回读，结论按日志重新判定；工具判定的不适用同样回读，任何一项失效，样本回到待注入。定向运行的结果、退出码、收集或超时自相矛盾时，签发时就记待证；pytest 的退出码只认 0（通过）和 1（有失败），2 到 5（中断、内部错误、用法错误、没收集到用例）都记待证。“不适用”只有两种来源：**工具**只在补丁冲突时判：撤回修复的 `git apply` 用隔离配置运行（`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、`--whitespace=nowarn`），只有 git 报补丁对不上（`patch failed` / `patch does not apply`）才算，其他 git 失败记待证；回读时从工具自己写的补丁日志重新判；**手工**判其他一切，要带 `--by`、原因和 `--evidence`。修复前的产品在 setup_cmd、收集、fixture 或用例运行时出错，不论日志里写的是什么（包括 `ImportError: cannot import name`），工具都记待证，不自动认定接口变化，提示里写明阶段、pytest 摘要写明的错误类型（取不到写“未取到”）和下一步：确认是接口签名变了，就用 `verify --inject <缺陷事件号> --not-applicable <原因> --evidence <文件> --by <谁>` 手工标注，否则换一条缺陷样本（规格 §9：v2.0 的注入是手动流程）。手工标注的不适用要带 `--by`、原因和 `--evidence`，`文件#小节` 只绑定那一小节；证据不见了或变了，顺延失效。
 
 工具写的每个文件（收据、日志、账本、熵账、试点数据、`init` 的 profile）都通过不跟随符号链接的父目录描述符写入，并在打开后核对真实位置不在仓库的任何工作区或共享 git 目录里（profile 必须就在仓库的 `.agent-ready/` 里）。
 

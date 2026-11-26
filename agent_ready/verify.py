@@ -4,8 +4,11 @@ Copies are `git clone --shared --no-checkout` clones outside every worktree of
 the repository, with their own Git config and no registration in the source
 (§2.5.1, v0.8.1). The run gets a fixed baseline environment; host variables
 pass only when declared in `judge.env`. After cleanup the copy directory must
-be gone and the source's worktree registry and config must be unchanged,
-otherwise the command fails and the receipt says so.
+be gone and nothing of the copy may stay registered in the source (worktree
+entries or config naming the copy's directory), otherwise the command fails
+and the receipt says so; other changes to the source during the run (HEAD
+moves, unrelated worktrees, config edits) are recorded as environment changes,
+not as a cleanup failure (SPEC §2.5.1, F2).
 
 Also the manual injection flow `verify --inject <defect-event-id>`: build
 "pre-fix product + current tests" from the defect's `fix`, run only that
@@ -78,8 +81,9 @@ def judge_configured(judge: Optional[dict]) -> bool:
 
 def judge_key(judge: dict) -> str:
     material = {k: judge.get(k) for k in ("cmd", "timeout_s", "setup_cmd", "env")}
-    if judge.get("defer_exit"):
-        material["defer_exit"] = judge["defer_exit"]  # only when set: receipts of older profiles keep their key
+    for key in ("defer_exit", "inputs"):
+        if judge.get(key):
+            material[key] = judge[key]  # only when set: receipts of older profiles keep their key
     return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -131,6 +135,42 @@ def code_snapshot(root: Path, profile: Profile) -> str:
 
 
 SNAPSHOT_SCOPE = "components"
+INPUTS_SCOPE = "inputs"
+
+
+def judge_inputs(judge: Optional[dict]) -> List[str]:
+    """`judge.inputs`, normalized (SPEC §2.5.11, F5); [] when the tier registers none."""
+    items = judge.get("inputs") if isinstance(judge, dict) else None
+    return [normalize_relative(item) for item in items if isinstance(item, str)] if isinstance(items, list) else []
+
+
+def _under_any(path: str, prefixes: List[str]) -> bool:
+    path = normalize_relative(path)
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+
+def inputs_digest(root: Path, profile: Profile, cid: str, tier: str, inputs: List[str],
+                  rev: str = "HEAD") -> Tuple[Optional[str], List[str]]:
+    """(fingerprint, missing paths) of a tier's inputs in `rev` (SPEC §2.5.11): each path's object id, the index
+    entries and tracked edits on those paths, and the profile; bound to the component and tier. A missing path
+    gives no fingerprint: it never counts as unchanged."""
+    digest = hashlib.sha256()
+    missing = []
+    for part in (b"agent-ready-inputs-v1", cid.encode("utf-8"), tier.encode("utf-8")):
+        digest.update(len(part).to_bytes(8, "big") + part)
+    for path in sorted(set(inputs)):
+        oid = gitio.object_id(root, rev, path)
+        if oid is None:
+            missing.append(path)
+            continue
+        for part in (path.encode("utf-8", "surrogateescape"), oid.encode("ascii")):
+            digest.update(len(part).to_bytes(8, "big") + part)
+    if missing:
+        return None, missing
+    rest = gitio.fingerprint(root, [(gitio.evidence_name(root, profile.path, "profile"), profile.path)],
+                             keep=lambda path: _under_any(path, inputs), with_head=False)
+    digest.update(rest.encode("ascii"))
+    return digest.hexdigest(), []
 
 
 def related_path(profile: Profile, cid: str, path: str) -> bool:
@@ -153,13 +193,15 @@ def scoped_snapshot(root: Path, profile: Profile, cid: str) -> str:
     return _SCOPED_CACHE[key]
 
 
-def split_changes(root: Path, profile: Profile, cid: str) -> Tuple[List[str], List[str]]:
-    """(related, unrelated) uncommitted tracked paths for a verify of `cid` (SPEC §2.5.8); the profile is left out."""
+def split_changes(root: Path, profile: Profile, cid: str, inputs: Optional[List[str]] = None) -> Tuple[List[str], List[str]]:
+    """(related, unrelated) uncommitted tracked paths for a verify of `cid` (SPEC §2.5.8, §2.5.11): related when
+    inside `cid`, a product component or the tier's inputs; the profile is left out."""
     related, unrelated = [], []
     for path in gitio.changed_tracked_paths(root):
         if normalize_relative(path) == PROFILE_RELATIVE:
             continue
-        (related if related_path(profile, cid, path) else unrelated).append(path)
+        hit = related_path(profile, cid, path) or _under_any(path, inputs or [])
+        (related if hit else unrelated).append(path)
     return related, unrelated
 
 
@@ -735,6 +777,13 @@ def _env_mismatch_message(cid: str, old_env: dict, now_env: dict) -> str:
     if now_missing:
         parts.append("当前未设置：" + ", ".join(now_missing))
     detail = f"（{'；'.join(parts)}）" if parts else ""
+    declared = set((old_env or {}).get("declared") or []) | set((now_env or {}).get("declared") or [])
+    differing = set(changed) | set(now_missing)
+    if differing and differing <= declared:
+        # Only variables the judge needs (judge.env) differ: the receipt is fine, the status shell is not.
+        return (f"只差裁判需要的环境变量{detail}：请用和 verify 相同的环境变量运行 status"
+                f"（例如先设置 {', '.join(sorted(differing))}），不必重跑 verify；"
+                f"要换环境就在当前环境下重跑 agent-ready verify --component {cid}")
     return (f"声明的环境变了{detail}；请用与运行 verify 时相同的环境变量再运行 status，"
             f"或在当前环境下重跑 agent-ready verify --component {cid}")
 
@@ -754,11 +803,24 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
     if not commit:
         raise AgentReadyError("仓库还没有提交，无法建副本")
     copy_base(root, work_root)
+    inputs = judge_inputs(judge)
+    fingerprint = None
+    if inputs:
+        fingerprint, absent = inputs_digest(root, profile, cid, tier, inputs, commit)
+        if absent:
+            raise AgentReadyError(f"judge.inputs 里的路径在候选提交里不存在：{', '.join(absent)}"
+                                  f"（组件 {cid}，裁判层 {tier}；什么都没跑）")
     started = time.monotonic()
     receipt = _base_receipt(root, profile, cid, "verify", commit, tier)
     receipt["tier"] = tier
-    receipt["snapshot_scope"] = SNAPSHOT_SCOPE
-    receipt["scoped_snapshot"] = scoped_snapshot(root, profile, cid)
+    if inputs:
+        receipt["snapshot_scope"] = INPUTS_SCOPE
+        receipt["inputs"] = inputs
+        receipt["inputs_digest"] = fingerprint
+        receipt["judge"]["inputs"] = list(judge["inputs"])
+    else:
+        receipt["snapshot_scope"] = SNAPSHOT_SCOPE
+        receipt["scoped_snapshot"] = scoped_snapshot(root, profile, cid)
     if judge.get("defer_exit"):
         receipt["judge"]["defer_exit"] = list(judge["defer_exit"])
     blocked = _preflight(profile, cid, tier)
@@ -871,7 +933,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             findings.extend(more)
             for reason, how in pending:
                 _add_pending(receipt, reason, how)
-    dirty, unrelated = split_changes(root, profile, cid)
+    dirty, unrelated = split_changes(root, profile, cid, inputs)
     if dirty:
         receipt["dirty"] = True
         _add_pending(receipt, f"候选含被测组件或产品组件的未提交改动（{', '.join(dirty[:3])}），先提交再 verify",
@@ -933,13 +995,26 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
             problems.append("原始运行日志不见了")
         elif _log_bytes(run) is None:  # the same cached read raw_log_problems parses (P3-1)
             problems.append("原始运行日志的哈希对不上")
-    if receipt["commit"] != (head or gitio.head(root)):
-        problems.append("提交变了")
-    if receipt.get("snapshot_scope") == SNAPSHOT_SCOPE:
-        if receipt.get("scoped_snapshot") != scoped_snapshot(root, profile, cid):
-            problems.append("快照变了（HEAD，或被测组件、产品组件路径上的索引和改动，或 profile）")
-    elif receipt["snapshot"] != (snapshot or code_snapshot(root, profile)):
-        problems.append("快照变了（HEAD、索引、已跟踪文件的改动或 profile）")
+    scope = receipt.get("snapshot_scope")
+    if scope == INPUTS_SCOPE:
+        # Valid across commits while the registered inputs are byte-for-byte the same (SPEC §2.5.11).
+        registered = judge_inputs(judge)
+        if not registered or receipt.get("inputs") != registered:
+            problems.append("收据记的裁判输入和 profile 里本层登记的 judge.inputs 不一致")
+        else:
+            now, absent = inputs_digest(root, profile, cid, tier, registered)
+            if absent:
+                problems.append(f"judge.inputs 里的路径在当前提交里不存在：{', '.join(absent)}（不当成没变）")
+            elif now != receipt.get("inputs_digest"):
+                problems.append("裁判输入（judge.inputs）的内容变了（或 profile 变了）")
+    else:
+        if receipt["commit"] != (head or gitio.head(root)):
+            problems.append("提交变了")
+        if scope == SNAPSHOT_SCOPE:
+            if receipt.get("scoped_snapshot") != scoped_snapshot(root, profile, cid):
+                problems.append("快照变了（HEAD，或被测组件、产品组件路径上的索引和改动，或 profile）")
+        elif receipt["snapshot"] != (snapshot or code_snapshot(root, profile)):
+            problems.append("快照变了（HEAD、索引、已跟踪文件的改动或 profile）")
     if receipt["judge_key"] != judge_key(judge):
         problems.append("裁判配置变了")
     if receipt["safe_in_copy"] is not True or judge.get("safe_in_copy") is not True:
@@ -1679,7 +1754,8 @@ def run_problems(ran: dict) -> List[str]:
 def _current_passes(root, profile, cid, case, head, snapshot, receipts, work_root, receipt_id, identity=None):
     """Does the case pass on the current version? (None = cannot tell, details)."""
     current, problems = current_receipt(root, profile, cid, receipts, snapshot, head)
-    clean = current is not None and not any(f.get("blacklist") for f in current.get("findings") or [])
+    clean = current is not None and not any(f.get("blacklist") for f in current.get("findings") or []) \
+        and current.get("commit") == head  # injection reuses only a receipt of this very commit (§2.5.11)
     if clean and not problems and current.get("outcome") == "ran" and (current.get("evidence") or {}).get("ok"):
         return case in current["result"]["passed"], {"receipt": current["id"]}
     ran = _targeted_run(root, profile, cid, head, case, work_root, receipt_id + "-current", identity=identity)

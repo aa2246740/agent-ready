@@ -287,6 +287,11 @@ def registry(root: Path) -> Dict[str, str]:
             "config_sha256": digest.hexdigest()}
 
 
+def object_id(root: Path, rev: str, path: str) -> Optional[str]:
+    """Object id of `path` (file or directory) in commit `rev`; None when it does not exist there (F5)."""
+    return text(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}:{path}", optional=True) or None
+
+
 def config_mentions(root: Path, needle: str) -> bool:
     """True when the shared config (or config.worktree) contains `needle`, e.g. a copy's directory (F2)."""
     common = common_dir(root)
@@ -319,7 +324,8 @@ def evidence_name(root: Path, path: Path, outside_name: str) -> str:
 
 
 def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = (),
-                values: Iterable[Tuple[str, bytes]] = (), keep: Optional[Callable[[str], bool]] = None) -> str:
+                values: Iterable[Tuple[str, bytes]] = (), keep: Optional[Callable[[str], bool]] = None,
+                with_head: bool = True) -> str:
     """SHA-256 over HEAD, the index, tracked working-tree edits and named evidence files.
 
     Unmodified tracked files are represented by their index blob IDs (from
@@ -329,7 +335,8 @@ def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = (),
     """
     digest = hashlib.sha256()
     _frame(digest, b"version", b"agent-ready-snapshot-v2" if keep is None else b"agent-ready-snapshot-v2-scoped")
-    _frame(digest, b"head", (head(root) or "").encode("ascii"))
+    if with_head:
+        _frame(digest, b"head", (head(root) or "").encode("ascii"))
     index = git(root, "ls-files", "-s", "-z")
     if keep is not None:
         # `<mode> <object> <stage>\t<path>`: only entries on the kept paths (SPEC §2.5.9, F1).

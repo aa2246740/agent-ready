@@ -1,5 +1,5 @@
-"""projectRicoh pilot fixes (SPEC v0.8.2): F1 uncommitted paths by owner, F2 cleanup checks only the copy,
-F3 judge defer exit codes, F4 judge tiers, and two hints.
+"""projectRicoh pilot fixes (SPEC v0.8.2, v0.8.3): F1 uncommitted paths by owner, F2 cleanup checks only the copy,
+F3 judge defer exit codes, F4 judge tiers, F5 judge.inputs, and three hints.
 
 Every fix has its counterexamples: a defer code never hides a failure, a change inside the component under
 test stays pending, tier receipts of different commits are never combined, and old profiles behave as before.
@@ -478,6 +478,150 @@ class HintsTest(Base):
         self.assertIn("没有用 `文件#小节` 引用现行约束", notes)
         self.assertIn("profile.knowledge 登记的文件 docs/CONSTRAINTS.md", notes)
         self.assertIn("小节标题一字不差", notes)
+
+
+# ---------------------------------------------------------------- F5: judge.inputs
+
+class InputsTest(Base):
+    INPUTS = ["app/calc.py", "app/tests/"]
+
+    def setUp(self):
+        super().setUp()
+        self.write("app/tests/notes.txt", "fixture\n")
+        self.write("app/tests/run_full.py", FULL_CHECKS)
+        self.commit("inputs fixtures")
+
+    def profile(self, inputs=None, **extra):
+        return profile_with(inputs=list(inputs or self.INPUTS), **extra)
+
+    def test_without_inputs_any_commit_voids_as_before(self):
+        self.write_profile(commit=True)
+        self.verify(expect=0)
+        self.write("AGENTS.md", "# 规矩\n\n## 底线\n\n- 只改了看板\n")
+        self.commit("state: board only")
+        self.assertIn("提交变了", " ".join(self.q3()["notes"]))
+
+    def test_unrelated_commit_keeps_receipt(self):
+        self.write_profile(self.profile(), commit=True)
+        receipt = self.receipts(expect=0)[1][0]
+        self.assertEqual(receipt["snapshot_scope"], "inputs")
+        self.assertEqual(receipt["inputs"], ["app/calc.py", "app/tests"])
+        self.write("AGENTS.md", "# 规矩\n\n## 底线\n\n- 只改了看板\n")
+        self.commit("state: board only")
+        self.write("data/sample.txt", "z\n")
+        self.commit("state: data only")
+        self.assertEqual(self.q3()["level"], "在用", self.q3())
+
+    def test_changed_input_file_voids(self):
+        self.write_profile(self.profile(), commit=True)
+        self.verify(expect=0)
+        self.write("app/calc.py", "def add(a, b):\n    return b + a\n")
+        self.commit("touch an input")
+        notes = " ".join(self.q3()["notes"])
+        self.assertIn("裁判输入（judge.inputs）的内容变了", notes)
+
+    def test_one_byte_in_an_input_directory_voids(self):
+        self.write_profile(self.profile(), commit=True)
+        self.verify(expect=0)
+        self.write("app/tests/notes.txt", "fixture!\n")
+        self.commit("one byte")
+        self.assertIn("内容变了", " ".join(self.q3()["notes"]))
+
+    def test_deleted_file_inside_input_voids(self):
+        self.write_profile(self.profile(), commit=True)
+        self.verify(expect=0)
+        self.git("rm", "-q", "app/tests/notes.txt")
+        self.commit("delete inside an input")
+        self.assertIn("内容变了", " ".join(self.q3()["notes"]))
+
+    def test_uncommitted_edit_on_input_voids(self):
+        self.write_profile(self.profile(), commit=True)
+        self.verify(expect=0)
+        self.write("app/tests/notes.txt", "edited\n")
+        self.assertIn("内容变了", " ".join(self.q3()["notes"]))
+
+    def test_input_missing_at_verify_is_an_error(self):
+        self.write_profile(self.profile(["app/calc.py", "app/nope.py"]), commit=True)
+        code, _, err = self.verify()
+        self.assertEqual(code, 2)
+        self.assertIn("judge.inputs 里的路径在候选提交里不存在：app/nope.py", err)
+        self.assertFalse((repo_state_dir(self.root) / "receipts").is_dir()
+                         and list((repo_state_dir(self.root) / "receipts").glob("*.json")))
+        code, out, _ = self.cli("validate")
+        self.assertEqual(code, 1)
+        self.assertIn("judge.inputs 路径在 HEAD 里不存在：app/nope.py", out)
+
+    def test_input_path_removed_later_is_not_unchanged(self):
+        self.write("app/extra.py", "x = 1\n")
+        self.commit("extra")
+        self.write_profile(self.profile(["app/calc.py", "app/extra.py"]), commit=True)
+        self.verify(expect=0)
+        self.git("rm", "-q", "app/extra.py")
+        self.commit("remove an input path")
+        notes = " ".join(self.q3()["notes"])
+        self.assertIn("judge.inputs 里的路径在当前提交里不存在：app/extra.py（不当成没变）", notes)
+
+    def test_dirty_input_outside_components_is_pending(self):
+        self.write_profile(self.profile(["app/calc.py", "data/sample.txt"]), commit=True)
+        self.write("data/sample.txt", "dirty\n")
+        receipt = self.receipts()[1][0]
+        self.assertTrue(receipt["dirty"])
+        self.assertTrue(any("data/sample.txt" in p["reason"] for p in receipt["pending"]))
+
+    def test_receipt_does_not_move_to_another_tier(self):
+        data = self.profile()
+        data["components"][0]["judge"]["tiers"] = {"full": judge(inputs=list(self.INPUTS))}
+        self.write_profile(data, commit=True)
+        full = self.receipts("--component", "app", "--tier", "full", expect=0)[1][0]
+        self.assertIn("没有 verify 收据", " ".join(self.q3()["notes"]))
+        path = self.stored(full["id"])
+        forged = json.loads(path.read_text(encoding="utf-8"))
+        forged["tier"] = "default"
+        path.write_text(json.dumps(forged, ensure_ascii=False), encoding="utf-8")
+        self.assertIn("内容变了", " ".join(self.q3()["notes"]))
+        profile = verify_mod.Profile(data, self.root / ".agent-ready/profile.json")
+        here = verify_mod.inputs_digest(self.root, profile, "app", "full", self.INPUTS)[0]
+        self.assertNotEqual(here, verify_mod.inputs_digest(self.root, profile, "tools", "full", self.INPUTS)[0])
+        self.assertNotEqual(here, verify_mod.inputs_digest(self.root, profile, "app", "default", self.INPUTS)[0])
+
+    def test_tiers_of_different_commits_still_not_combined(self):
+        data = self.profile()
+        data["components"][0]["judge"]["tiers"] = {"full": judge(cmd=f"{PY} app/tests/run_full.py",
+                                                                 inputs=list(self.INPUTS))}
+        self.write_profile(data, commit=True)
+        self.task("T1", case=f"full:{DEEP}")
+        self.verify("--component", "app", "--tier", "full", expect=0)
+        self.write("AGENTS.md", "# 规矩\n\n## 底线\n\n- 只改了看板\n")
+        self.commit("state: board only")
+        self.verify(expect=0)
+        q3 = self.q3()
+        self.assertEqual(q3["level"], "有")
+        self.assertIn("不是同一个提交", " ".join(q3["notes"]))
+        self.verify("--component", "app", "--tier", "full", expect=0)
+        self.assertEqual(self.q3()["level"], "在用")
+
+    def test_inputs_validation(self):
+        for bad in ([], "app/", ["/abs"], ["../x"], ["."], ["app/", "app"], [3]):
+            with self.subTest(bad=bad):
+                problems = validate_profile_data(profile_with(inputs=bad))
+                self.assertTrue(any("inputs" in p for p in problems), problems)
+        self.assertEqual(validate_profile_data(self.profile()), [])
+        self.assertEqual(verify_mod.judge_key(judge()), verify_mod.judge_key(dict(judge(), inputs=[])))
+        self.assertNotEqual(verify_mod.judge_key(judge()), verify_mod.judge_key(judge(inputs=["app/"])))
+
+
+# ---------------------------------------------------------------- hint: environment of status
+
+class EnvHintTest(Base):
+    def test_only_judge_variables_differ(self):
+        self.write_profile(profile_with(env=["ARV2_NEEDED"]), commit=True)
+        with mock.patch.dict("os.environ", {"ARV2_NEEDED": "/private/root"}):
+            self.verify(expect=0)
+            self.assertEqual(self.q3()["level"], "在用")
+        notes = " ".join(self.q3()["notes"])
+        self.assertIn("只差裁判需要的环境变量", notes)
+        self.assertIn("请用和 verify 相同的环境变量运行 status", notes)
+        self.assertIn("ARV2_NEEDED", notes)
 
 
 if __name__ == "__main__":

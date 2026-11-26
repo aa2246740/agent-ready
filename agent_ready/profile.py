@@ -24,7 +24,7 @@ TOP_REQUIRED = ("version", "components", "must_read", "knowledge", "authority",
 COMPONENT_REQUIRED = ("id", "paths", "type", "product", "risk")
 COMPONENT_OPTIONAL = ("exclude_paths", "judge", "human_residuals", "interfaces_with")
 JUDGE_REQUIRED = ("cmd", "timeout_s", "setup_cmd", "env", "gaps")
-JUDGE_OPTIONAL = ("safe_in_copy", "defer_exit")
+JUDGE_OPTIONAL = ("safe_in_copy", "defer_exit", "inputs")
 TIERS_KEY = "tiers"
 DEFAULT_TIER = "default"
 
@@ -156,6 +156,20 @@ def _judge(judge, label: str, problems: Problems, *, tier: bool = False) -> None
             problems.add(f"{label}.defer_exit: 必须是 1 到 255 的整数列表（延后退出码，不能含 0）")
         elif len(set(codes)) != len(codes):
             problems.add(f"{label}.defer_exit: 有重复的退出码")
+    if "inputs" in judge:
+        inputs = judge["inputs"]
+        if not isinstance(inputs, list) or not inputs:
+            problems.add(f"{label}.inputs: 必须是非空的路径列表（不登记就删掉这个字段）")
+        else:
+            seen = []
+            for position, item in enumerate(inputs):
+                path = _relative_path(item, f"{label}.inputs[{position}]", problems)
+                if path == "":
+                    problems.add(f"{label}.inputs[{position}]: 不能是仓库根（要按整个提交判就不写 inputs）")
+                elif path is not None:
+                    seen.append(path)
+            if len(set(seen)) != len(seen):
+                problems.add(f"{label}.inputs: 有重复的路径")
     if not tier and TIERS_KEY in judge:
         tiers = judge[TIERS_KEY]
         if not isinstance(tiers, dict):
@@ -375,9 +389,14 @@ def _pointers(data: dict):
         if isinstance(judge, dict):
             yield f"{label}.judge.gaps", judge.get("gaps")
             tiers = judge.get(TIERS_KEY)
-            for name, item in tiers.items() if isinstance(tiers, dict) else []:
-                if isinstance(item, dict):
-                    yield f"{label}.judge.tiers.{name}.gaps", item.get("gaps")
+            layers = [("judge", judge)] + [(f"judge.tiers.{name}", item) for name, item in
+                                           (tiers.items() if isinstance(tiers, dict) else []) if isinstance(item, dict)]
+            for prefix, item in layers:
+                if prefix != "judge":
+                    yield f"{label}.{prefix}.gaps", item.get("gaps")
+                inputs = item.get("inputs")
+                for index, path in enumerate(inputs if isinstance(inputs, list) else []):
+                    yield f"{label}.{prefix}.inputs[{index}]", path
         residuals = component.get("human_residuals")
         for index, residual in enumerate(residuals if isinstance(residuals, list) else []):
             if isinstance(residual, dict):
