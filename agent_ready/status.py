@@ -301,6 +301,14 @@ class Evaluation:
                 return event["approved_sha256"]
         return task.start.get("approved_sha256") if task.start else None
 
+    def approval_example(self, task_id: str, first: Optional[dict] = None) -> str:
+        """The two lines to copy (SPEC §7.5 item 6): the approval line and the record line in its section."""
+        when = first["time"] if first and first.get("time") else None
+        stamp = format_time(when)[:16] + "Z" if when else "2026-11-26T08:10Z"
+        source = (first or {}).get("source") or f"{(self.profile.data.get('alignment_records') or 'records/').rstrip('/')}/approvals.md#{task_id}"
+        return (f"应该写成这样：对齐单里一行 `主人批准：同意（{stamp}，{source}）`，"
+                f"`{source}` 那一小节里一行 `- {task_id} {stamp} 决定：同意`")
+
     def approval_problems(self, task, content: str) -> List[str]:
         """The first approval line and its record, bound at start (r6 rulings 2, 3, 6)."""
         label = f"任务 {task.id}"
@@ -310,13 +318,13 @@ class Evaluation:
         start = task.start or {}
         start_at = parse_time(start.get("at"))
         if first is None:
-            problems.append(f"{label} 的对齐单没有 `主人批准：<决定>（<时间>，<出处>）` 行")
+            problems.append(f"{label} 的对齐单没有 `主人批准：<决定>（<时间>，<出处>）` 行；{self.approval_example(task.id)}")
         elif first["problem"]:
-            problems.append(f"{label} 的批准行{first['problem']}")
+            problems.append(f"{label} 的批准行{first['problem']}；{self.approval_example(task.id)}")
         else:
             record_line, record = approval_record(self.root, first["source"], task.id, first["time"])
             if record:
-                problems.append(f"{label}：{record}")
+                problems.append(f"{label}：{record}；{self.approval_example(task.id, first)}")
             elif start_at is None or not first["time"] < start_at:
                 problems.append(f"{label} 的批准不早于开工")
             if start.get("approval_line_sha256") != line_sha256(first["line"]):
@@ -665,7 +673,10 @@ class Evaluation:
             "blocked_paths": summary["proven_paths"],
             "not_blocked": [row["defect"] for row in summary["samples"] if row["outcome"] == "not-blocked"],
         }
-        q.notes.append(f"注入取 {summary['taken']} 个、拦住 {summary['blocked']} 个（实验功能，v2.0 不计档，见“注入”一节）")
+        outcomes = [row["outcome"] for row in summary["samples"]]
+        q.notes.append(f"注入取 {summary['taken']} 个：拦住 {outcomes.count('blocked')}、没拦住 {outcomes.count('not-blocked')}、"
+                       f"未做 {outcomes.count('not-run')}" + (f"、待证 {outcomes.count('pending')}" if 'pending' in outcomes else "")
+                       + "（实验功能，不计档，见“注入”一节）")
 
     def _release_record_files(self, must_read_paths: set) -> List[str]:
         """Tracked release-record files at the repo root or a product component root, excluding must_read."""
@@ -1125,8 +1136,13 @@ def task_finished(task) -> bool:
     return bool(task.deliveries) or task.outcome in ("declined", "withdrawn") or task.state() == "stopped"
 
 
+Q5_QUIZ_ONLY = ("按 assess 技能第 3 步跑冷启动测验（必读文件已在体积预算内）", "无",
+                "测验通过，Q5 到“在用”", "主人用时")
+
+
 def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: List[dict],
-               entropy_findings: List[str], evidence_check=None, gates: Optional[dict] = None) -> List[dict]:
+               entropy_findings: List[str], evidence_check=None, gates: Optional[dict] = None,
+               must_read_within_budget: bool = False) -> List[dict]:
     """§7.3 (with post-blind r1 narrowing): at most 3, bucketed (authority risk, then the most-cited
     question, then entropy).
 
@@ -1158,7 +1174,7 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
             seen_layer1.add(dedup_key)
         elif any(i["q"] == q and i["bucket"] == bucket for i in items):
             return
-        what, replace, verify, drops = SHORTFALL_TEXT[q]
+        what, replace, verify, drops = Q5_QUIZ_ONLY if q == "Q5" and must_read_within_budget else SHORTFALL_TEXT[q]
         items.append({"bucket": bucket, "q": q, "why": why, "what": what, "replace": replace,
                       "verify": verify, "drops": drops})
 
@@ -1248,7 +1264,8 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
         "gates": gates,
         "entropy_findings": evaluation.entropy_now["findings"],
         "shortfalls": shortfalls(profile, components, evaluation.tasks, evaluation.events,
-                                 evaluation.entropy_now["findings"], evaluation.evidence_check, gates=gates),
+                                 evaluation.entropy_now["findings"], evaluation.evidence_check, gates=gates,
+                                 must_read_within_budget=_must_read_within(profile, evaluation.entropy_now)),
         "ledger_problems": list(dict.fromkeys(issue["text"] for issue in evaluation.issues)),
         "downgrades": downgrades(evaluation.raw_events, evaluation.evidence_check),
         "manual_not_applicable": manual_not_applicable(root, evaluation.receipts),
@@ -1289,8 +1306,15 @@ DOWNGRADE_NAMES = {"unauthorized": "撤销越权", "cause": "接触改成不可�
                    "from": "缺陷来源改离人工测试或交付后", "owner_minutes": "调低主人用时", "at": "改缺陷或接触的时间"}
 
 
+def _must_read_within(profile: Profile, entropy_now: dict) -> bool:
+    limit = profile.budgets.get("must_read_bytes")
+    size = ((entropy_now or {}).get("must_read") or {}).get("bytes")
+    return isinstance(limit, int) and isinstance(size, int) and size <= limit
+
+
 def render(report: dict) -> str:
     lines = [f"agent-ready status  {report['root']}",
+             f"状态目录（账本、收据、报告）：{report['state_dir']}",
              f"HEAD {str(report['head'])[:12]}  快照 {report['snapshot'][:16]}  证据指纹 {report['fingerprint'][:16]}"]
     share = report["unowned_source"]
     lines.append(f"无归属的源码文件：{share['unowned']}/{share['source_files']}（{share['percent']}%）")

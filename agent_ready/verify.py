@@ -25,6 +25,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -845,6 +846,31 @@ def _env_mismatch_message(cid: str, old_env: dict, now_env: dict) -> str:
             f"或在当前环境下重跑 agent-ready verify --component {cid}")
 
 
+_WRAPPERS = {"exec", "env", "nice", "nohup", "time", "command"}
+_SHELL_WORDS = {"cd", "if", "then", "[", "[[", "test", "for", "while", "case", "{", "(", "!", "set", "export"}
+
+
+def judge_programs(judge: dict) -> Dict[str, Optional[str]]:
+    """What the judge command will actually run, looked up in the judge's own PATH (SPEC §7.5 item 5): the
+    command's first program word, and `python3` / `python` when the command uses them. None = not found."""
+    try:
+        words = shlex.split(judge.get("cmd") or "")
+    except ValueError:
+        words = (judge.get("cmd") or "").split()
+    path = stable_env(judge)[0]["PATH"]
+    wanted: List[str] = []
+    for word in words:
+        if "=" in word and not word.startswith("=") and word.split("=", 1)[0].isidentifier():
+            continue
+        if word in _WRAPPERS or word.startswith("-") or word.isdigit():
+            continue
+        if word not in _SHELL_WORDS:
+            wanted.append(word)
+        break
+    wanted += [w for w in ("python3", "python") if w in words and w not in wanted]
+    return {word: (word if "/" in word else shutil.which(word, path=path)) for word in wanted}
+
+
 def unknown_tier_message(profile: Profile, cid: str, tier: str) -> str:
     return f"组件 {cid} 没有裁判层 {tier}（已登记：{'、'.join(profile.tier_names(cid))}；什么都没跑）"
 
@@ -880,6 +906,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
         receipt["scoped_snapshot"] = scoped_snapshot(root, profile, cid)
     if judge.get("defer_exit"):
         receipt["judge"]["defer_exit"] = list(judge["defer_exit"])
+    receipt["programs"] = judge_programs(judge)
     blocked = _preflight(profile, cid, tier)
     if blocked:
         receipt["outcome"] = "pending"

@@ -46,13 +46,13 @@ def git(root: Path, *args: str, optional: bool = False, input_bytes: Optional[by
             check=False,
         )
     except OSError as exc:
-        raise AgentReadyError("git is required") from exc
+        raise AgentReadyError("找不到 git：agent-ready 需要先装好 git") from exc
     if result.returncode:
         if optional:
             return None
         detail = result.stderr.decode("utf-8", "replace").strip().splitlines()
         # Remote URLs can carry credentials; keep only the last diagnostic line.
-        raise AgentReadyError(f"git {args[0]} failed" + (f": {detail[-1]}" if detail else ""))
+        raise AgentReadyError(f"git {args[0]} 失败" + (f"：{detail[-1]}" if detail else ""))
     return result.stdout
 
 
@@ -73,7 +73,7 @@ def run_isolated(root: Path, *args: str, input_bytes: Optional[bytes] = None) ->
                                 stdin=None if input_bytes is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     except OSError as exc:
-        raise AgentReadyError("git is required") from exc
+        raise AgentReadyError("找不到 git：agent-ready 需要先装好 git") from exc
     return result.returncode, result.stdout, result.stderr
 
 
@@ -82,7 +82,7 @@ def copy_git(root: Path, *args: str, input_bytes: Optional[bytes] = None) -> byt
     code, out, err = run_isolated(root, *args, input_bytes=input_bytes)
     if code:
         detail = err.decode("utf-8", "replace").strip().splitlines()
-        raise AgentReadyError(f"git {args[0]} failed" + (f": {detail[-1]}" if detail else ""))
+        raise AgentReadyError(f"git {args[0]} 失败" + (f"：{detail[-1]}" if detail else ""))
     return out
 
 
@@ -95,12 +95,12 @@ def repo_root(path) -> Path:
     try:
         candidate = Path(path).expanduser().resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise AgentReadyError(f"repository path does not exist: {path}") from exc
+        raise AgentReadyError(f"仓库路径不存在：{path}（用 --repo <路径> 指定目标仓库）") from exc
     if not candidate.is_dir():
-        raise AgentReadyError(f"repository path is not a directory: {path}")
+        raise AgentReadyError(f"仓库路径不是目录：{path}（用 --repo <路径> 指定目标仓库）")
     top = text(candidate, "rev-parse", "--show-toplevel", optional=True)
     if not top:
-        raise AgentReadyError(f"not inside a Git worktree: {path}")
+        raise AgentReadyError(f"{candidate} 不在 Git 仓库里：请在仓库里运行，或用 --repo <仓库路径> 指定")
     return Path(top).resolve()
 
 
@@ -311,7 +311,7 @@ def _frame(digest, tag: bytes, content: bytes) -> None:
 def _safe_relative(relative: str) -> PurePosixPath:
     parts = PurePosixPath(relative)
     if parts.is_absolute() or ".." in parts.parts:
-        raise AgentReadyError(f"unsafe path in snapshot: {relative}")
+        raise AgentReadyError(f"快照里有不安全的路径：{relative}")
     return parts
 
 

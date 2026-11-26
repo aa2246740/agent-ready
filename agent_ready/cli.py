@@ -43,6 +43,10 @@ def cmd_init(args) -> int:
     return 0
 
 
+SAFE_IN_COPY_CHECKLIST = ("核对清单：① 裁判和 setup_cmd 只读写副本目录和它自己的临时目录；② 不联网，或只访问你同意的地址；"
+                          "③ 不推送、不发布、不改远端；④ 不碰真实设备、用户数据和付费资源。")
+
+
 def cmd_validate(args) -> int:
     root = gitio.repo_root(args.repo)
     path = profile_path(root)
@@ -63,6 +67,13 @@ def cmd_validate(args) -> int:
                 for item in verify_mod.judge_inputs(profile.judge(cid, tier)):
                     if gitio.head(root) and gitio.object_id(root, "HEAD", item) is None:
                         problems.append(f"profile: components[{cid}] 裁判层 {tier} 的 judge.inputs 路径在 HEAD 里不存在：{item}")
+        for cid in profile.components:
+            for tier in profile.tier_names(cid):
+                tier_judge = profile.judge(cid, tier)
+                if verify_mod.judge_configured(tier_judge) and (tier_judge or {}).get("safe_in_copy") is not True:
+                    layer = "" if tier == DEFAULT_TIER else f" 裁判层 {tier}"
+                    warnings.append(f"组件 {cid}{layer} 的 judge.safe_in_copy 不是 true，verify 会拒跑。"
+                                    f"{SAFE_IN_COPY_CHECKLIST}都确认了再改成 true")
         tracked = gitio.tracked_files(root)
         for cid, component in profile.components.items():
             for item in component["paths"]:
@@ -141,6 +152,8 @@ def cmd_verify(args) -> int:
             if receipt.get("run"):
                 line += f"，耗时 {receipt['run']['elapsed_s']} 秒"
             print(line + f"（收据 {receipt['id']}）")
+            for word, found in (receipt.get("programs") or {}).items():
+                print(f"  裁判用的程序：{word} → {found or '在裁判的 PATH 里找不到（要用 venv 就写 .venv/bin/python，或把 PATH 写进 judge.env）'}")
             for item in receipt.get("pending") or []:
                 print(f"  待证：{item['reason']} — {item['how']}")
             for finding in receipt.get("findings") or []:
@@ -368,9 +381,10 @@ def cmd_status(args) -> int:
     report = status_mod.evaluate(root, profile, Path(args.quiz) if args.quiz else None)
     status_mod.write_pilot(root, report)
     public = status_mod.public_report(report)
-    if args.report:
+    if args.report is not None:
         # Outside every worktree and the shared git dir, written through the checked-directory primitive.
-        target = ensure_outside(root, Path(args.report), "报告")
+        chosen = Path(args.report) if args.report else Path(report["state_dir"]) / "report.md"
+        target = ensure_outside(root, chosen, "报告")
         if target.is_dir():
             raise AgentReadyError(f"报告路径是已存在的目录，请指定文件路径：{target}")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -385,11 +399,30 @@ def cmd_status(args) -> int:
 
 # ---------------------------------------------------------------- parser
 
+_ARGPARSE_WORDS = (("the following arguments are required: ", "缺少参数："),
+                   ("unrecognized arguments: ", "不认识的参数："),
+                   ("invalid choice: ", "取值不对："),
+                   ("(choose from ", "（可选："),
+                   ("expected one argument", "后面要跟一个值"),
+                   ("argument ", "参数 "),
+                   ("invalid int value: ", "要写整数："))
+
+
+class ChineseParser(argparse.ArgumentParser):
+    """argparse with its usage errors in Chinese (SPEC §7.5 item 6); exit code 2 as before."""
+
+    def error(self, message):  # type: ignore[override]
+        for english, chinese in _ARGPARSE_WORDS:
+            message = message.replace(english, chinese)
+        self.print_usage(sys.stderr)
+        self.exit(2, f"错误：{message}（{self.prog} --help 看用法）\n")
+
+
 def parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
+    common = ChineseParser(add_help=False)
     common.add_argument("--repo", default=".", help="目标仓库（默认当前目录）")
     common.add_argument("--json", action="store_true", help="输出 JSON")
-    main = argparse.ArgumentParser(prog="agent-ready", description="agent-ready v2（试点版）")
+    main = ChineseParser(prog="agent-ready", description="agent-ready v2（试点版）")
     main.add_argument("--version", action="version", version=f"agent-ready {__version__}")
     sub = main.add_subparsers(dest="command", required=True)
 
@@ -410,8 +443,8 @@ def parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status", parents=[common], help="按机器证据算每个组件的七问状态")
     status.add_argument("--quiz", help="冷启动测验结果文件（assess 技能写；默认取状态目录下的 quiz.json）")
-    status.add_argument("--report", metavar="PATH",
-                        help="把确定性部分写成固定格式的 Markdown（必须在仓库外，例如状态目录下的 report.md）")
+    status.add_argument("--report", metavar="PATH", nargs="?", const="",
+                        help="把确定性部分写成固定格式的 Markdown（必须在仓库外；不给路径就写到 <状态目录>/report.md）")
     status.set_defaults(func=cmd_status)
 
     record = sub.add_parser("record", help="结果账：追加事件或查看折叠后的任务")
