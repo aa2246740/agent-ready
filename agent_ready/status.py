@@ -8,7 +8,7 @@ import json
 import os
 import re
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import entropy as entropy_mod
 from . import gitio
@@ -23,7 +23,7 @@ from .profile import DEFAULT_TIER, Profile, normalize_relative, resolve, split_p
 from .state import (atomic_write, format_time, json_text, new_id, parse_time, read_json, repo_state_dir, state_subdir,
                     utc_now)
 from .verify import (code_snapshot, current_receipt, defect_digest, injection_summary, judge_configured, load_receipts,
-                     machine_defects, manual_not_applicable, receipt_intact, inject_evidence_problems)
+                     inputs_hint, machine_defects, manual_not_applicable, receipt_intact, inject_evidence_problems)
 
 LEVELS = ("无", "有", "在用", "被证实")
 NONE, HAS, IN_USE, PROVEN = range(4)
@@ -407,6 +407,9 @@ class Evaluation:
             return None
         if problems:
             q.notes.append("最新的 verify 收据不能用：" + "；".join(problems))
+            hint = inputs_hint(self.root, self.profile, cid, receipt, problems)
+            if hint:
+                q.notes.append(hint)
             return None
         self.used_receipts.append(receipt["id"])
         for finding in receipt.get("findings") or []:
@@ -1242,14 +1245,23 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
     return items
 
 
+CLAIM_COUNT = ("口径：数的是账上 {n} 份非 inline 任务的对齐单（工作区里现在的内容，批准线以上；不扫主人页第 1 项"
+               "和停手条件；草稿和 routine 任务的记录不数），一行算一条")
 CLAIM_HOW = "写上出处（反引号里的 `文件#小节`、提交号、收据号或链接），或者改成“待证：<怎么证>”"
 
 
 def alignment_claims(root: Path, tasks: dict) -> List[dict]:
     """Unsourced conclusions above the approval line of every non-inline task's record (SPEC §4.3 item 8,
     §7.5 item 4): a reminder only; it never changes a level, a pending item, a shortfall or `record`."""
+    return alignment_scan(root, tasks)[0]
+
+
+def alignment_scan(root: Path, tasks: dict) -> Tuple[List[dict], List[str]]:
+    """(reminders, records read) by the counting rule of SPEC §7.5 item 4 (v0.8.6): tasks on the ledger with a
+    `start` whose `alignment_ref` is not `inline`, the record as it is in the working tree now, each file once."""
     found: List[dict] = []
     seen = set()
+    scanned: List[str] = []
     for task in sorted(tasks.values(), key=lambda t: (t.first_at or "", t.first_order, t.id)):
         if task.start is None or task.inline is not False or not task.alignment_ref:
             continue
@@ -1260,10 +1272,11 @@ def alignment_claims(root: Path, tasks: dict) -> List[dict]:
         content = read_pointer(root, task.alignment_ref)
         if content is None:
             continue
-        for hit in unsourced_claims(content):
+        scanned.append(path_part)
+        for hit in unsourced_claims(content, root):
             found.append({"task": task.id, "file": path_part, "line": hit["line"], "text": hit["text"],
                           "words": hit["words"]})
-    return found
+    return found, scanned
 
 
 def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> dict:
@@ -1273,6 +1286,7 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
     receipts_dir = repo_state_dir(root, create=False) / "receipts"
     evidence = named(root, [profile.path], "profile") + [("ledger", ledger_path(root, create=False))]
     evidence += named(root, referenced_docs(root, evaluation.events), "doc")
+    claims, claims_scanned = alignment_scan(root, evaluation.tasks)
     evidence += [(f"receipt:{rid}", receipts_dir / f"{rid}.json") for rid in sorted(set(evaluation.used_receipts))]
     if evaluation.quiz:
         evidence.append(("quiz", evaluation.quiz_path))
@@ -1292,7 +1306,8 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
                                  evaluation.entropy_now["findings"], evaluation.evidence_check, gates=gates,
                                  must_read_within_budget=_must_read_within(profile, evaluation.entropy_now)),
         "ledger_problems": list(dict.fromkeys(issue["text"] for issue in evaluation.issues)),
-        "alignment_claims": alignment_claims(root, evaluation.tasks),
+        "alignment_claims": claims,
+        "alignment_claims_scanned": claims_scanned,
         "downgrades": downgrades(evaluation.raw_events, evaluation.evidence_check),
         "manual_not_applicable": manual_not_applicable(root, evaluation.receipts),
         "injection": {"experimental": True, "counts_toward_levels": False,
@@ -1411,6 +1426,7 @@ def render(report: dict) -> str:
     if report.get("alignment_claims"):
         lines.append("")
         lines.append(f"对齐单里没写出处的定论（{len(report['alignment_claims'])} 条，只是提醒：不改任何一问的状态，不拦记账）")
+        lines.append("  " + CLAIM_COUNT.format(n=len(report.get("alignment_claims_scanned") or [])))
         for item in report["alignment_claims"]:
             lines.append(f"  任务 {item['task']} {item['file']}:{item['line']}：{item['text']}")
         lines.append(f"  改法：{CLAIM_HOW}")

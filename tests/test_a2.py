@@ -259,8 +259,9 @@ class A2UnittestHintTest(Base):
     def test_a2_4_hint_text_without_repo(self):
         how = unittest_hint(None, None, "python3 -m unittest discover -s tests -p 'check_*.py' -v")
         self.assertIn("`python3 -m unittest -v tests/check_*.py`", how)
+        # a3 item 4: a root start directory gets no file list and no `__init__.py` for `.` (see test_a3).
         how = unittest_hint(None, None, "python3 -m unittest discover -v")
-        self.assertIn("`python3 -m unittest -v test*.py`", how)
+        self.assertNotIn("`python3 -m unittest -v test*.py`", how)
 
 
 # ---------------------------------------------------------------- 5. ALIGN_N1: unsourced conclusions

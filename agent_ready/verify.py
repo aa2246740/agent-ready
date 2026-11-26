@@ -309,8 +309,14 @@ _UT_POSITIONAL = re.compile(r"\bunittest\s+discover\s+([^-\s]\S*)")
 def unittest_hint(root: Optional[Path], commit: Optional[str], cmd: str) -> str:
     """A rewrite that works for this directory (SPEC §7.5 item 1, a2 item 4): `-t .` only when the discover
     start directory has `__init__.py`; without one `-t .` fails ("Start directory is not importable"), so the
-    hint lists the files instead (the module name then carries the directory)."""
+    hint lists the files instead (the module name then carries the directory). A wrapper script and a root start
+    directory get their own hint (v0.8.6): no command that cannot help, no `__init__.py` for `.`."""
     cmd = (cmd or "").strip()
+    if not _UT_PREFIX.match(cmd):
+        # A wrapper script (`sh judge.sh`): the start directory is not visible here (v0.8.6).
+        return ("裁判是包装脚本（judge.cmd 里没有 -m unittest），这里看不到 discover 的起点："
+                "在包装脚本里用 -v 跑 unittest，输出原样打出来；模块名要对得上文件——起点目录有 __init__.py 就加 -t .，"
+                "没有就直接列出测试文件；或改名避免重名，然后重跑 verify")
     prefix_match = _UT_PREFIX.match(cmd)
     prefix = prefix_match.group(1).strip() if prefix_match and prefix_match.group(1).strip() else "python3"
     start_match = _UT_START.search(cmd) or _UT_POSITIONAL.search(cmd)
@@ -318,13 +324,17 @@ def unittest_hint(root: Optional[Path], commit: Optional[str], cmd: str) -> str:
     start = "" if start in (".", "") else start.rstrip("/")
     pattern_match = _UT_PATTERN.search(cmd)
     pattern = pattern_match.group(1).strip("'\"") if pattern_match else "test*.py"
-    init = f"{start}/__init__.py" if start else "__init__.py"
-    shown = start or "."
+    if not start:
+        # The repository root: module names already start there; -t . or an __init__.py change nothing (v0.8.6).
+        return ("discover 的起点是仓库根 .，模块名本来就从仓库根算，加 -t . 或补 __init__.py 都改变不了它；"
+                "对不上多半是有同名文件（以这个路径结尾的已跟踪文件不止一个）或测试文件没有提交：改名或提交后重跑 verify")
+    init = f"{start}/__init__.py"
+    shown = start
     has_init = bool(root and commit) and init in _tracked_py(root, commit)
     if has_init:
         return (f"discover 的起点 {shown} 有 __init__.py：加 -t . 让模块名从仓库根算、带上目录，"
                 f"例如 `{cmd} -t .`；或改名避免重名，然后重跑 verify")
-    listed = f"{start}/{pattern}" if start else pattern
+    listed = f"{start}/{pattern}"
     return (f"discover 的起点 {shown} 没有 __init__.py，加 -t . 会报 Start directory is not importable。"
             f"改成直接列出文件，模块名就带上目录：`{prefix} -m unittest -v {listed}`"
             f"（子目录里的测试也要列上）；或者给 {shown} 补上 __init__.py 再加 -t .；或改名避免重名，然后重跑 verify")
@@ -1170,6 +1180,50 @@ def current_receipt(root: Path, profile: Profile, cid: str, receipts: List[dict]
     if latest.get("outcome") == "pending" and "run" not in latest and not latest.get("setup"):
         return latest, []
     return latest, receipt_problems(root, profile, cid, latest, snapshot=snapshot, head=head)
+
+
+INPUTS_HINT = "组件文件没变；登记 `judge.inputs` 后，这类提交不再让收据作废"
+
+
+def component_unchanged_since(root: Path, profile: Profile, cid: str, commit: str) -> bool:
+    """True when the component's tracked files (its `paths` without `exclude_paths`, index and working-tree edits
+    included) and the profile are byte-for-byte what they were in `commit` (v0.8.6, the F5 hint)."""
+    component = profile.components[cid]
+    paths = [normalize_relative(p).rstrip("/") or "." for p in component.get("paths") or []]
+    if not paths or not commit:
+        return False
+    specs = [f":(literal){p}" for p in paths]
+    specs += [f":(exclude,literal){normalize_relative(p).rstrip('/')}" for p in component.get("exclude_paths") or []
+              if normalize_relative(p).rstrip("/")]
+    if gitio.git(root, "cat-file", "-e", f"{commit}^{{commit}}", optional=True) is None:
+        return False
+    if gitio.git(root, "diff", "--quiet", "--no-ext-diff", "--no-textconv", commit, "--", *specs,
+                 optional=True) is None:
+        return False  # differs (exit 1) or git failed: no hint either way
+    profile_relative = PROFILE_RELATIVE
+    if gitio.git(root, "ls-files", "--error-unmatch", "--", f":(literal){profile_relative}", optional=True) is None:
+        return True  # an untracked profile is covered by the judge key and the other receipt checks
+    return gitio.git(root, "diff", "--quiet", "--no-ext-diff", "--no-textconv", commit, "--",
+                     f":(literal){profile_relative}", optional=True) is not None
+
+
+def inputs_hint(root: Path, profile: Profile, cid: str, receipt: Optional[dict], problems: List[str]) -> Optional[str]:
+    """The F5 hint (SPEC §2.5 item 11, v0.8.6): a receipt voided only because the commit changed, on a tier with
+    no `judge.inputs`, while the component's own files did not change. None otherwise."""
+    if not receipt or "提交变了" not in problems \
+            or any(p != "提交变了" and not p.startswith("快照变了") for p in problems):
+        return None
+    tier = receipt.get("tier", DEFAULT_TIER)
+    if judge_inputs(profile.judge(cid, tier)) or receipt.get("snapshot_scope") == INPUTS_SCOPE:
+        return None
+    if not component_unchanged_since(root, profile, cid, receipt.get("commit") or ""):
+        return None
+    paths = [p for p in profile.components[cid].get("paths") or [] if isinstance(p, str)]
+    shown = paths[:8] + (["…"] if len(paths) > 8 else [])
+    example = json.dumps({"inputs": shown}, ensure_ascii=False)[1:-1]
+    where = "judge" if tier == DEFAULT_TIER else f"judge.tiers.{tier}"
+    return (f"{INPUTS_HINT}。写法：在组件 {cid} 的 {where} 里加上 {example}（裁判还读组件外的文件，就一并列上），"
+            f"再跑一次 verify；之后只有这些路径变了才作废")
 
 
 # ---------------------------------------------------------------- injection (manual flow)

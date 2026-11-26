@@ -1,16 +1,20 @@
-"""Unsourced conclusions in alignment records (SPEC §4.4): a reminder, never a level or a gate.
+"""Unsourced conclusions in alignment records (SPEC §4.4, §7.5 item 4): a reminder, never a level or a gate.
 
 Only the approved body (above the approval line) is read, only ordinary text lines (no code blocks, quotes,
-headings or approval lines). A line is cut into sentences (`。！？；` `!?;`, `. `, table cells) and each
-sentence into clauses (`，：` `,:`). A clause is reported when it carries a conclusion word, its own clause
-carries no hedge, the sentence does not start with or contain 待证 / TBD, and the sentence names no source:
-a path or `文件#小节` in backticks, a Markdown link, a commit id, a receipt id or a URL.
+headings or approval lines), and not the two parts that are not the agent's judgement (v0.8.6): the owner's
+need (owner page item 1, "我理解的需求") and the stop conditions ("停手条件"). A line is cut into sentences
+(`。！？；` `!?;`, `. `, table cells) and each sentence into clauses (`，：` `,:`). A clause is reported when it
+carries a conclusion word, its own clause carries no hedge, the sentence does not start with or contain 待证 /
+TBD, and the sentence names no source: in backticks a path (an extension, or a directory of the repository),
+`文件#小节`, a commit id, a receipt id or a URL; outside backticks a Markdown link, a commit id, a receipt id or
+a URL. English all / always / never count only in statements, not in imperatives or requirements (v0.8.6).
 """
 
 from __future__ import annotations
 
 import re
-from typing import List
+from pathlib import Path
+from typing import List, Optional, Set
 
 from .docs import approved_part, plain_lines
 
@@ -26,7 +30,9 @@ _HEDGE = re.compile(r"估计|预计|假设|(?<!不)可能|(?<![A-Za-z0-9_-])(?:e
 _PENDING = re.compile(r"待证|未证|(?<![A-Za-z0-9_-])(?:TBD|unverified|to be verified)(?![A-Za-z0-9_-])", re.I)
 _HEAD_HEDGE = re.compile(r"^\s*(?:待证|估计|预计|假设|可能)\s*[：:]")
 _BACKTICK = re.compile(r"`([^`\n]+)`")
-_PATH = re.compile(r"^[^\s<>`]*(?:/|#)[^\s<>`]*$|^[^\s<>`/#]+\.[A-Za-z][A-Za-z0-9]{0,7}$")
+_EXTENSION = re.compile(r"[^/\s<>`]\.[A-Za-z][A-Za-z0-9]{0,7}$")
+_LINE_SUFFIX = re.compile(r":\d+(?:[-–]\d+)?$")
+_GLOB_SUFFIX = re.compile(r"(?:/\*\*?)+/?$|/+$")
 _LINK = re.compile(r"\]\([^)\s]+\)")
 _URL = re.compile(r"https?://\S+", re.I)
 _COMMIT = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![0-9A-Za-z])")
@@ -34,15 +40,79 @@ _RECEIPT = re.compile(r"(?<![0-9A-Za-z])[a-z]{1,4}-\d{8}T\d{6}Z-[0-9a-f]{8}(?![0
 _SENTENCE = re.compile(r"[。！？；!?;|]|(?<![0-9])\.(?=\s|$)")  # `3. ` is a list number, not an end
 _CLAUSE = re.compile(r"[，：,:]")
 _COMMENT = re.compile(r"<!--.*?-->")
-_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]|$)")
 _TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}")
+_LIST_MARK = re.compile(r"^(\s*)(?:[-*+]|\d{1,3}[.、)）])(?:\s+|(?=\S))")
+_LABEL = r"(?:\*\*|__)?\s*"
+_NEED_ITEM = re.compile(r"^(\s*)(?:(?:[-*+]|\d{1,3}[.、)）])\s*)?" + _LABEL + r"我理解的需求")
+_STOP_ITEM = re.compile(r"^(\s*)(?:(?:[-*+]|\d{1,3}[.、)）])\s*)?" + _LABEL + r"停手条件")
+
+# English all / always / never: statements only (v0.8.6).
+_SOFT_WORDS = {"all", "always", "never"}
+_LEAD = re.compile(r"^[\s>*_|+\-–—•]*(?:\d{1,3}[.、)）]\s*)?[\s*_]*")
+_LEAD_ADVERBS = {"always", "never", "please", "just", "also", "then", "first", "now", "so", "and"}
+_VERBS = set("""
+add adjust allow apply approve ask avoid back block build bump call change check clean clear close collect commit
+compare configure confirm convert copy count cover create delete deploy describe disable do don't dont drop enable
+ensure exclude explain export fetch fill finish fix follow format generate give handle import include install keep
+label leave let let's limit link list load lock log make mark measure merge move name note open pass pick pin
+prefer prepare print publish pull push put read rebuild record reduce re-run rerun refresh register reject release
+remove rename repeat replace report request reset restart restore retry return review rewrite run save scan
+select send set ship show sign skip sort split start stop store submit switch take tell test track treat trim try
+turn update upgrade upload use validate verify wait watch wrap write
+""".split())
+_REQUIREMENT = re.compile(r"(?<![A-Za-z])(?:must|should|shall|need(?:s|ed)?\s+to|needs?|wants?|wanted|would\s+like"
+                          r"|ha(?:ve|s)\s+to|make\s+sure|required|requires?)(?![A-Za-z])", re.I)
 
 
-def _has_source(sentence: str) -> bool:
-    if any(_PATH.match(span.strip()) for span in _BACKTICK.findall(sentence)):
+def _path_like(text: str, root: Optional[Path]) -> bool:
+    """A path in backticks (v0.8.6): an extension on the last part, or a directory that exists in the repo."""
+    if not text or text.startswith("-") or any(ch.isspace() for ch in text):
+        return False
+    bare = _LINE_SUFFIX.sub("", text)
+    if _EXTENSION.search(bare):
         return True
-    return bool(_LINK.search(sentence) or _URL.search(sentence) or _COMMIT.search(sentence)
-                or _RECEIPT.search(sentence))
+    if root is None or bare.startswith("/") or ".." in bare.split("/"):
+        return False
+    folder = _GLOB_SUFFIX.sub("", bare)
+    try:
+        return bool(folder) and (root / folder).is_dir()
+    except OSError:
+        return False
+
+
+def _backtick_source(span: str, root: Optional[Path]) -> bool:
+    text = span.strip()
+    if not text or text.startswith("-"):
+        return False  # a command-line option such as `--json/--text` is not a source
+    if _URL.match(text) or _COMMIT.fullmatch(text) or _RECEIPT.fullmatch(text):
+        return True
+    if "#" in text:
+        head = text.split("#", 1)[0]
+        return bool(head) and not any(ch.isspace() for ch in head) and bool(_EXTENSION.search(head))
+    return _path_like(text, root)
+
+
+def _has_source(sentence: str, root: Optional[Path] = None) -> bool:
+    if any(_backtick_source(span, root) for span in _BACKTICK.findall(sentence)):
+        return True
+    outside = _BACKTICK.sub(" ", sentence)
+    return bool(_LINK.search(outside) or _URL.search(outside) or _COMMIT.search(outside)
+                or _RECEIPT.search(outside))
+
+
+def _statement(sentence: str) -> bool:
+    """False for an English imperative or requirement, where all / always / never are not conclusions."""
+    plain = _BACKTICK.sub(" x ", sentence)
+    if _REQUIREMENT.search(plain):
+        return False
+    lead = _LEAD.sub("", plain)
+    if not lead[:1].isascii() or not lead[:1].isalpha():
+        return True
+    words = re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)
+    while words and words[0].lower() in _LEAD_ADVERBS:
+        words = words[1:]
+    return not (words and words[0].lower().replace("’", "'") in _VERBS)
 
 
 def _sentences(line: str) -> List[str]:
@@ -73,21 +143,80 @@ def _clauses(sentence: str) -> List[str]:
     return parts
 
 
-def unsourced_claims(content: str) -> List[dict]:
-    """[{line, text, words}] for the approved body of one alignment record; line numbers are 1-based."""
+def _indent(line: str) -> int:
+    return len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+
+
+def skipped_lines(lines: List[str]) -> Set[int]:
+    """Indexes of the owner's need (owner page item 1) and of the stop conditions (v0.8.6): not the agent's
+    judgement, never scanned. An item runs to the next list item that is not deeper, the next heading, or a line
+    that is not indented after a blank line; a heading with 停手条件 runs to the next heading of its level or
+    higher. A label line that is not a list item (`停手条件：` then a list) runs over the list under it."""
+    skipped: Set[int] = set()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        heading = _HEADING.match(line)
+        if heading and "停手条件" in line:
+            level = len(heading.group(1))
+            end = index + 1
+            while end < len(lines):
+                other = _HEADING.match(lines[end])
+                if other and len(other.group(1)) <= level:
+                    break
+                end += 1
+            skipped.update(range(index, end))
+            index = end
+            continue
+        match = None if heading else (_NEED_ITEM.match(line) or _STOP_ITEM.match(line))
+        if match is None:
+            index += 1
+            continue
+        base = _indent(line)
+        is_item = bool(_LIST_MARK.match(line))
+        end = index + 1
+        previous_blank = False
+        while end < len(lines):
+            other = lines[end]
+            if not other.strip():
+                previous_blank = True
+                end += 1
+                continue
+            if _HEADING.match(other):
+                break
+            deeper = _indent(other) > base
+            other_item = bool(_LIST_MARK.match(other))
+            if is_item and not deeper and (other_item or previous_blank):
+                break  # the next sibling item, or a paragraph after the item
+            if not is_item and not deeper and not other_item and previous_blank:
+                break  # the label's list has ended
+            previous_blank = False
+            end += 1
+        while end > index + 1 and not lines[end - 1].strip():
+            end -= 1
+        skipped.update(range(index, end))
+        index = end
+    return skipped
+
+
+def unsourced_claims(content: str, root: Optional[Path] = None) -> List[dict]:
+    """[{line, text, words}] for the approved body of one alignment record; line numbers are 1-based. `root`
+    (the repository) lets a backtick span that names an existing directory count as a source."""
     lines = approved_part(content).splitlines()
+    skipped = skipped_lines(lines)
     found: List[dict] = []
     for index, line, plain in plain_lines("\n".join(lines)):
         stripped = line.strip()
-        if not plain or not stripped or _HEADING.match(line) or _TABLE_RULE.match(stripped) \
+        if not plain or not stripped or index in skipped or _HEADING.match(line) or _TABLE_RULE.match(stripped) \
                 or stripped.startswith(("主人批准", "补充批准")):
             continue
         text = _COMMENT.sub("", line)
         words: List[str] = []
         sentences: List[str] = []
         for sentence in _sentences(text):
-            if _PENDING.search(sentence) or _has_source(sentence):
+            if _PENDING.search(sentence) or _has_source(sentence, root):
                 continue
+            statement = None
             hit = []
             covered = False
             for clause in _clauses(sentence):
@@ -95,7 +224,14 @@ def unsourced_claims(content: str) -> List[dict]:
                     covered = True  # `待证：…` / `预计：…` covers the rest of the sentence
                 if covered or _HEDGE.search(_BACKTICK.sub("", clause)):
                     continue
-                hit.extend(match.group(0) for match in _CONCLUSION.finditer(_BACKTICK.sub("", clause)))
+                for match in _CONCLUSION.finditer(_BACKTICK.sub("", clause)):
+                    word = match.group(0)
+                    if word.lower() in _SOFT_WORDS:
+                        if statement is None:
+                            statement = _statement(sentence)
+                        if not statement:
+                            continue
+                    hit.append(word)
             if hit:
                 words.extend(hit)
                 sentences.append(sentence.strip(" |\t"))

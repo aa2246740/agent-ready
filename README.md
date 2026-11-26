@@ -66,7 +66,7 @@ agent-ready status               # 七问状态；开头会打印状态目录
 
 ## 一件任务：从对齐到交付
 
-非 routine 的任务先写对齐单（模板和批准行的写法见 [align 技能](skills/agent-ready-align/SKILL.md)，开头就有能直接复制的范例），主人批准后：
+非 routine 的任务先写对齐单（模板和批准行的写法见 [align 技能](skills/agent-ready-align/SKILL.md)，开头就有能直接复制的范例）。批准线以上没写出处的定论（“兼容”“稳定低于 N 秒”这类），`status` 会提醒；“估计 / 预计”只管同一分句，“估计 3 秒，稳定低于 900 秒”照样提醒。主人批准后：
 
 ```sh
 agent-ready record align   --task T2 --components calc --difficulty standard --risk reversible --owner-minutes 5 --outcome started
