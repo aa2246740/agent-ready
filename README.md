@@ -26,7 +26,7 @@ $EDITOR .agent-ready/profile.json  # 把 TODO 改掉，改完像下面这样
 agent-ready validate             # 校验 profile；会提醒你核对“副本安全”
 git add .agent-ready && git commit -m "agent-ready profile"
 agent-ready verify               # 在仓库外的临时副本里跑裁判，签发第一张收据
-agent-ready status               # 七问状态；第一行打印状态目录
+agent-ready status               # 七问状态；开头会打印状态目录
 ```
 
 最小的 profile（`init` 已经替你填好裁判命令、预算，并把 `tests/` 并进了 `calc`）：
@@ -105,7 +105,7 @@ agent-ready record show T2
 
 ## 写在哪里
 
-CLI 在你的仓库里只写 `.agent-ready/profile.json`。账本、收据、日志、报告都在状态目录 `${XDG_STATE_HOME:-~/.local/state}/agent-ready/<仓库标识>/`，`status` 第一行会打印它；`status --report` 不给路径就写到那里的 `report.md`。
+CLI 在你的仓库里只写 `.agent-ready/profile.json`。账本、收据、日志、报告都在状态目录 `${XDG_STATE_HOME:-~/.local/state}/agent-ready/<仓库标识>/`，`status` 开头会打印它；`status --report` 不给路径就写到那里的 `report.md`。
 
 ## 技能和更多
 
