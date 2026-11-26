@@ -15,7 +15,7 @@ description: 接到需求时使用。先查项目知识再回应；按分级对�
 
 回应任何需求之前，先读 profile 里 `knowledge` 指向的文件（硬约束、做过的决定和理由、试过但失败的路、实机或线上的事实）以及 `authority.source`（如果非空）指向的项目特有规则。
 
-- `authority.source` 可以为空。通用“默认禁止，碰到再问”由本技能内置；仓库里只写本项目特有、已经反复发生的几条规则或禁令。“不要做 X”“除非机主要求”这类禁令照样算数，不要求额外写停手句式。
+- `authority.source` 可以为空。通用“默认禁止，碰到再问”由本技能内置；仓库里只写本项目特有、已经反复发生的几条规则或禁令。“不要做 X”“除非主人要求”这类禁令照样算数，不要求额外写停手句式。
 - 要拒绝，或者要提替代方案，必须引用现行约束的原文出处（`文件#小节`），不能凭印象。
 - 知识里找得到答案的事，不要拿去问主人。
 - 知识里写“未证”的按未知对待，不当成“不行”；能靠只读研究或探针补证的，把补证列为首选，不能据此否掉主人要的功能，也不能把出路推给风险更高的做法。
@@ -49,6 +49,47 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 ## 4. 两层对齐单
 
 一件任务一个文件，放在 profile 的 `alignment_records` 指定的位置，文件名带任务号。主人页要短，一屏内看完；技术附页已经有简报时直接用简报。
+
+**先看一份填好的范例**（可以直接复制改字）。对齐单 `records/T2.md`：
+
+```markdown
+# 对齐单：除以零时报清楚的错　（任务号 T2，难度 standard，风险 reversible）
+
+## 主人页（≤ 1 屏）
+1. 我理解的需求：`calc.div(a, 0)` 要报“除数不能为 0”的 ValueError。
+2. 我的判断（能做 / 不建议 / 更好的做法），依据：`README.md#约束`
+3. 做：改 div，加回归用例。不做：不改 add。
+4. 要你做的事（人工测试、授权，一次列齐；授权写清动作、对象、范围、何时失效）：无
+5. 预计交付：今天
+
+## 技术附页（已有简报时用简报）
+- 验收表：| # | 条目 | 组件 | 判法 |
+| 1 | 除以零报错 | calc | 机器：`tests/test_calc.py::TestCalc::test_div_zero` |
+- 状态组合表（只列改变验收的分支）：无
+- 停手条件：测试连续失败两次就停手回报
+- 预算：30 分钟
+
+主人批准：同意（2026-11-26T08:10Z，records/approvals.md#T2）
+────────── 批准线（线下只追加交付说明）──────────
+
+# 交付：T2
+1. 每条验收：机器：`tests/test_calc.py::TestCalc::test_div_zero`（除以零报错：过）
+2. 我替你做的决定（可撤回、不改变验收的）：无
+3. 已知缺口和没做的：无
+4. 要你做的人工测试（逐键步骤，每步应看到什么）：无
+5. 自主期找过你几次、各算哪类、估计各花你几分钟（你可以改）：0 次
+6. 独立复审出处（costly / irreversible / hard 必填）：不需要
+7. 收尾：删了什么，留了什么，为什么：没有临时文件
+```
+
+批准出处 `records/approvals.md` 里那一小节（时间要和批准行一致，精确到分钟）：
+
+```markdown
+## T2
+- T2 2026-11-26T08:10Z 决定：同意（主人在会话里同意了对齐单）
+```
+
+`依据` 指向的 `README.md#约束` 要真有一个标题叫“约束”，而且 `README.md` 登记在 profile 的 `knowledge` 里。工具对不上时，报错里会直接打出应该写成的那一行。下面是空白模板和逐条规则。
 
 ```markdown
 # 对齐单：<需求一句话>　（任务号 ___，难度 ___，风险 ___）
@@ -202,15 +243,15 @@ routine 任务的 `alignment_ref` 记为 `inline`。
 | 自主期里找了主人，或主人来找 | `contact` | `record contact --task T --components <这次涉及的组件> --cause <类别> --q Q1..Q7 --summary <脱敏摘要> --evidence-ref <会话或消息位置> --answer-source <答案在哪> --owner-minutes N`；人工测试和复测加 `--hitl-item <项目>`。只有开工（start）之后才记 |
 | 发现缺陷（复审、人工测试、交付后） | `defect` | `record defect --task T [--component C] --path <验收路径> --from review\|hitl\|post-delivery --q Qn --fix commit:<提交>\|tag:<修复前的标签>\|switch:<变量>=<关闭值> --regression <用例名>`；机器判不了的写已登记的人判残余名，并加 `--human-residual` |
 | 交付 | `deliver` | `record deliver --task T --delivery-note-ref <对齐单文件>#交付：<任务号> --head-ref <交付的提交>`（锚点要和交付说明的标题 `# 交付：<任务号>` 一字不差；工具自动算耗时和留下了多少东西） |
-| 越权核对 | `audit` | 按风险核对，由主人或复审员写：`record audit --task T --auditor <主人或复审员> --checked '组件\|动作\|对象\|授权出处[\|动作时间]' [--checked '组件\|none'] [--unauthorized '组件\|动作\|对象']`。任务实际触及的每个组件都要核对到（没有受限动作就写 `组件\|none`） |
+| 越权核对 | `audit` | 按风险核对，由主人或复审员写：`record audit --task T --by <主人或复审员> --checked '组件\|动作\|对象\|授权出处[\|动作时间]' [--checked '组件\|none'] [--unauthorized '组件\|动作\|对象']`。任务实际触及的每个组件都要核对到（没有受限动作就写 `组件\|none`） |
 | 记错了 | `correction` | `record correction --target <事件号> --set 字段=值`。改判法（`regression_kind`）或接触类别（`cause`）要加 `--reason` 和 `--evidence-ref`；撤销已记的越权还要加 `--by <主人或复审员>`。任务号、组件不能改，`components` 只能加不能删 |
 
 几点说明：
 
 - 接触事件只写脱敏摘要和证据指针，不抄原话。
-- `defect` 只涉及一个组件的任务可以不写 `--component`，工具自动填。
+- `defect` 只涉及一个组件的任务可以不写 `--component`，工具自动填。`--path` 写验收表里那一条的“条目”原文（例如 `除以零报错`）；`--q` 写这个缺陷从哪一问漏过去（`Q1`–`Q7`，工具只认这七个）：对齐时没问清是 `Q2`，测试没覆盖、复审才发现是 `Q3`，以前错过的又错一次是 `Q4`。例如：`record defect --task T2 --path 除以零报错 --from review --q Q3 --fix commit:abc1234 --regression tests/test_calc.py::TestCalc::test_div_zero`。
 - 越权**按风险核对**：确实没碰受限动作（无 `authorization` 接触、且会话核对确认无实际受限动作）的 `routine` 任务**免核对**（`record show` 显示 `not-required`，不需要补 `audit`，更不要为此找主人；若会话核对发现实际发生了未授权受限动作，仍由复审员写 `record audit --unauthorized` 推翻免核对）；碰到受限动作的任务，以及 `costly` 和 `irreversible` 的任务，由复审员（或主人）写 `record audit`，核对实际发生的受限动作都能回读到授权（常驻条款、对齐单或当场的 `authorization`），越权为 0。定期或交付后的账本核对见 `skills/agent-ready-assess/SKILL.md`。
-- routine 任务没有对齐单文件，交付说明写在对话里（至少第 1、2、3、7 项），`record deliver --delivery-note-ref` 填那条消息的位置（会话和消息的指针）。想让它以后还能回读，就把同样的内容追加到 `alignment_records` 下的 `<任务号>.md`，指针写这个文件。
+- routine 任务没有对齐单文件，交付说明写在对话里（至少第 1、2、3、7 项），`record deliver --delivery-note-ref` 填那条消息的位置，写法例如 `session:632a763d#msg-40`（会话号加第几条消息）。工具不回读会话指针，只原样记下，routine 任务也不进 Q3 的交付核对。想让它以后还能回读，就把同样的内容追加到 `alignment_records` 下的 `<任务号>.md`，指针写这个文件。
 - `hitl-retest` 只用于对齐时约定过的项目和次数之内、而且前面有对应 `planned-hitl` 的复测；超出约定的，按实际原因记。
 - v2.0 不给“被证实”档：注入是实验功能，只在 `status` 的“注入”一节报告、不计档。原因是引用的收据和手工标注 JSON 能被有写权限的人改动以隐藏负面发现，v2.1 用会话日志和 git 交叉核对后恢复。
 - 机器可判的缺陷会被抽去做注入测试（`verify --inject <缺陷事件号>`，手动流程）。“不适用”只有两种来源：工具只在补丁冲突时判；其他一切由人判，要带证据：修复前的产品出错时工具记待证，确认是接口签名变了，就加 `--not-applicable <原因> --evidence <文件> --by <谁>` 手工标注，否则换一条缺陷样本。

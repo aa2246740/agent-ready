@@ -174,8 +174,10 @@ class R7SectionSevenTest(R7Case):
         self.assertEqual(self.audit("T1", self.ITEM), "pending")
 
     def test_adv_r7_s7_6_readme_lists_the_block_recognizer_limits(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        prerequisites = readme[readme.index("## 已知前提"):]
+        # Moved out of README with the other internals (polish r1); README links to docs/INTERNALS.md.
+        internals = (ROOT / "docs" / "INTERNALS.md").read_text(encoding="utf-8")
+        self.assertIn("docs/INTERNALS.md", (ROOT / "README.md").read_text(encoding="utf-8"))
+        prerequisites = internals[internals.index("## 已知前提"):]
         for words in ("setext", "HTML 块", "懒续行"):
             self.assertIn(words, prerequisites)
 

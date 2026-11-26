@@ -546,11 +546,13 @@ class PostBlindItem5NegativeControlsTest(StatusTestCase):
         self.assertFalse(hasattr(verify_mod, "_log_ok"))
         log = REVIEW_LOG.read_text(encoding="utf-8")
         self.assertIn("除 §5.2 一句外 `docs/v2/SPEC.md` 不改", log)
-        readme = README.read_text(encoding="utf-8")
+        # The assessment rules moved from README to docs/REFERENCE.md in polish r1 (README carries no § refs).
+        reference = (ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
         for needle in ("§8.3", "第三方模型", "§5.2", "owner-corrected-agent", "answer-was-available", "按风险核对"):
-            self.assertIn(needle, readme, f"README missing: {needle}")
+            self.assertIn(needle, reference, f"docs/REFERENCE.md missing: {needle}")
         fixture_v = (FIXTURES / "pytest9_subtests_v.txt").read_text(encoding="utf-8")
-        self.assertNotIn("/Volumes/Workspace", fixture_v)
+        # No host-specific absolute paths in the fixture (any mount, home or user directory).
+        self.assertIsNone(re.search(r"/(?:Volumes|Users|home|private/var)/", fixture_v))
         self.assertNotIn("arv2-neon-pbfix", fixture_v)
         self.assertIn("rootdir: /tmp/sample-repo", fixture_v)
         for word in FORBIDDEN:

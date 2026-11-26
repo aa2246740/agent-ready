@@ -27,7 +27,8 @@ class AlignSkillTest(unittest.TestCase):
         skill_blocks = fenced_blocks(self.skill)
         alignment = next(b for b in spec_blocks if b.startswith("# 对齐单"))
         delivery = next(b for b in spec_blocks if b.startswith("# 交付"))
-        skill_alignment = next(b for b in skill_blocks if b.startswith("# 对齐单"))
+        # The skill shows a filled example first; the blank template is the block with `任务号 ___`.
+        skill_alignment = next(b for b in skill_blocks if b.startswith("# 对齐单") and "任务号 ___" in b)
         self.assertIn(delivery, skill_blocks)
         # The skill adds only the citation hint on item 2 of the owner page.
         self.assertEqual(skill_alignment.replace("依据：`<文件#小节>`", "依据："), alignment)

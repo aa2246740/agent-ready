@@ -42,7 +42,7 @@ class InitDraftTest(RepoTestCase):
         components = self.by_id(data)
         self.assertEqual(components["calc"]["paths"], ["calc/", "tests/"])
         self.assertNotIn("tests", components)
-        self.assertEqual(components["calc"]["judge"]["cmd"], "python3 -m unittest discover -s tests -t . -v")
+        self.assertEqual(components["calc"]["judge"]["cmd"], "python3 -m unittest discover -s tests -v")
         self.assertIn("TODO", components["docs"]["judge"]["cmd"])
         self.assertIn("unittest", components["docs"]["judge"]["cmd"])
         self.assertIs(components["calc"]["judge"]["safe_in_copy"], False)

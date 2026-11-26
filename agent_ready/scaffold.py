@@ -89,7 +89,7 @@ def draft(root: Path) -> dict:
     pytest = _has_pytest(root)
     if pytest:
         generic = "TODO（建议，请确认）: python3 -m pytest -q -rA"
-    unittest_cmd = f"python3 -m unittest discover -s {tests} -t . -v" if tests and not pytest else None
+    unittest_cmd = f"python3 -m unittest discover -s {tests} -v" if tests and not pytest else None
     tops = _top_dirs(files) or ["."]
     packages = _python_packages(files, tops)
     merged = {tests: packages[0]} if tests and tests in tops and len(packages) == 1 else {}

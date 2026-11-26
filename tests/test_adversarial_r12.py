@@ -235,6 +235,8 @@ class R12ApplyLogTest(R12Base):
 
 class R12ReadmeTest(RepoTestCase):
     def test_adv_r12_4_readme_states_the_threat_model(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        # The threat model lives in docs/INTERNALS.md since polish r1; README links to it.
+        self.assertIn("威胁模型", (ROOT / "README.md").read_text(encoding="utf-8"))
+        internals = (ROOT / "docs" / "INTERNALS.md").read_text(encoding="utf-8")
         for words in ("威胁模型", "整体伪造", "v2.1"):
-            self.assertIn(words, readme)
+            self.assertIn(words, internals)
