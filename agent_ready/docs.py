@@ -289,7 +289,7 @@ def approvals(content: str) -> dict:
         entry = _approval_entry(stripped)
         if entry["kind"] == "主人批准":
             if first is not None:
-                problems.append("对齐单里有不止一行 `主人批准：`")
+                problems.append("对齐单里有不止一行 `主人批准：`（第二次以后的批准，即补充批准请写 `补充批准：`）")
             first = first or entry
         elif first is None:
             problems.append("`补充批准：` 行写在 `主人批准：` 行之前")

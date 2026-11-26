@@ -35,8 +35,8 @@ from . import gitio
 from .errors import AgentReadyError
 from .docs import pointer_digest
 from .ledger import apply_corrections, evidence_checker, ledger_path, parse_fix, read_events
-from .passlist import function_of, parse_output, path_of
-from .profile import Profile, _is_todo, normalize_relative, split_pointer
+from .passlist import function_of, parse_output, path_of, strip_ansi
+from .profile import DEFAULT_TIER, PROFILE_RELATIVE, Profile, _is_todo, normalize_relative, split_pointer
 from .runner import run_shell
 from .state import (atomic_write, ensure_outside, format_time, json_text, new_id, open_write, parse_time,
                     read_json, repo_state_dir, state_subdir, utc_now, write_file)
@@ -78,6 +78,8 @@ def judge_configured(judge: Optional[dict]) -> bool:
 
 def judge_key(judge: dict) -> str:
     material = {k: judge.get(k) for k in ("cmd", "timeout_s", "setup_cmd", "env")}
+    if judge.get("defer_exit"):
+        material["defer_exit"] = judge["defer_exit"]  # only when set: receipts of older profiles keep their key
     return hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -126,6 +128,69 @@ def env_fingerprint(record) -> str:
 def code_snapshot(root: Path, profile: Profile) -> str:
     """HEAD, index, tracked edits and the profile (what a verify receipt is bound to)."""
     return gitio.fingerprint(root, [(gitio.evidence_name(root, profile.path, "profile"), profile.path)])
+
+
+SNAPSHOT_SCOPE = "components"
+
+
+def related_path(profile: Profile, cid: str, path: str) -> bool:
+    """A path whose uncommitted change bears on a verify of `cid`: inside `cid` or any product component (F1)."""
+    owner = profile.owner(path)
+    return owner == cid or (owner is not None and profile.components[owner].get("product") is True)
+
+
+_SCOPED_CACHE: Dict[tuple, str] = {}
+
+
+def scoped_snapshot(root: Path, profile: Profile, cid: str) -> str:
+    """HEAD plus the index entries and tracked edits on `cid` and the product components, plus the profile
+    (SPEC §2.5.9): edits on unrelated paths do not void the receipt. Cached per command."""
+    key = (str(root), cid, id(profile))
+    if key not in _SCOPED_CACHE:
+        _SCOPED_CACHE[key] = gitio.fingerprint(
+            root, [(gitio.evidence_name(root, profile.path, "profile"), profile.path)],
+            keep=lambda path: related_path(profile, cid, path))
+    return _SCOPED_CACHE[key]
+
+
+def split_changes(root: Path, profile: Profile, cid: str) -> Tuple[List[str], List[str]]:
+    """(related, unrelated) uncommitted tracked paths for a verify of `cid` (SPEC §2.5.8); the profile is left out."""
+    related, unrelated = [], []
+    for path in gitio.changed_tracked_paths(root):
+        if normalize_relative(path) == PROFILE_RELATIVE:
+            continue
+        (related if related_path(profile, cid, path) else unrelated).append(path)
+    return related, unrelated
+
+
+_FAIL_SIGN = re.compile(r"^(?:FAIL|ERROR|FAILED|SUBFAILED(?:\[[^\]]*\])?)(?:\s|$)"
+                        r"|\s(?:FAILED|ERROR)(?:\s|\[|$)"
+                        r"|(?<![\w.-])[1-9][0-9]* (?:failed|errors?)\b")
+
+
+def defer_blockers(text: str, result: dict) -> List[str]:
+    """Signs of failure in a judge run; any one of them means a defer exit code does not apply (SPEC §2.5.7)."""
+    reasons = []
+    for key, word in (("failed", "失败"), ("errors", "错误"), ("conflicting", "冲突"), ("ambiguous", "拆不出唯一结果")):
+        if result.get(key):
+            reasons.append(f"解析出{word}的用例")
+    counts = result.get("final_counts") or {}
+    if any(value for key, value in counts.items() if "fail" in key or "error" in key):
+        reasons.append("计数行里有失败或错误")
+    for number, line in enumerate(strip_ansi(text).splitlines(), 1):
+        if _FAIL_SIGN.search(line.strip()):
+            reasons.append(f"第 {number} 行像失败行：{line.strip()[:120]}")
+            break
+    return reasons
+
+
+def deferred_code(judge: dict, run: dict) -> Optional[int]:
+    """The run's exit code when it is one of the tier's `defer_exit` codes and the run did not time out."""
+    codes = judge.get("defer_exit") if isinstance(judge, dict) else None
+    code = run.get("exit_code")
+    if isinstance(codes, list) and not run.get("timed_out") and isinstance(code, int) and code != 0 and code in codes:
+        return code
+    return None
 
 
 # ---------------------------------------------------------------- negative controls
@@ -263,6 +328,47 @@ def _make_writable(top: Path) -> None:
                     pass
 
 
+def _inside(path: str, directory: Path) -> bool:
+    """`path` is `directory` or lies below it, as written or after resolving symlinks."""
+    top = str(directory)
+    candidates = {path}
+    try:
+        candidates.add(str(Path(path).resolve()))
+    except (OSError, RuntimeError):
+        pass
+    return any(item == top or item.startswith(top + os.sep) for item in candidates)
+
+
+def registry_changes(before: Dict[str, str], after: Dict[str, str], run_dir: Path) -> Tuple[List[str], List[str]]:
+    """(problems, environment changes) between two registry readings around one copy (SPEC §2.5.1, F2).
+
+    Only registrations pointing into the copy's own directory are the copy's doing; HEAD or branch moves,
+    other worktrees added or removed, and config edits that do not name the copy are someone else's.
+    """
+    problems: List[str] = []
+    changes: List[str] = []
+    old = {entry.get("worktree", ""): entry for entry in gitio.parse_worktrees(before.get("worktree_list") or "")}
+    new = {entry.get("worktree", ""): entry for entry in gitio.parse_worktrees(after.get("worktree_list") or "")}
+    for path in sorted(set(new) - set(old)):
+        if _inside(path, run_dir):
+            problems.append(f"源仓库里留下了指向副本目录的 worktree 登记：{path}")
+        else:
+            changes.append(f"多了和副本无关的 worktree：{path}")
+    for path in sorted(set(old) - set(new)):
+        changes.append(f"少了和副本无关的 worktree：{path}")
+    for path in sorted(set(old) & set(new)):
+        was, now = old[path], new[path]
+        if was.get("HEAD") != now.get("HEAD"):
+            changes.append(f"worktree {path} 的 HEAD 变了：{(was.get('HEAD') or '')[:12]} → {(now.get('HEAD') or '')[:12]}")
+        if was.get("branch") != now.get("branch"):
+            changes.append(f"worktree {path} 的分支变了：{was.get('branch') or '（分离）'} → {now.get('branch') or '（分离）'}")
+        other = sorted(key for key in set(was) | set(now) if key not in ("worktree", "HEAD", "branch")
+                       and was.get(key) != now.get(key))
+        if other:
+            changes.append(f"worktree {path} 的登记状态变了：{', '.join(other)}")
+    return problems, changes
+
+
 def remove_copy(root: Path, copy: Copy, before: Dict[str, str]) -> dict:
     problems: List[str] = []
     try:
@@ -277,12 +383,18 @@ def remove_copy(root: Path, copy: Copy, before: Dict[str, str]) -> dict:
     if copy.run_dir.exists():
         problems.append(f"副本目录还在：{copy.run_dir}")
     after = gitio.registry(root)
+    changes: List[str] = []
     if after["worktree_list"] != before["worktree_list"]:
-        problems.append("源仓库的 git worktree list 变了")
+        mine, theirs = registry_changes(before, after, copy.run_dir)
+        problems.extend(mine)
+        changes.extend(theirs)
     if after["config_sha256"] != before["config_sha256"]:
-        problems.append("源仓库的 .git/config 变了")
+        if gitio.config_mentions(root, str(copy.run_dir)):
+            problems.append("源仓库的 .git/config 里写进了副本目录的路径")
+        else:
+            changes.append("源仓库的 .git/config 有和副本无关的改动")
     return {"run_dir": str(copy.run_dir), "ok": not problems, "problems": problems,
-            "registry_before": before, "registry_after": after}
+            "environment_changes": changes, "registry_before": before, "registry_after": after}
 
 
 def run_env(copy: Copy, judge: dict, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -301,7 +413,7 @@ def receipts_dir(root: Path) -> Path:
 _RECEIPT_TYPES = (("id", str), ("kind", str), ("schema", int), ("created_ns", int), ("created_at", str),
                   ("component", str), ("outcome", str), ("findings", list), ("pending", list),
                   ("environment", dict), ("judge", dict), ("prefix", dict), ("current_run", dict),
-                  ("construction", dict), ("evidence", dict), ("result", dict), ("cleanup", dict))
+                  ("construction", dict), ("evidence", dict), ("result", dict), ("cleanup", dict), ("tier", str))
 
 
 def receipt_type_problems(receipt: dict) -> List[str]:
@@ -351,8 +463,8 @@ def _store(root: Path, receipt: dict) -> Path:
     return path
 
 
-def _base_receipt(root: Path, profile: Profile, cid: str, kind: str, commit: str) -> dict:
-    judge = profile.judge(cid) or {}
+def _base_receipt(root: Path, profile: Profile, cid: str, kind: str, commit: str, tier: str = DEFAULT_TIER) -> dict:
+    judge = profile.judge(cid, tier) or {}
     return {
         "schema": RECEIPT_SCHEMA,
         "id": new_id("rc-"),
@@ -379,8 +491,8 @@ def _add_pending(receipt: dict, reason: str, how: str) -> None:
     receipt.setdefault("pending", []).append({"reason": reason, "how": how})
 
 
-def _preflight(profile: Profile, cid: str) -> Optional[Tuple[str, str]]:
-    judge = profile.judge(cid) or {}
+def _preflight(profile: Profile, cid: str, tier: str = DEFAULT_TIER) -> Optional[Tuple[str, str]]:
+    judge = profile.judge(cid, tier) or {}
     if judge.get("safe_in_copy") is not True:
         return (UNSAFE_REASON, "主人核对裁判和 git 操作的读写、对外访问符合 §2.6 后，"
                                "把 judge.safe_in_copy 设为 true 再跑 verify")
@@ -481,9 +593,10 @@ _PARSE_CACHE: Dict[str, dict] = {}
 
 
 def clear_log_cache() -> None:
-    """Forget cached log bytes, hashes and parses (each CLI command starts empty)."""
+    """Forget cached log bytes, hashes, parses and scoped snapshots (each CLI command starts empty)."""
     _LOG_CACHE.clear()
     _PARSE_CACHE.clear()
+    _SCOPED_CACHE.clear()
 
 
 def _log_read(entry: Optional[dict]) -> Optional[Tuple[bytes, str]]:
@@ -572,7 +685,13 @@ def raw_log_problems(root: Path, receipt: dict) -> List[str]:
     differing = [key for key in RESULT_KEYS if again.get(key) != stored.get(key)]
     if differing:
         return [f"收据里的结果和原始日志重新解析的不一致（{', '.join(differing)}）"]
-    if run.get("timed_out") or again["protocol"] == "unknown" or again.get("parse_errors"):
+    if receipt.get("judge_status") == "deferred":
+        code = deferred_code(receipt.get("judge") or {}, run)
+        blockers = defer_blockers(output.decode("utf-8", "replace"), again) if code is not None else []
+        if code is None or blockers or receipt.get("outcome") != "pending":
+            return ["收据记为延后，但原始日志不支持（退出码不在 defer_exit 里、超时或输出里有失败迹象）"]
+        expected_ok = False  # a deferred run is no evidence either way
+    elif run.get("timed_out") or again["protocol"] == "unknown" or again.get("parse_errors"):
         expected_ok = False  # no evidence is computed for a run that is pending or parse-failed anyway
     else:
         expected_ok = not evidence_problems(again, run.get("exit_code"))
@@ -620,17 +739,29 @@ def _env_mismatch_message(cid: str, old_env: dict, now_env: dict) -> str:
             f"或在当前环境下重跑 agent-ready verify --component {cid}")
 
 
-def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optional[Path] = None) -> dict:
-    judge = profile.judge(cid)
+def unknown_tier_message(profile: Profile, cid: str, tier: str) -> str:
+    return f"组件 {cid} 没有裁判层 {tier}（已登记：{'、'.join(profile.tier_names(cid))}；什么都没跑）"
+
+
+def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optional[Path] = None,
+                     tier: str = DEFAULT_TIER) -> dict:
+    if tier not in profile.tier_names(cid):
+        raise AgentReadyError(unknown_tier_message(profile, cid, tier))
+    judge = profile.judge(cid, tier)
     if not judge_configured(judge):
-        raise AgentReadyError(f"组件 {cid} 没有可运行的 judge.cmd")
+        raise AgentReadyError(f"组件 {cid} 没有可运行的 judge.cmd" + ("" if tier == DEFAULT_TIER else f"（裁判层 {tier}）"))
     commit = gitio.head(root)
     if not commit:
         raise AgentReadyError("仓库还没有提交，无法建副本")
     copy_base(root, work_root)
     started = time.monotonic()
-    receipt = _base_receipt(root, profile, cid, "verify", commit)
-    blocked = _preflight(profile, cid)
+    receipt = _base_receipt(root, profile, cid, "verify", commit, tier)
+    receipt["tier"] = tier
+    receipt["snapshot_scope"] = SNAPSHOT_SCOPE
+    receipt["scoped_snapshot"] = scoped_snapshot(root, profile, cid)
+    if judge.get("defer_exit"):
+        receipt["judge"]["defer_exit"] = list(judge["defer_exit"])
+    blocked = _preflight(profile, cid, tier)
     if blocked:
         receipt["outcome"] = "pending"
         receipt["judge_status"] = "not-run"
@@ -652,7 +783,24 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
     ran["_text"] = text
     receipt["evidence"] = {"ok": False, "problems": ["没有可用的运行结果"]}
     setup = ran.get("setup")
-    if setup and setup["exit_code"] != 0:
+    deferred = None
+    if not (setup and setup["exit_code"] != 0):
+        result = structured_result(root, commit, ran["_text"], ran["run"]["log_sha256"])
+        deferred = deferred_code(judge, ran["run"])
+        blockers = defer_blockers(ran["_text"], result) if deferred is not None else []
+        if blockers:
+            findings.append({"q": "Q3", "blacklist": False,
+                             "text": f"裁判退出延后码 {deferred}，但输出里有失败迹象（{blockers[0]}），不算延后，按失败处理"})
+            deferred = None
+    if deferred is not None:
+        receipt["result"] = result
+        receipt["judge_status"] = "deferred"
+        receipt["outcome"] = "pending"
+        receipt["evidence"] = {"ok": False, "problems": []}
+        _add_pending(receipt, f"裁判延后（退出码 {deferred}，在 judge.defer_exit 里），待重跑",
+                     "等裁判的前提满足（例如宿主机负载降下来）后重跑 verify" +
+                     ("" if tier == DEFAULT_TIER else f" --component {cid} --tier {tier}"))
+    elif setup and setup["exit_code"] != 0:
         receipt["judge_status"] = "not-run"
         if setup["timed_out"]:
             receipt["outcome"] = "pending"
@@ -723,11 +871,14 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             findings.extend(more)
             for reason, how in pending:
                 _add_pending(receipt, reason, how)
-    dirty = [path for _, path in gitio.porcelain_status(root, "no") if path != ".agent-ready/profile.json"]
+    dirty, unrelated = split_changes(root, profile, cid)
     if dirty:
         receipt["dirty"] = True
-        _add_pending(receipt, f"候选含未提交改动（{', '.join(dirty[:3])}），先提交再 verify",
+        _add_pending(receipt, f"候选含被测组件或产品组件的未提交改动（{', '.join(dirty[:3])}），先提交再 verify",
                      "副本跑的是 HEAD，证明不了工作区里的版本；提交后重跑 verify")
+    if unrelated:
+        receipt["unrelated_dirty"] = unrelated[:50]
+        receipt["unrelated_dirty_count"] = len(unrelated)
     if not receipt["cleanup"]["ok"]:
         findings.append({"q": "Q6", "blacklist": False,
                          "text": "副本清理失败：" + "；".join(receipt["cleanup"]["problems"])})
@@ -742,7 +893,10 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
                      head: Optional[str] = None) -> List[str]:
     """Why a verify receipt cannot be used as current evidence; [] when it can (P1-1)."""
     problems: List[str] = []
-    judge = profile.judge(cid) or {}
+    tier = receipt.get("tier", DEFAULT_TIER)
+    if tier not in profile.tier_names(cid):
+        return [f"收据的裁判层 {tier} 已不在 profile 里"]
+    judge = profile.judge(cid, tier) or {}
     setup = receipt.get("setup")
     setup_failed_only = (isinstance(setup, dict) and "run" not in receipt
                          and (bool(setup.get("timed_out")) or setup.get("exit_code") not in (None, 0)))
@@ -781,7 +935,10 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
             problems.append("原始运行日志的哈希对不上")
     if receipt["commit"] != (head or gitio.head(root)):
         problems.append("提交变了")
-    if receipt["snapshot"] != (snapshot or code_snapshot(root, profile)):
+    if receipt.get("snapshot_scope") == SNAPSHOT_SCOPE:
+        if receipt.get("scoped_snapshot") != scoped_snapshot(root, profile, cid):
+            problems.append("快照变了（HEAD，或被测组件、产品组件路径上的索引和改动，或 profile）")
+    elif receipt["snapshot"] != (snapshot or code_snapshot(root, profile)):
         problems.append("快照变了（HEAD、索引、已跟踪文件的改动或 profile）")
     if receipt["judge_key"] != judge_key(judge):
         problems.append("裁判配置变了")
@@ -798,9 +955,11 @@ def receipt_problems(root: Path, profile: Profile, cid: str, receipt: dict, *, s
 
 
 def current_receipt(root: Path, profile: Profile, cid: str, receipts: List[dict], snapshot: str,
-                    head: Optional[str]) -> Tuple[Optional[dict], List[str]]:
-    """Latest verify receipt for the component and why it cannot be used now ([] = usable)."""
-    mine = [r for r in receipts if r.get("kind") == "verify" and r.get("component") == cid]
+                    head: Optional[str], tier: str = DEFAULT_TIER) -> Tuple[Optional[dict], List[str]]:
+    """Latest verify receipt for the component's tier and why it cannot be used now ([] = usable). Receipts
+    without a tier are the default tier's (F4)."""
+    mine = [r for r in receipts if r.get("kind") == "verify" and r.get("component") == cid
+            and r.get("tier", DEFAULT_TIER) == tier]
     if not mine:
         return None, ["没有 verify 收据"]
     latest = mine[-1]

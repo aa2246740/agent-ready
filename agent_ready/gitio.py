@@ -12,7 +12,7 @@ import hashlib
 import os
 import subprocess
 from pathlib import Path, PurePosixPath
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from .errors import AgentReadyError
 
@@ -218,8 +218,27 @@ def porcelain_status(root: Path, untracked: str = "normal") -> List[Tuple[str, s
     return entries
 
 
-def worktrees(root: Path) -> List[Dict[str, str]]:
-    output = text(root, "worktree", "list", "--porcelain") or ""
+def changed_tracked_paths(root: Path) -> List[str]:
+    """Every path of an uncommitted change to tracked files (index or working tree); renames and copies give
+    both the new and the source path (SPEC §2.5.8, F1)."""
+    output = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no")
+    paths: List[str] = []
+    raw_items = output.split(b"\0")
+    index = 0
+    while index < len(raw_items):
+        raw = raw_items[index]
+        index += 1
+        if len(raw) < 4:
+            continue
+        paths.append(os.fsdecode(raw[3:]))
+        if raw[:1] in (b"R", b"C") and index < len(raw_items):
+            paths.append(os.fsdecode(raw_items[index]))
+            index += 1
+    return sorted(set(paths))
+
+
+def parse_worktrees(output: str) -> List[Dict[str, str]]:
+    """Entries of `git worktree list --porcelain` output."""
     found: List[Dict[str, str]] = []
     current: Dict[str, str] = {}
     for line in output.splitlines() + [""]:
@@ -231,6 +250,10 @@ def worktrees(root: Path) -> List[Dict[str, str]]:
         key, _, value = line.partition(" ")
         current[key] = value or "true"
     return found
+
+
+def worktrees(root: Path) -> List[Dict[str, str]]:
+    return parse_worktrees(text(root, "worktree", "list", "--porcelain") or "")
 
 
 def _local_branch(root: Path, name: str) -> bool:
@@ -264,6 +287,16 @@ def registry(root: Path) -> Dict[str, str]:
             "config_sha256": digest.hexdigest()}
 
 
+def config_mentions(root: Path, needle: str) -> bool:
+    """True when the shared config (or config.worktree) contains `needle`, e.g. a copy's directory (F2)."""
+    common = common_dir(root)
+    for name in ("config", "config.worktree"):
+        path = common / name
+        if path.is_file() and os.fsencode(needle) in path.read_bytes():
+            return True
+    return False
+
+
 def _frame(digest, tag: bytes, content: bytes) -> None:
     digest.update(tag)
     digest.update(len(content).to_bytes(8, "big"))
@@ -286,7 +319,7 @@ def evidence_name(root: Path, path: Path, outside_name: str) -> str:
 
 
 def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = (),
-                values: Iterable[Tuple[str, bytes]] = ()) -> str:
+                values: Iterable[Tuple[str, bytes]] = (), keep: Optional[Callable[[str], bool]] = None) -> str:
     """SHA-256 over HEAD, the index, tracked working-tree edits and named evidence files.
 
     Unmodified tracked files are represented by their index blob IDs (from
@@ -295,11 +328,18 @@ def fingerprint(root: Path, extra_files: Iterable[Tuple[str, Path]] = (),
     absolute path, so two checkouts of the same state give the same value.
     """
     digest = hashlib.sha256()
-    _frame(digest, b"version", b"agent-ready-snapshot-v2")
+    _frame(digest, b"version", b"agent-ready-snapshot-v2" if keep is None else b"agent-ready-snapshot-v2-scoped")
     _frame(digest, b"head", (head(root) or "").encode("ascii"))
-    _frame(digest, b"index", git(root, "ls-files", "-s", "-z"))
+    index = git(root, "ls-files", "-s", "-z")
+    if keep is not None:
+        # `<mode> <object> <stage>\t<path>`: only entries on the kept paths (SPEC §2.5.9, F1).
+        index = b"".join(entry + b"\0" for entry in index.split(b"\0")
+                         if entry and keep(os.fsdecode(entry.partition(b"\t")[2])))
+    _frame(digest, b"index", index)
     modified = git(root, "diff", "--name-only", "-z", "--no-renames")
     for raw in sorted(set(modified.split(b"\0")) - {b""}):
+        if keep is not None and not keep(os.fsdecode(raw)):
+            continue
         path = root.joinpath(*_safe_relative(os.fsdecode(raw)).parts)
         _frame(digest, b"modified", raw)
         if path.is_symlink():

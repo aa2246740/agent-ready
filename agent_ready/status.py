@@ -18,7 +18,7 @@ from .docs import (acceptance_table, approval_record, approvals, approved_digest
                    read_pointer, same_pointer, source_readable)
 from .ledger import (_component_values, apply_corrections, downgrades, evidence_checker, fold, ledger_issues,
                      ledger_path, read_events, recent_tasks)
-from .profile import Profile, normalize_relative, resolve, split_pointer
+from .profile import DEFAULT_TIER, Profile, normalize_relative, resolve, split_pointer
 from .state import (atomic_write, format_time, json_text, new_id, parse_time, read_json, repo_state_dir, state_subdir,
                     utc_now)
 from .verify import (code_snapshot, current_receipt, defect_digest, injection_summary, judge_configured, load_receipts,
@@ -38,6 +38,16 @@ SOURCE_EXTENSIONS = {
     ".svelte", ".sql", ".s", ".asm", ".zig", ".nim", ".v", ".vhd", ".sv",
 }
 _CONTRACT = re.compile(r"contract", re.I)
+_TIER_CASE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*):(?!:)(.+)$")
+
+
+def split_tier_case(name: str, tiers: List[str]):
+    """(tier, case) of a machine-judged case name: `<tier>:<case>` when `<tier>` is a registered non-default tier
+    followed by a single colon, else (default, the whole name) (SPEC §2.3, F4)."""
+    match = _TIER_CASE.match(name)
+    if match and match.group(1) != DEFAULT_TIER and match.group(1) in tiers:
+        return match.group(1), match.group(2)
+    return DEFAULT_TIER, name
 _RELEASE_PREFIXES = ("CHANGELOG", "RELEASES", "HISTORY", "NEWS")
 _EXCERPT_WORD = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 BUDGET_KEYS = ("must_read_bytes", "untracked_max", "worktrees_max")
@@ -138,6 +148,7 @@ class Evaluation:
         self._quiz_sources: Optional[Dict[str, dict]] = None
         self.quiz_summary: dict = {"present": False}
         self.used_receipts: List[str] = []
+        self._tier_cache: Dict[tuple, tuple] = {}
         self.human_judgments: dict = {}
         self.issues = ledger_issues(self.raw_events, profile, root)
         self.implicated = set()
@@ -223,10 +234,20 @@ class Evaluation:
                 q.notes.append(f"任务 {task.id} 的引用找不到确切小节：{', '.join(broken)}")
                 ok = False
             elif not cited:
-                q.notes.append(f"任务 {task.id} 的对齐单在批准线以上没有用 `文件#小节` 引用现行约束")
+                q.notes.append(f"任务 {task.id} 的对齐单在批准线以上没有用 `文件#小节` 引用现行约束"
+                               f"（算项目知识出处的：profile.knowledge 登记的文件 {self.knowledge_files()}，"
+                               "用反引号或链接写成 `文件#小节`，小节标题一字不差）")
                 ok = False
         if ok:
             q.level = IN_USE
+
+    def knowledge_files(self) -> str:
+        files = []
+        for pointer in (self.profile.data.get("knowledge") or {}).values():
+            path = split_pointer(pointer)[0] if isinstance(pointer, str) else ""
+            if path and path not in files:
+                files.append(path)
+        return "、".join(files) or "（空）"
 
     def q2(self, cid: str, q: Question, findings: List[dict]) -> None:
         records = self.profile.data.get("alignment_records") or ""
@@ -377,7 +398,10 @@ class Evaluation:
             return None
         if receipt.get("outcome") != "ran" or not (receipt.get("evidence") or {}).get("ok"):
             js = receipt.get("judge_status")
-            if js == "not-run" or "run" not in receipt:
+            if js == "deferred":
+                q.notes.append(f"裁判延后（退出码 {(receipt.get('run') or {}).get('exit_code')}，在 judge.defer_exit 里），"
+                               "待重跑 verify")
+            elif js == "not-run" or "run" not in receipt:
                 setup = receipt.get("setup") or {}
                 if setup.get("timed_out"):
                     q.notes.append("裁判没跑：setup_cmd 超时")
@@ -501,13 +525,69 @@ class Evaluation:
                     if name not in names:
                         q.notes.append(f"任务 {task.id} 交付说明第 1 项没写机器判条目的用例名 `{name}`")
                         ok = False
-            missing = [n for n in names if n not in passed]
+            missing = []
+            for name in names:
+                tier, case = split_tier_case(name, self.profile.tier_names(cid))
+                if tier == DEFAULT_TIER:
+                    if name not in passed:
+                        missing.append(name + self.tier_hint(cid, name))
+                    continue
+                tier_passed, problem = self.tier_passed(cid, tier, receipt, findings, pending)
+                if problem:
+                    q.notes.append(f"任务 {task.id} 的机器判条目 `{name}` 要用 {tier} 层的收据，但{problem}")
+                    ok = False
+                elif case not in tier_passed:
+                    q.notes.append(f"任务 {task.id} 的机器判条目不在 {tier} 层的通过名单里：{case}")
+                    ok = False
             if missing:
                 q.notes.append(f"任务 {task.id} 的机器判条目不在通过名单里：{', '.join(missing)}")
                 ok = False
         if ok:
             q.level = IN_USE
         return receipt
+
+    def tier_hint(self, cid: str, name: str) -> str:
+        """For a default-tier name that looks like `<tier>:<case>` with an unregistered tier (F4)."""
+        match = _TIER_CASE.match(name)
+        if not match:
+            return ""
+        return (f"（`{match.group(1)}` 不是组件 {cid} 登记的裁判层，已登记：{'、'.join(self.profile.tier_names(cid))}；"
+                "冒号前不是登记的层名时，整串按默认层的用例名找）")
+
+    def tier_passed(self, cid: str, tier: str, default_receipt: dict, findings: List[dict],
+                    pending: List[dict]):
+        """(passed names, problem) of a tier's latest receipt; it must be usable, ran clean and share the default
+        receipt's commit and snapshot, so receipts of different commits are never combined (SPEC §2.3, F4)."""
+        key = (cid, tier)
+        if key in self._tier_cache:
+            return self._tier_cache[key]
+        receipt, problems = current_receipt(self.root, self.profile, cid, self.receipts, self.code_snapshot,
+                                            self.head, tier)
+        answer = (set(), None)
+        if receipt is None:
+            answer = (set(), f"没有 {tier} 层的 verify 收据（verify --component {cid} --tier {tier}）")
+        elif problems:
+            answer = (set(), f"{tier} 层最新的收据不能用：" + "；".join(problems))
+        else:
+            self.used_receipts.append(receipt["id"])
+            for finding in receipt.get("findings") or []:
+                if finding.get("q") in ("Q3", "Q6"):
+                    findings.append(dict(finding, receipt=receipt["id"]))
+            for item in receipt.get("pending") or []:
+                self.add_pending(cid, "Q3", item, pending, receipt["id"])
+            if receipt.get("commit") != default_receipt.get("commit") or \
+                    receipt.get("snapshot") != default_receipt.get("snapshot"):
+                answer = (set(), f"{tier} 层的收据和默认层的收据不是同一个提交、同一个快照，不能拼在一起")
+            elif any(f.get("blacklist") for f in receipt.get("findings") or []):
+                answer = (set(), f"{tier} 层的收据命中掩盖式做法黑名单")
+            elif receipt.get("outcome") != "ran" or not (receipt.get("evidence") or {}).get("ok"):
+                answer = (set(), f"{tier} 层的收据没有跑通（{receipt.get('judge_status') or receipt.get('outcome')}）")
+            elif receipt.get("pending"):
+                answer = (set(), f"{tier} 层的收据还有待证")
+            else:
+                answer = (set(receipt["result"]["passed"]), None)
+        self._tier_cache[key] = answer
+        return answer
 
     def review_problem(self, source: str, bound: dict) -> Optional[str]:
         """A review line counts once its record reads back and still matches what deliver bound (r6 ruling 6)."""

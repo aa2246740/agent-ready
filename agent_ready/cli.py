@@ -13,7 +13,7 @@ from . import entropy as entropy_mod
 from . import gaps as gaps_mod
 from . import ledger, scaffold, status as status_mod, verify as verify_mod
 from .errors import AgentReadyError
-from .profile import PROFILE_RELATIVE, load_profile, profile_path, profile_path_problems, validate_profile_data
+from .profile import DEFAULT_TIER, PROFILE_RELATIVE, load_profile, profile_path, profile_path_problems, validate_profile_data
 from .state import ensure_outside, json_text, read_json, write_file
 
 
@@ -79,6 +79,8 @@ def cmd_verify(args) -> int:
     root = gitio.repo_root(args.repo)
     profile = load_profile(root)
     work_root = Path(args.copy_root) if args.copy_root else None
+    if args.tier is not None and args.inject:
+        raise AgentReadyError("--tier 不能和 --inject 一起用（注入只用默认层）")
     if args.inject:
         receipt = verify_mod.inject(root, profile, args.inject, not_applicable=args.not_applicable,
                                     evidence=args.evidence, by=args.by, work_root=work_root)
@@ -102,27 +104,35 @@ def cmd_verify(args) -> int:
     unknown = [cid for cid in wanted or [] if cid not in profile.components]
     if unknown:
         raise AgentReadyError(f"profile 里没有组件：{', '.join(unknown)}（什么都没跑）")
+    tier = args.tier if args.tier is not None else DEFAULT_TIER
+    if args.tier is not None:
+        if not wanted or len(wanted) != 1:
+            raise AgentReadyError("--tier 要配合正好一个 --component 使用（什么都没跑）")
+        if tier not in profile.tier_names(wanted[0]):
+            raise AgentReadyError(verify_mod.unknown_tier_message(profile, wanted[0], tier))
     receipts = []
     for cid, component in profile.components.items():
         if wanted and cid not in wanted:
             continue
         if component.get("type") is None:
             continue
-        if not verify_mod.judge_configured(component.get("judge")):
+        if not verify_mod.judge_configured(profile.judge(cid, tier)):
             if not args.json:
-                print(f"{cid}：没有可运行的 judge.cmd，Q3 为“无”")
+                print(f"{cid}：没有可运行的 judge.cmd，Q3 为“无”" if tier == DEFAULT_TIER
+                      else f"{cid}：裁判层 {tier} 没有可运行的 judge.cmd")
             continue
-        receipts.append(verify_mod.verify_component(root, profile, cid, work_root=work_root))
+        receipts.append(verify_mod.verify_component(root, profile, cid, work_root=work_root, tier=tier))
     if args.json:
         _print_json(receipts)
     else:
         status_words = {"not-run": "裁判没跑", "exec-failed": "执行失败",
-                        "parse-failed": "解析失败", "ran": "跑通"}
+                        "parse-failed": "解析失败", "ran": "跑通", "deferred": "延后，待重跑"}
         for receipt in receipts:
             passed = len((receipt.get("result") or {}).get("passed", []))
             js = receipt.get("judge_status")
             tag = f"（{status_words.get(js, js)}）" if js else ""
-            line = f"{receipt['component']}：{receipt['outcome']}{tag}，通过 {passed} 个用例"
+            layer = "" if receipt.get("tier", DEFAULT_TIER) == DEFAULT_TIER else f"（裁判层 {receipt['tier']}）"
+            line = f"{receipt['component']}{layer}：{receipt['outcome']}{tag}，通过 {passed} 个用例"
             if receipt.get("run"):
                 line += f"，耗时 {receipt['run']['elapsed_s']} 秒"
             print(line + f"（收据 {receipt['id']}）")
@@ -131,6 +141,12 @@ def cmd_verify(args) -> int:
             for finding in receipt.get("findings") or []:
                 tag = "（黑名单）" if finding.get("blacklist") else ""
                 print(f"  发现 {finding['q']}{tag}：{finding['text']}")
+            if receipt.get("unrelated_dirty"):
+                count = receipt.get("unrelated_dirty_count", len(receipt["unrelated_dirty"]))
+                print(f"  无关的未提交改动（不影响结论）：{', '.join(receipt['unrelated_dirty'][:5])}"
+                      + (f" 等 {count} 个" if count > 5 else ""))
+            for change in (receipt.get("cleanup") or {}).get("environment_changes") or []:
+                print(f"  环境变化（不算 Q6）：{change}")
     if any(not (r.get("cleanup") or {"ok": True})["ok"] for r in receipts):
         print("错误：副本清理失败，见收据的 cleanup 字段", file=sys.stderr)
         return 3
@@ -382,6 +398,7 @@ def parser() -> argparse.ArgumentParser:
     verify.add_argument("--evidence", metavar="PATH", help="配合 --not-applicable：能回读的证据文件（必填）")
     verify.add_argument("--by", help="配合 --not-applicable：谁做的这个判定（必填）")
     verify.add_argument("--copy-root", help="副本放在哪个目录下（默认系统临时目录，必须在仓库外）")
+    verify.add_argument("--tier", help="只跑这个裁判层（judge.tiers 里登记的层名；默认层叫 default），要配合一个 --component")
     verify.set_defaults(func=cmd_verify)
 
     sub.add_parser("entropy", parents=[common], help="熵账（确定性的项）").set_defaults(func=cmd_entropy)

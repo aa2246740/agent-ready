@@ -24,7 +24,9 @@ TOP_REQUIRED = ("version", "components", "must_read", "knowledge", "authority",
 COMPONENT_REQUIRED = ("id", "paths", "type", "product", "risk")
 COMPONENT_OPTIONAL = ("exclude_paths", "judge", "human_residuals", "interfaces_with")
 JUDGE_REQUIRED = ("cmd", "timeout_s", "setup_cmd", "env", "gaps")
-JUDGE_OPTIONAL = ("safe_in_copy",)
+JUDGE_OPTIONAL = ("safe_in_copy", "defer_exit")
+TIERS_KEY = "tiers"
+DEFAULT_TIER = "default"
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -119,11 +121,11 @@ def _string_list(value, label: str, problems: Problems) -> List[str]:
     return list(value)
 
 
-def _judge(judge, label: str, problems: Problems) -> None:
+def _judge(judge, label: str, problems: Problems, *, tier: bool = False) -> None:
     if not isinstance(judge, dict):
         problems.add(f"{label}: 必须是对象 {{cmd, timeout_s, setup_cmd, env, gaps}}")
         return
-    _unknown(judge, JUDGE_REQUIRED + JUDGE_OPTIONAL, label, problems)
+    _unknown(judge, JUDGE_REQUIRED + JUDGE_OPTIONAL + (() if tier else (TIERS_KEY,)), label, problems)
     for key in JUDGE_REQUIRED:
         if key not in judge:
             problems.add(f"{label}.{key}: 缺少字段")
@@ -147,6 +149,24 @@ def _judge(judge, label: str, problems: Problems) -> None:
         _pointer(judge["gaps"], f"{label}.gaps", problems, allow_empty=True)
     if "safe_in_copy" in judge and not isinstance(judge["safe_in_copy"], bool):
         problems.add(f"{label}.safe_in_copy: 必须是布尔值（由主人确认）")
+    if "defer_exit" in judge:
+        codes = judge["defer_exit"]
+        if not isinstance(codes, list) or not all(
+                isinstance(code, int) and not isinstance(code, bool) and 1 <= code <= 255 for code in codes):
+            problems.add(f"{label}.defer_exit: 必须是 1 到 255 的整数列表（延后退出码，不能含 0）")
+        elif len(set(codes)) != len(codes):
+            problems.add(f"{label}.defer_exit: 有重复的退出码")
+    if not tier and TIERS_KEY in judge:
+        tiers = judge[TIERS_KEY]
+        if not isinstance(tiers, dict):
+            problems.add(f"{label}.tiers: 必须是对象 {{<层名>: {{cmd, timeout_s, setup_cmd, env, gaps}}}}")
+            return
+        for name, item in tiers.items():
+            if name == DEFAULT_TIER:
+                problems.add(f"{label}.tiers.{name}: 层名 default 留给 judge 本身（默认层），换一个名字")
+            elif not _ID.fullmatch(name):
+                problems.add(f"{label}.tiers: 层名必须是字母数字开头的标识（可含 . _ -）：{name!r}")
+            _judge(item, f"{label}.tiers.{name}", problems, tier=True)
 
 
 def _component(component, index: int, problems: Problems) -> Optional[str]:
@@ -354,6 +374,10 @@ def _pointers(data: dict):
         judge = component.get("judge")
         if isinstance(judge, dict):
             yield f"{label}.judge.gaps", judge.get("gaps")
+            tiers = judge.get(TIERS_KEY)
+            for name, item in tiers.items() if isinstance(tiers, dict) else []:
+                if isinstance(item, dict):
+                    yield f"{label}.judge.tiers.{name}.gaps", item.get("gaps")
         residuals = component.get("human_residuals")
         for index, residual in enumerate(residuals if isinstance(residuals, list) else []):
             if isinstance(residual, dict):
@@ -413,8 +437,19 @@ class Profile:
     def residual_names(self, cid: str) -> List[str]:
         return [r["name"] for r in self.components[cid].get("human_residuals") or []]
 
-    def judge(self, cid: str) -> Optional[dict]:
-        return self.components[cid].get("judge")
+    def judge(self, cid: str, tier: str = DEFAULT_TIER) -> Optional[dict]:
+        """The judge of one tier; the component's own `judge` is the default tier (SPEC §2.1, F4)."""
+        judge = self.components[cid].get("judge")
+        if tier == DEFAULT_TIER or not isinstance(judge, dict):
+            return judge if tier == DEFAULT_TIER else None
+        tiers = judge.get(TIERS_KEY)
+        return tiers.get(tier) if isinstance(tiers, dict) else None
+
+    def tier_names(self, cid: str) -> List[str]:
+        """Registered tiers of a component, default first."""
+        judge = self.components[cid].get("judge")
+        tiers = judge.get(TIERS_KEY) if isinstance(judge, dict) else None
+        return [DEFAULT_TIER] + (sorted(tiers) if isinstance(tiers, dict) else [])
 
     @property
     def budgets(self) -> dict:
