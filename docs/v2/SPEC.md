@@ -1,6 +1,6 @@
 # agent-ready v2 规格（定稿 v0.8）
 
-**状态**：**定稿（v0.8.3）**，v0.8.3 加 F5（收据可按 `judge.inputs` 的内容判断是否仍有效，见 §2.1、§2.5 第 11 条）和一处环境变量提示；v0.8.2 收进 projectRicoh 试点暴露的四处工具问题（F1 未提交改动按路径判、F2 清理只核对自己的副本、F3 裁判的延后退出码、F4 多个裁判层），见 §2.1、§2.3、§2.5 和附录 B、C；v0.8.1 只改副本做法（实现复审 P0-1）。council 共 7 轮，Fable 9.0、Neon 9.0 满意；Sol 9.0，写明补上 `contact.components` 后可以开工，本稿已经照它的原文补上。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
+**状态**：**定稿（v0.8.4）**，v0.8.4 是推送前的易用性打磨：裁判可以直接用 `unittest -v`，`init` 起草得更完整，提示和报错更直白，见 §7.5；v0.8.3 加 F5（收据可按 `judge.inputs` 的内容判断是否仍有效，见 §2.1、§2.5 第 11 条）和一处环境变量提示；v0.8.2 收进 projectRicoh 试点暴露的四处工具问题（F1 未提交改动按路径判、F2 清理只核对自己的副本、F3 裁判的延后退出码、F4 多个裁判层），见 §2.1、§2.3、§2.5 和附录 B、C；v0.8.1 只改副本做法（实现复审 P0-1）。council 共 7 轮，Fable 9.0、Neon 9.0 满意；Sol 9.0，写明补上 `contact.components` 后可以开工，本稿已经照它的原文补上。分支 `v2/spec`，只在本地。每条意见怎么处理的，记在 `docs/v2/REVIEW_LOG.md`。
 
 **作者**：projectRicoh 统筹（Claude Opus 5.5），2026-11-23。
 
@@ -392,6 +392,33 @@ agent 交出的东西（现场单、代码、文档）有错，主人照着做�
    没有对应来源的题，按必读文件判，并注明。这一项由模型判，报告里写清楚。
 3. **通过标准**：第 3 题和第 4 题必须答对，总分至少 4/5。另外记下读入了多少字节。
 
+### 7.5 通过名单的格式和上手体验（v0.8.4）
+
+1. **裁判输出的三种格式**。裁判进程的 stdout 和 stderr 合在同一份日志里，按先后顺序读，所以 unittest 写在 stderr 的结果和测试自己写到 stdout 的内容都在里面。工具按下面的顺序认格式，认出一种就不再试别的：pytest → PASS 行 → `unittest -v`。
+   - **PASS 行**：用例名要写成 `相对路径::用例`（例如 `tests/test_calc.py::add_negative`），否则这张收据记待证。
+   - **`unittest -v`**（`python3 -m unittest discover -s <目录> -v` 这种）：
+     - 结果行：`<方法> (<模块>.<类>) ... <结果>`（Python 3.10 及以前）或 `<方法> (<模块>.<类>.<方法>) ... <结果>`（3.11 起），两种都认。`<结果>` 只认 `ok`、`FAIL`、`ERROR`、`skipped <原因>`、`expected failure`、`unexpected success`。只有 `ok` 算通过；跳过、`expected failure`、`unexpected success` 都不算通过。
+     - 测试有文档字符串时，结果在下一行（`<文档第一行> ... <结果>`）；测试自己打印的内容把结果挤到下一行时，单独一行的结果归给前面那条还没有结果的用例。结果认不出的用例既不算通过也不算失败，记待证。
+     - 子测试：3.11 起逐条打出失败的子测试（`  <方法> (…) (<参数>) ... FAIL`），3.10 及以前不打；两种情况下，后面详情里的 `FAIL: <方法> (…)`、`ERROR: <方法> (…)`、`UNEXPECTED SUCCESS: <方法> (…)` 标题行都算数，出现在标题里的用例一律不算通过。
+     - 收集数取 `Ran N tests in …` 那一行，必须还有它后面的 `OK` 或 `FAILED (…)` 汇总行。缺了任何一行（比如跑到一半崩溃），按解析失败处理，不算通过。结果行数和 N 对不上、汇总行里的失败数或错误数和详情标题数对不上、汇总写 `OK` 却有失败，这次运行的证据作废。
+     - 没加 `-v`（只有点号）时，记待证“要加 -v”。
+     - 用例名：模块名按点号换成路径，在候选提交已跟踪的 `.py` 文件里找“以这个路径结尾”的文件；正好一个时写成 `路径.py::类::方法`。一个都没有或不止一个，这条用例不算通过，记待证并写明是哪个模块、找到几个。
+   - 注入测试的定向运行要求裁判按 `AGENT_READY_CASE` 只跑一条；`unittest discover` 做不到，注入照旧记待证。
+2. **`init` 起草**：
+   - 有 `tests/` 或 `test/` 目录、没有 pytest 配置、而且有 `test_*.py` 时，`judge.cmd` 直接写成 `python3 -m unittest discover -s <目录> -v`（不带 TODO）。
+   - `tests/`、`test/` 和唯一一个相邻的 Python 包（顶层目录里有 `__init__.py` 或 `.py` 文件）合成一个组件；判断不了就单独列成组件，`id` 写 TODO 让主人确认。
+   - `type` 的 TODO 写明“选 null 时删掉 judge 字段”；`knowledge` 的 TODO 写明“必填，没有专门文档就指向 README.md”；`alignment_records` 的 TODO 写明“仓库内的相对目录，建议加进 .gitignore”。
+   - `budgets` 按当前仓库实测值加余量直接写好：必读体积取实测的两倍、最少 20000 字节；未跟踪条目取实测加 20、最少 50；worktree 取实测加 3、最少 5。
+3. **`validate`**：`judge.safe_in_copy` 不是 `true` 时给一条提醒（不算错误），提醒里附核对清单：裁判只读写副本目录和它的临时目录；不联网，或者只访问主人同意的地址；不推送、不发布、不改远端；不碰真实设备、用户数据和付费资源；`setup_cmd` 也一样。
+4. **`status`**：
+   - 文本输出的第一行打印状态目录；`--report` 的路径可以省，省了就写到 `<状态目录>/report.md`。
+   - Q4 的注入说明写成“取 N 个：拦住 a、没拦住 b、未做 c”。
+   - 必读体积在预算内时，Q5 的短板只写“跑冷启动测验”，不再叫人压缩必读文件。
+5. **`verify`** 的摘要打印裁判命令第一个词在裁判 PATH 里实际找到的程序（相当于 `which`），找不到就写“找不到”。
+6. **报错**：CLI 的报错都用中文；不在 Git 仓库里时提示用 `--repo <路径>`。批准行写错时，报错里给出一行“应该写成这样”的样例。
+7. **退出码**：0 通过；1 有待证、发现或失败；2 参数、profile 或仓库错误，什么都没跑；3 副本清理核对失败。
+8. `record defect` 的 `--path` 写验收表里那一条的“条目”原文，`--q` 只认 `Q1` 到 `Q7`。
+
 ---
 
 ## 8. v2 自己的验收
@@ -471,7 +498,7 @@ v2.0 以**试点版**发布。在真实任务上测过主人用时之前，不�
   "knowledge": {"constraints": "docs/FIELD_FACTS.md", "decisions": "decisions.tsv"},
   "authority": {"source": "AGENTS.md#底线", "gates": [".git/hooks/pre-push"]},
   "alignment_records": "research/takeover_20261111/local/",
-  "temp_roots": ["/Volumes/Workspace/Scratch/tmp/projectricoh"],
+  "temp_roots": ["/path/to/scratch/projectricoh"],
   "budgets": {"must_read_bytes": 40000, "untracked_max": 50, "worktrees_max": 5}
 }
 ```
