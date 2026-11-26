@@ -782,7 +782,7 @@ def _env_mismatch_message(cid: str, old_env: dict, now_env: dict) -> str:
     if differing and differing <= declared:
         # Only variables the judge needs (judge.env) differ: the receipt is fine, the status shell is not.
         return (f"只差裁判需要的环境变量{detail}：请用和 verify 相同的环境变量运行 status"
-                f"（例如先设置 {', '.join(sorted(differing))}），不必重跑 verify；"
+                f"（例如先设置 {', '.join(sorted(differing))}），环境这一项不用重跑 verify；"
                 f"要换环境就在当前环境下重跑 agent-ready verify --component {cid}")
     return (f"声明的环境变了{detail}；请用与运行 verify 时相同的环境变量再运行 status，"
             f"或在当前环境下重跑 agent-ready verify --component {cid}")
