@@ -20,6 +20,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from spec_guard import HOW_TO_RUN, guard_problems, spec_versions
 from support import CALC_BUGGY, CALC_FIXED, PY, ROOT, RepoTestCase, base_profile, judge
 from test_assess_skill import FORBIDDEN
 from test_status import ALIGNMENT, StatusTestCase
@@ -63,14 +64,18 @@ class PostBlindItem1DocsTest(unittest.TestCase):
         # SPEC.md must match 1ca507a byte-for-byte EXCEPT the one approved §5.2 contact-priority sentence.
         spec_text = SPEC.read_text(encoding="utf-8")
         self.assertIn(self.CONTACT_PRIORITY, spec_text)
-        # The post-blind fix (da71500) changed SPEC.md only by that sentence. Later rounds (pilot fixes v0.8.2+)
-        # edit SPEC.md on purpose, so the comparison is between the two historical commits, not the working file.
+        # The post-blind fix (da71500) changed SPEC.md only by that sentence; from da71500 on, every version up to
+        # the working file may only grow, except the registered lines (a2 item 2, tests/spec_guard.py).
+        # Without the history this fails with how to run it; it never passes silently and never skips.
         shows = [subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:docs/v2/SPEC.md"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False) for rev in ("1ca507a", "da71500")]
-        if all(res.returncode == 0 for res in shows):
-            base_spec, fixed_spec = (res.stdout.decode("utf-8") for res in shows)
-            self.assertEqual(fixed_spec.replace("\n" + self.CONTACT_PRIORITY + "\n\n", "\n", 1), base_spec,
-                             "the post-blind fix must only add the approved §5.2 priority sentence to SPEC.md")
+        versions, how = spec_versions(ROOT)
+        if versions is None or not all(res.returncode == 0 for res in shows):
+            self.fail(how or HOW_TO_RUN.format(why="没有提交 1ca507a"))
+        base_spec, fixed_spec = (res.stdout.decode("utf-8") for res in shows)
+        self.assertEqual(fixed_spec.replace("\n" + self.CONTACT_PRIORITY + "\n\n", "\n", 1), base_spec,
+                         "the post-blind fix must only add the approved §5.2 priority sentence to SPEC.md")
+        self.assertEqual(guard_problems(versions), [])
 
     def test_adv_pb_6_accept_r1_align_and_spec_clarifications(self):
         align = ALIGN_SKILL.read_text(encoding="utf-8")

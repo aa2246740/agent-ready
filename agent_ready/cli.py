@@ -74,6 +74,15 @@ def cmd_validate(args) -> int:
                     layer = "" if tier == DEFAULT_TIER else f" 裁判层 {tier}"
                     warnings.append(f"组件 {cid}{layer} 的 judge.safe_in_copy 不是 true，verify 会拒跑。"
                                     f"{SAFE_IN_COPY_CHECKLIST}都确认了再改成 true")
+        for cid, component in profile.components.items():
+            for tier in profile.tier_names(cid):
+                inputs = verify_mod.judge_inputs(profile.judge(cid, tier))
+                uncovered = verify_mod.uncovered_paths(component["paths"], inputs)
+                if inputs and uncovered:
+                    layer = "" if tier == DEFAULT_TIER else f" 裁判层 {tier}"
+                    warnings.append(f"组件 {cid}{layer} 登记了 judge.inputs，但没覆盖组件自己的路径 {', '.join(uncovered)}："
+                                    "改这些路径不会让这一层的收据失效。要它们参与判断，就把它们加进 inputs"
+                                    "（符号链接只哈希链接本身，不跟进去）")
         tracked = gitio.tracked_files(root)
         for cid, component in profile.components.items():
             for item in component["paths"]:

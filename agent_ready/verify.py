@@ -139,6 +139,17 @@ SNAPSHOT_SCOPE = "components"
 INPUTS_SCOPE = "inputs"
 
 
+def uncovered_paths(paths: List[str], inputs: List[str]) -> List[str]:
+    """Component paths that no `judge.inputs` entry equals or contains (a2 item 3: the validate reminder)."""
+    found = []
+    for item in paths:
+        path = normalize_relative(item).rstrip("/")
+        if not any(path == entry.rstrip("/") or path.startswith(entry.rstrip("/") + "/") or entry.rstrip("/") in ("", ".")
+                   for entry in inputs):
+            found.append(item)
+    return found
+
+
 def judge_inputs(judge: Optional[dict]) -> List[str]:
     """`judge.inputs`, normalized (SPEC §2.5.11, F5); [] when the tier registers none."""
     items = judge.get("inputs") if isinstance(judge, dict) else None
@@ -206,9 +217,9 @@ def split_changes(root: Path, profile: Profile, cid: str, inputs: Optional[List[
     return related, unrelated
 
 
-_FAIL_SIGN = re.compile(r"^(?:FAIL|ERROR|FAILED|SUBFAILED(?:\[[^\]]*\])?)(?:\s|$)"
-                        r"|\s(?:FAILED|ERROR)(?:\s|\[|$)"
-                        r"|(?<![\w.-])[1-9][0-9]* (?:failed|errors?)\b")
+_FAIL_SIGN = re.compile(r"^(?:FAIL|ERROR|FAILED|SUBFAILED(?:\[[^\]]*\])?)(?:\s|:|$)"
+                        r"|\s(?:FAILED|ERROR)(?:\s|\[|:|$)"
+                        r"|(?<![\w.-])[1-9][0-9]* (?:failed|failing|errors?)\b")  # `N failing`: mocha (a2 item 1)
 
 
 def defer_blockers(text: str, result: dict) -> List[str]:
@@ -289,7 +300,38 @@ def rerun_findings(judge: dict, copy: Optional[Path], read=None) -> List[str]:
     return findings
 
 
-def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict], List[Tuple[str, str]]]:
+_UT_PREFIX = re.compile(r"^(.*?)\s-m\s+unittest\b")
+_UT_START = re.compile(r"(?:^|\s)(?:-s|--start-directory)(?:\s+|=)(\S+)")
+_UT_PATTERN = re.compile(r"(?:^|\s)(?:-p|--pattern)(?:\s+|=)(\S+)")
+_UT_POSITIONAL = re.compile(r"\bunittest\s+discover\s+([^-\s]\S*)")
+
+
+def unittest_hint(root: Optional[Path], commit: Optional[str], cmd: str) -> str:
+    """A rewrite that works for this directory (SPEC §7.5 item 1, a2 item 4): `-t .` only when the discover
+    start directory has `__init__.py`; without one `-t .` fails ("Start directory is not importable"), so the
+    hint lists the files instead (the module name then carries the directory)."""
+    cmd = (cmd or "").strip()
+    prefix_match = _UT_PREFIX.match(cmd)
+    prefix = prefix_match.group(1).strip() if prefix_match and prefix_match.group(1).strip() else "python3"
+    start_match = _UT_START.search(cmd) or _UT_POSITIONAL.search(cmd)
+    start = normalize_relative(start_match.group(1).strip("'\"")) if start_match else "."
+    start = "" if start in (".", "") else start.rstrip("/")
+    pattern_match = _UT_PATTERN.search(cmd)
+    pattern = pattern_match.group(1).strip("'\"") if pattern_match else "test*.py"
+    init = f"{start}/__init__.py" if start else "__init__.py"
+    shown = start or "."
+    has_init = bool(root and commit) and init in _tracked_py(root, commit)
+    if has_init:
+        return (f"discover 的起点 {shown} 有 __init__.py：加 -t . 让模块名从仓库根算、带上目录，"
+                f"例如 `{cmd} -t .`；或改名避免重名，然后重跑 verify")
+    listed = f"{start}/{pattern}" if start else pattern
+    return (f"discover 的起点 {shown} 没有 __init__.py，加 -t . 会报 Start directory is not importable。"
+            f"改成直接列出文件，模块名就带上目录：`{prefix} -m unittest -v {listed}`"
+            f"（子目录里的测试也要列上）；或者给 {shown} 补上 __init__.py 再加 -t .；或改名避免重名，然后重跑 verify")
+
+
+def output_findings(profile: Profile, cid: str, parsed: dict, root: Optional[Path] = None,
+                    commit: Optional[str] = None, cmd: str = "") -> Tuple[List[dict], List[Tuple[str, str]]]:
     """Blacklist hits visible in a judge run (§2.6.4, §8.5); also pending (reason, how) items."""
     findings: List[dict] = []
     pending: List[Tuple[str, str]] = []
@@ -321,7 +363,7 @@ def output_findings(profile: Profile, cid: str, parsed: dict) -> Tuple[List[dict
     for entry in parsed.get("unmapped") or []:
         found = "一个都没找到" if not entry["matches"] else f"找到 {entry['matches']} 个"
         pending.append((f"unittest 的模块 {entry['module']} 对不上已跟踪的 .py 文件（{found}），它的用例不算通过",
-                        "让 discover 的起点能唯一确定文件（例如加 -t . 让模块名带上目录），或改名避免重名后重跑 verify"))
+                        unittest_hint(root, commit, cmd)))
     if parsed.get("conflicting"):
         findings.append({"q": "Q3", "blacklist": False,
                          "text": f"同一用例报了两种结果，不算通过：{', '.join(parsed['conflicting'][:5])}"})
@@ -994,7 +1036,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
                 excerpt = f"：{err['line']}" if err.get("line") else ""
                 _add_pending(receipt, f"解析失败（{loc}）：{err['reason']}{excerpt}",
                              "核对该行格式；确认 judge.cmd 输出完整通过名单和汇总行（如 pytest -q -rA 或 -v）后重跑 verify")
-            more, pending = output_findings(profile, cid, result)
+            more, pending = output_findings(profile, cid, result, root, commit, judge.get("cmd") or "")
             findings.extend(more)
             for reason, how in pending:
                 _add_pending(receipt, reason, how)
@@ -1016,7 +1058,7 @@ def verify_component(root: Path, profile: Profile, cid: str, *, work_root: Optio
             receipt["evidence"] = {"ok": not problems, "problems": problems}
             for text in problems:
                 findings.append({"q": "Q3", "blacklist": False, "text": f"证据作废：{text}"})
-            more, pending = output_findings(profile, cid, result)
+            more, pending = output_findings(profile, cid, result, root, commit, judge.get("cmd") or "")
             findings.extend(more)
             for reason, how in pending:
                 _add_pending(receipt, reason, how)

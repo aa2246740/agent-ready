@@ -13,6 +13,7 @@ from typing import Dict, List, Optional
 from . import entropy as entropy_mod
 from . import gitio
 from . import authority as authority_mod
+from .claims import unsourced_claims
 from .docs import (acceptance_table, approval_record, approvals, approved_digest, cites_any, delivery_section,
                    item_is_empty, judge_lines, line_sha256, pointer_digest, pointer_exists, pointer_section,
                    read_pointer, same_pointer, source_readable)
@@ -1241,6 +1242,30 @@ def shortfalls(profile: Profile, components: List[dict], tasks: dict, events: Li
     return items
 
 
+CLAIM_HOW = "写上出处（反引号里的 `文件#小节`、提交号、收据号或链接），或者改成“待证：<怎么证>”"
+
+
+def alignment_claims(root: Path, tasks: dict) -> List[dict]:
+    """Unsourced conclusions above the approval line of every non-inline task's record (SPEC §4.3 item 8,
+    §7.5 item 4): a reminder only; it never changes a level, a pending item, a shortfall or `record`."""
+    found: List[dict] = []
+    seen = set()
+    for task in sorted(tasks.values(), key=lambda t: (t.first_at or "", t.first_order, t.id)):
+        if task.start is None or task.inline is not False or not task.alignment_ref:
+            continue
+        path_part = split_pointer(task.alignment_ref)[0]
+        if not path_part or path_part in seen:
+            continue
+        seen.add(path_part)
+        content = read_pointer(root, task.alignment_ref)
+        if content is None:
+            continue
+        for hit in unsourced_claims(content):
+            found.append({"task": task.id, "file": path_part, "line": hit["line"], "text": hit["text"],
+                          "words": hit["words"]})
+    return found
+
+
 def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> dict:
     evaluation = Evaluation(root, profile, quiz_path)
     gates = gate_status(root, profile)
@@ -1267,6 +1292,7 @@ def evaluate(root: Path, profile: Profile, quiz_path: Optional[Path] = None) -> 
                                  evaluation.entropy_now["findings"], evaluation.evidence_check, gates=gates,
                                  must_read_within_budget=_must_read_within(profile, evaluation.entropy_now)),
         "ledger_problems": list(dict.fromkeys(issue["text"] for issue in evaluation.issues)),
+        "alignment_claims": alignment_claims(root, evaluation.tasks),
         "downgrades": downgrades(evaluation.raw_events, evaluation.evidence_check),
         "manual_not_applicable": manual_not_applicable(root, evaluation.receipts),
         "injection": {"experimental": True, "counts_toward_levels": False,
@@ -1382,6 +1408,12 @@ def render(report: dict) -> str:
             state = "" if row["valid"] else "（依据不见了或变了，顺延失效）"
             lines.append(f"  缺陷 {row['defect']}（{row['component']}）：by {row['by']}，reason {row['reason']}，"
                          f"evidence {row['evidence']}{state}")
+    if report.get("alignment_claims"):
+        lines.append("")
+        lines.append(f"对齐单里没写出处的定论（{len(report['alignment_claims'])} 条，只是提醒：不改任何一问的状态，不拦记账）")
+        for item in report["alignment_claims"]:
+            lines.append(f"  任务 {item['task']} {item['file']}:{item['line']}：{item['text']}")
+        lines.append(f"  改法：{CLAIM_HOW}")
     if report["ledger_problems"]:
         lines.append("")
         lines.append("结果账问题")
@@ -1467,7 +1499,9 @@ def render_markdown(report: dict) -> str:
         for c in report["components"] for f in c["findings"]]))
     section("8. 各问说明（CLI）", _table(["组件", "问", "说明"], [
         [c["id"], q, note] for c in report["components"] for q, info in c["questions"].items()
-        for note in info["notes"]]))
+        for note in info["notes"]] + [
+        ["—", "对齐单提醒", f"任务 {item['task']} {item['file']}:{item['line']} 没写出处的定论（只是提醒，不改状态）："
+         f"{item['text']}；{CLAIM_HOW}"] for item in report.get("alignment_claims") or []]))
     quiz = report.get("quiz") or {}
     if quiz.get("present"):
         ok = quiz.get("ok") or {}
