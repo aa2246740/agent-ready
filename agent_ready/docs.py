@@ -164,7 +164,7 @@ def _match_quote_marker(text: str, col: int) -> Optional[Tuple[str, int]]:
 
 
 def _match_list_marker(
-    text: str, col: int, interrupting_para: bool, allow_ordered_delim: Optional[str] = None
+    text: str, col: int, interrupting_para: bool
 ) -> Optional[Tuple[str, int, int, bool, Tuple[str, str]]]:
     """Match CommonMark §5.2 list item marker; returns (rest, new_col, content_indent, is_empty, kind)."""
     indent, idx = _measure_indent(text, col)
@@ -183,11 +183,11 @@ def _match_list_marker(
     after_marker = tail[len(marker):]
     marker_col = col + indent + len(marker)
     if not after_marker.strip():
-        if interrupting_para and not (is_ordered and allow_ordered_delim == delim):
-            return None  # empty list item cannot interrupt a paragraph (CommonMark §5.2)
+        if interrupting_para:
+            return None  # empty list item cannot interrupt a paragraph in the same container (CommonMark §5.2)
         return "", marker_col + 1, indent + len(marker) + 1, True, kind
-    if interrupting_para and is_ordered and marker[:-1] != "1" and allow_ordered_delim != delim:
-        return None  # only ordered lists starting at 1 (or sibling items) can interrupt a paragraph
+    if interrupting_para and is_ordered and marker[:-1] != "1":
+        return None  # only ordered lists starting at 1 can interrupt a paragraph in the same container
     sp_cols, _ = _measure_indent(after_marker, marker_col)
     if sp_cols == 0:
         return None
@@ -343,11 +343,10 @@ def _strip_link_ref_defs(para_lines: List[str]) -> List[str]:
     return text[pos:].split("\n")
 
 
-def _can_start_interrupting_block(
-    rest: str, col: int, has_open_para: bool, allow_ordered_delim: Optional[str] = None
-) -> bool:
-    """True when `rest` starts a CommonMark block that interrupts an open paragraph (preventing lazy
-    continuation)."""
+def _can_start_interrupting_block(rest: str, col: int) -> bool:
+    """True when `rest` starts a CommonMark block at a parent container (where `last_matched_container`
+    is not a paragraph, so any list item marker including empty or non-1 ordered markers interrupts and
+    prevents lazy continuation)."""
     indent, idx = _measure_indent(rest, col)
     if indent > 3:
         return False
@@ -361,8 +360,7 @@ def _can_start_interrupting_block(
         return True
     if _match_quote_marker(rest, col) is not None:
         return True
-    if _match_list_marker(rest, col, interrupting_para=has_open_para,
-                          allow_ordered_delim=allow_ordered_delim) is not None:
+    if _match_list_marker(rest, col, interrupting_para=False) is not None:
         return True
     return False
 
@@ -406,7 +404,7 @@ def _starts_lazy_ref_title(
         rest_j, col_j = _strip_prefix_containers(lines[j], prefix_stack)
         if not rest_j.strip():
             return False
-        if j > line_idx and _can_start_interrupting_block(rest_j, col_j, has_open_para=True):
+        if j > line_idx and _can_start_interrupting_block(rest_j, col_j):
             return False
         acc.append(rest_j)
         if not _strip_link_ref_defs(acc):
@@ -414,15 +412,19 @@ def _starts_lazy_ref_title(
     return False
 
 
-def block_flags(lines: List[str]) -> List[bool]:
-    """One Markdown block recognizer (r7 ruling 4), following CommonMark §3.1/§4/§5 container structure:
-    True for a line that is ordinary text, False for a line in a fenced code block (fences included), an
-    indented code block, or a block quote (CommonMark lazy continuation lines included only when the open
-    block inside the quote is a paragraph, not after a quoted heading, blank line, empty list item, thematic
-    break, HTML block, link reference definition, or code block). List-item continuation lines indented by
-    4 spaces are not code."""
+def _parse_blocks(lines: List[str]) -> Tuple[List[bool], List[Tuple[int, int, int, str]]]:
+    """CommonMark §3.1/§4/§5 container-stack block recognizer.
+
+    Returns `(flags, headings)` where:
+    * `flags[i]` is True for ordinary text and False for fenced code blocks, indented code blocks, and
+      block quotes (including valid lazy continuation lines only when the open block inside the quote is
+      a real paragraph);
+    * `headings` lists `(start_idx, end_idx, level, text)` for every ATX and Setext heading outside code
+      blocks and quotes.
+    """
     flags: List[bool] = []
-    # Open block stack: each item is [kind, state_dict]. stack[0] is always ["doc", {}].
+    headings: List[Tuple[int, int, int, str]] = []
+    # Open block stack: each item is (kind, state_dict). stack[0] is always ("doc", {}).
     stack: List[Tuple[str, dict]] = [("doc", {})]
 
     def in_quote() -> bool:
@@ -507,26 +509,19 @@ def block_flags(lines: List[str]) -> List[bool]:
             continue
 
         # Check CommonMark §5.1 lazy continuation when an open paragraph sits at the tip of unmatched containers.
-        unmatched_list_delim = None
-        if not all_matched and matched < len(stack) and stack[matched][0] == "list":
-            lkind = stack[matched][1].get("kind")
-            if lkind and lkind[0] == "ordered":
-                unmatched_list_delim = lkind[1]
         if not all_matched and stack[-1][0] == "para" and rest.strip():
             para_lines = stack[-1][1]["lines"]
             rem_before = _strip_link_ref_defs(para_lines)
             # Either there is real open paragraph text, or this line begins/completes a link ref title.
             lazy_ref_title = (
                 not rem_before
-                and not _can_start_interrupting_block(rest, col, has_open_para=True,
-                                                      allow_ordered_delim=unmatched_list_delim)
+                and not _can_start_interrupting_block(rest, col)
                 and (not _strip_link_ref_defs(para_lines + [rest])
                      or _starts_lazy_ref_title(para_lines, lines, line_idx, stack[1:matched]))
             )
-            if (rem_before or lazy_ref_title) and not _can_start_interrupting_block(
-                rest, col, has_open_para=True, allow_ordered_delim=unmatched_list_delim
-            ):
+            if (rem_before or lazy_ref_title) and not _can_start_interrupting_block(rest, col):
                 para_lines.append(rest)
+                stack[-1][1]["indices"].append(line_idx)
                 flags.append(not in_quote())
                 continue
 
@@ -543,9 +538,18 @@ def block_flags(lines: List[str]) -> List[bool]:
 
         # Check Setext heading underline on an existing open paragraph (only when real paragraph text exists).
         if stack[-1][0] == "para":
-            rem_para = _strip_link_ref_defs(stack[-1][1]["lines"])
+            para_lines = stack[-1][1]["lines"]
+            para_indices = stack[-1][1]["indices"]
+            rem_para = _strip_link_ref_defs(para_lines)
             indent, idx = _measure_indent(rest, col)
-            if rem_para and indent <= 3 and _SETEXT_UNDERLINE.match(" " * indent + rest[idx:]):
+            norm_under = " " * indent + rest[idx:]
+            if rem_para and indent <= 3 and _SETEXT_UNDERLINE.match(norm_under):
+                if not in_quote():
+                    consumed = len(para_lines) - len(rem_para)
+                    start_idx = para_indices[consumed]
+                    level = 1 if norm_under.lstrip(" ").startswith("=") else 2
+                    text = " ".join(part.strip() for part in rem_para)
+                    headings.append((start_idx, line_idx, level, text))
                 flags.append(not in_quote())
                 stack.pop()
                 continue
@@ -583,6 +587,10 @@ def block_flags(lines: List[str]) -> List[bool]:
             if indent <= 3 and _HEADING.match(norm):
                 if has_para:
                     stack.pop()
+                if not in_quote():
+                    marks = norm.lstrip(" ")
+                    level = len(marks) - len(marks.lstrip("#"))
+                    headings.append((line_idx, line_idx, level, _heading_text(norm)))
                 break
             # 5. Thematic break (closes immediately)
             if indent <= 3 and _THEMATIC_BREAK.match(norm):
@@ -598,27 +606,41 @@ def block_flags(lines: List[str]) -> List[bool]:
                     stack.append(("html", {"kind": html_kind}))
                 break
             # 7. List item container
-            lst = _match_list_marker(rest, col, interrupting_para=has_real_para,
-                                     allow_ordered_delim=unmatched_list_delim)
+            lst = _match_list_marker(rest, col, interrupting_para=has_real_para)
             if lst is not None:
                 if has_para:
                     stack.pop()
                 rest, col, content_indent, is_empty, lkind = lst
                 stack.append(("list", {"indent": content_indent, "empty_first": is_empty, "kind": lkind}))
-                unmatched_list_delim = None
                 if not rest.strip():
                     break
                 continue
             # 8. Paragraph (or continuation of existing paragraph / multi-line link ref def)
             if has_para:
                 stack[-1][1]["lines"].append(rest)
+                stack[-1][1]["indices"].append(line_idx)
             else:
-                stack.append(("para", {"lines": [rest]}))
+                stack.append(("para", {"lines": [rest], "indices": [line_idx]}))
             break
 
         flags.append(not in_quote() and not in_code())
 
-    return flags
+    return flags, headings
+
+
+def block_flags(lines: List[str]) -> List[bool]:
+    """One Markdown block recognizer (r7 ruling 4), following CommonMark §3.1/§4/§5 container structure:
+    True for a line that is ordinary text, False for a line in a fenced code block (fences included), an
+    indented code block, or a block quote (CommonMark lazy continuation lines included only when the open
+    block inside the quote is a paragraph, not after a quoted heading, blank line, empty list item, thematic
+    break, HTML block, link reference definition, or code block). List-item continuation lines indented by
+    4 spaces are not code."""
+    return _parse_blocks(lines)[0]
+
+
+def heading_blocks(lines: List[str]) -> List[Tuple[int, int, int, str]]:
+    """(start_idx, end_idx, level, text) of all ATX and Setext headings outside code blocks and quotes."""
+    return _parse_blocks(lines)[1]
 
 
 def plain_text(text: str) -> str:

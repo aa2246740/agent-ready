@@ -132,10 +132,23 @@ class A3SourcesTest(unittest.TestCase):
         ("Audit logs from failed runs are always retained.", True),
         ("Audit logs from failed runs never expire.", True),
         ("Audit logs that contain tokens never expire.", True),
+        ("Audit logs that contain tokens retain all events.", True),
+        ("Audit logs that contain tokens capture all events.", True),
+        ("Audit logs that contain tokens pass all checks.", True),
+        ("Audit logs that are archived have never expired.", True),
+        ("Audit logs that are archived and have expired are always retained.", True),
+        ("Audit logs that are archived and contain tokens retain all events.", True),
         ("Audit logs that are old are always retained.", True),
+        ("Audit logs that are archived and have never expired.", False),
+        ("Audit logs that are archived and retain all events.", False),
+        ("Audit logs that fail to retain all events.", False),
+        ("Audit logs that contain all build caches.", False),
         ("Audit logs that never expire.", False),
         ("Audit records that are not always clean.", False),
         ("Keep records that users always need.", False),
+        ("Audit logs retain all events.", True),
+        ("Audit logs pass all checks.", True),
+        ("Make logs retain all events.", False),
         ("Cache entries in memory never expire.", True),
         ("Build artifacts are always reproducible.", True),
         ("Cache entries never expire.", True),
@@ -144,6 +157,9 @@ class A3SourcesTest(unittest.TestCase):
         ("Audit records and then never delete them.", False),
         ("Check logs and ensure metrics never drop.", False),
         ("Run the suite, including all unit tests.", False),
+        ("Run the suite, passing all options explicitly.", False),
+        ("Run the suite, passing all unit tests explicitly.", False),
+        ("Run the suite, caching all outputs locally.", False),
         ("Run the suite, for all targets.", False),
         ("Run the suite, for all nightly runs.", False),
         ("Run the suite, including all file changes.", False),
@@ -163,6 +179,9 @@ class A3SourcesTest(unittest.TestCase):
         ("Run the suite, caching all builds is always safe.", True),
         ("Run the suite, using all cores works.", True),
         ("Run the suite, using all cores breaks CI.", True),
+        ("Run the suite, using all available memory saves time.", True),
+        ("Run the suite, using all available memory breaks CI.", True),
+        ("Run the suite, checking all files finds bugs.", True),
         ("Run the suite, including all unit tests passes.", True),
         ("Run the suite, everything passes all checks.", True),
         ("Run the suite, which always passes.", True),
@@ -380,6 +399,13 @@ class A3SkipPartsTest(unittest.TestCase):
                 ("> [ref]: /url\n\"multi-line\ntitle\"\n两个布局都能做完。\n", ["都能"]),
                 ("> > [ref]: /url\n> \"multi-line\n> title\"\n两个布局都能做完。\n", ["都能"]),
                 ("> 1. a\n> 2. # 停手条件\n两个布局都能做完。\n", ["都能"]),
+                ("> - 候选项\n> -\n两个布局都能做完。\n", ["都能"]),
+                ("> - 候选项\n> *\n两个布局都能做完。\n", ["都能"]),
+                ("> 1. 候选项\n> 2.\n两个布局都能做完。\n", ["都能"]),
+                ("> - a\n>   - b\n> -\n两个布局都能做完。\n", ["都能"]),
+                ("新版完全兼容\n===\n", []),
+                ("停手条件\n---\n\n- 一定先停。\n\n其他\n---\n\n- 一定能做。\n", ["一定"]),
+                ("第一行\n停手条件\n---\n\n- 一定先停。\n\n## 其他\n\n- 一定能做。\n", ["一定"]),
                 ("> > <!-- unclosed\n> 引用段落\n两个布局都能做完。\n", []),
                 ("> - <!-- unclosed\n> 引用段落\n两个布局都能做完。\n", []),
                 ("> - ```\n> 引用段落\n两个布局都能做完。\n", []),
@@ -416,13 +442,19 @@ class A3QuoteApprovalTest(StatusTestCase):
 
     def test_a3_5_multiline_link_ref_in_quote_does_not_swallow_following_approval_line(self):
         example = "主人批准：同意（2026-01-01T00:00Z，records/approvals.md#示例）"
-        block = f"> [ref]:\n> https://example.invalid\n{example}\n"
-        doc = ALIGNMENT.format(task="TR1", case=ADD_NEG, approved="2026-11-20T09:00:00Z").replace(
-            "## 技术附页", block + "\n## 技术附页")
-        self.task("TR1", doc=doc)
-        q2 = self.status_report()["app"]["questions"]["Q2"]
-        self.assertEqual(q2["level"], "有", q2["notes"])
-        self.assertIn("不止一行", " ".join(q2["notes"]))
+        for idx, block in enumerate((
+                f"> [ref]:\n> https://example.invalid\n{example}\n",
+                f"> - 候选项\n> -\n{example}\n",
+                f"> 1. 候选项\n> 2.\n{example}\n",
+        ), start=1):
+            task = f"TR{idx}"
+            with self.subTest(task=task, block=block):
+                doc = ALIGNMENT.format(task=task, case=ADD_NEG, approved="2026-11-20T09:00:00Z").replace(
+                    "## 技术附页", block + "\n## 技术附页")
+                self.task(task, doc=doc)
+                q2 = self.status_report()["app"]["questions"]["Q2"]
+                self.assertEqual(q2["level"], "有", q2["notes"])
+                self.assertIn("不止一行", " ".join(q2["notes"]))
 
 
 # ---------------------------------------------------------------- 6. counting rule; 7. F5 hint
@@ -466,6 +498,22 @@ class A3CountTest(StatusTestCase):
         self.assertIn("口径：数的是账上 2 份非 inline 任务的对齐单", out)
         spec = SPEC.read_text(encoding="utf-8")
         self.assertIn("计数口径", spec)
+
+    def test_a3_6_normalized_path_deduplicates_same_record_file(self):
+        self.write_profile(commit=True)
+        self.task("T1", doc=COUNT_DOC.format(task="T1", case=ADD_NEG))
+        self.record("align", "--task", "T2", "--components", "app", "--difficulty", "standard", "--risk",
+                    "reversible", "--owner-minutes", "1", "--outcome", "started", "--at", "2026-11-20T12:00:00Z")
+        self.record("start", "--task", "T2", "--alignment-ref", "records/./T1.md", "--base-ref", "HEAD",
+                    "--at", "2026-11-20T12:05:00Z")
+        data = self.cli_json("status", expect=None)
+        self.assertEqual(data["alignment_claims_scanned"], ["records/T1.md"])
+        self.assertEqual([(c["task"], c["file"]) for c in data["alignment_claims"]], [("T1", "records/T1.md")])
+        _, out, _ = self.cli("status")
+        self.assertIn("对齐单里没写出处的定论（1 条", out)
+        self.assertIn("口径：数的是账上 1 份非 inline 任务的对齐单", out)
+        _, rep, _ = self.cli("status", "--report")
+        self.assertIn("对齐单里没写出处的定论（1 条", rep)
 
 
 class A3InputsHintTest(Base):

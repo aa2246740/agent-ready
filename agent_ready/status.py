@@ -1256,6 +1256,24 @@ def alignment_claims(root: Path, tasks: dict) -> List[dict]:
     return alignment_scan(root, tasks)[0]
 
 
+def _canonical_alignment_path(root: Path, path_part: str) -> Tuple[str, str]:
+    """Return (dedup_key, display_path) so `records/A.md`, `records/./A.md`, and `records/sub/../A.md`
+    referring to the same file are scanned once."""
+    norm = normalize_relative(path_part)
+    file_path = resolve(root, path_part)
+    try:
+        resolved = file_path.resolve()
+        dedup_key = str(resolved)
+        try:
+            display = resolved.relative_to(root.resolve()).as_posix()
+        except ValueError:
+            display = norm or path_part
+    except OSError:
+        dedup_key = norm or path_part
+        display = norm or path_part
+    return dedup_key, display
+
+
 def alignment_scan(root: Path, tasks: dict) -> Tuple[List[dict], List[str]]:
     """(reminders, records read) by the counting rule of SPEC §7.5 item 4 (v0.8.6): tasks on the ledger with a
     `start` whose `alignment_ref` is not `inline`, the record as it is in the working tree now, each file once."""
@@ -1266,15 +1284,18 @@ def alignment_scan(root: Path, tasks: dict) -> Tuple[List[dict], List[str]]:
         if task.start is None or task.inline is not False or not task.alignment_ref:
             continue
         path_part = split_pointer(task.alignment_ref)[0]
-        if not path_part or path_part in seen:
+        if not path_part:
             continue
-        seen.add(path_part)
+        dedup_key, display_path = _canonical_alignment_path(root, path_part)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
         content = read_pointer(root, task.alignment_ref)
         if content is None:
             continue
-        scanned.append(path_part)
+        scanned.append(display_path)
         for hit in unsourced_claims(content, root):
-            found.append({"task": task.id, "file": path_part, "line": hit["line"], "text": hit["text"],
+            found.append({"task": task.id, "file": display_path, "line": hit["line"], "text": hit["text"],
                           "words": hit["words"]})
     return found, scanned
 

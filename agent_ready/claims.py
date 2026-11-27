@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 from . import gitio
-from .docs import approved_part, block_flags, plain_lines
+from .docs import approved_part, block_flags, heading_blocks, plain_lines
 
 _CONCLUSION = re.compile(
     r"兼容|可行|可逆|稳定(?:低于|高于|小于|大于|不超过|在)|覆盖(?:了)?(?:全部|所有)|全部覆盖|全覆盖"
@@ -111,27 +111,79 @@ _COORD = {"and", "or", "but"}
 # Common English verbs that frequently head a relative clause inside a noun-phrase subject
 # (e.g. "Audit logs that contain tokens never expire.") beyond the imperative verb table.
 _REL_VERBS = {
-    "appear", "become", "belong", "break", "carry", "cause", "change", "come", "contain", "cost",
-    "depend", "differ", "exceed", "exist", "fail", "fall", "go", "grow", "help", "lack", "lie",
-    "live", "mean", "need", "occur", "remain", "seem", "sit", "span", "stand", "stay", "succeed",
-    "want", "work",
+    "add", "appear", "become", "belong", "benefit", "break", "burn", "carry", "catch", "cause",
+    "change", "come", "contain", "cost", "depend", "differ", "exceed", "exist", "fail", "fall",
+    "fill", "find", "go", "grow", "happen", "help", "hit", "hurt", "lack", "lie", "live", "lose",
+    "matter", "mean", "miss", "need", "occur", "raise", "remain", "rise", "seem", "sit", "slow",
+    "span", "speed", "spend", "stand", "stay", "succeed", "survive", "want", "waste", "win", "work",
 }
 # Unambiguously verbal 3rd-person singular predicates (not ordinary plural nouns) that mark a
-# gerund-headed comma clause as an independent statement (`Run the suite, using all cores works.`).
+# gerund-headed comma clause as an independent statement (`Run the suite, using all cores works.`,
+# `Run the suite, using all available memory saves time.`, `Run the suite, checking all files finds bugs.`).
 _PURE_VERBAL_PREDICATES = {
-    "affects", "avoids", "becomes", "belongs", "causes", "contains", "depends", "differs",
-    "ensures", "exceeds", "exists", "expires", "guarantees", "helps", "improves", "increases",
-    "lacks", "means", "occurs", "persists", "prevents", "produces", "proves", "reduces",
-    "remains", "requires", "scales", "seems", "succeeds", "takes", "triggers", "works",
+    "accepts", "adds", "affects", "allows", "appears", "applies", "avoids", "becomes", "belongs",
+    "benefits", "burns", "carries", "catches", "causes", "confirms", "contains", "creates",
+    "deletes", "depends", "detects", "differs", "disables", "eliminates", "emits", "enables",
+    "enforces", "ensures", "exceeds", "excludes", "exists", "expires", "exposes", "fills", "finds",
+    "follows", "forbids", "generates", "gives", "grows", "guarantees", "happens", "helps", "hurts",
+    "ignores", "improves", "includes", "increases", "inherits", "lacks", "loses", "maintains",
+    "matters", "means", "misses", "occurs", "omits", "persists", "preserves", "prevents",
+    "produces", "protects", "proves", "provides", "raises", "receives", "reduces", "rejects",
+    "remains", "remembers", "removes", "replaces", "requires", "retains", "rises", "saves",
+    "scales", "seems", "sends", "slows", "solves", "speeds", "spends", "succeeds", "survives",
+    "takes", "triggers", "validates", "verifies", "wastes", "wins", "works",
 }
 # 3rd-person singular verbs that also occur as plural nouns (`nightly runs`, `file changes`,
-# `hash matches`, `line breaks`): treated as a gerund-clause predicate only after a plural
-# object noun (`using all cores breaks CI`, `including all unit tests passes`).
+# `hash matches`, `line breaks`): treated as a gerund-clause predicate after a plural object noun
+# (`including all unit tests passes`) or when followed by a non-preposition, non-adverb complement
+# (`using all available memory breaks CI`).
 _AFTER_PLURAL_PREDICATES = {
     "breaks", "changes", "costs", "drops", "fails", "holds", "keeps", "matches", "needs",
-    "passes", "returns", "runs", "saves", "shows", "stays",
+    "passes", "returns", "runs", "shows", "stays",
 }
 _MODIFIER_PREDICATES = _PURE_VERBAL_PREDICATES | _AFTER_PLURAL_PREDICATES
+_POST_NOUN_PREPS = {
+    "in", "on", "at", "of", "for", "from", "to", "with", "without", "by", "during", "after",
+    "before", "across", "between", "within", "under", "over", "via", "per", "and", "or",
+}
+_POST_NOUN_ADVERBS = {
+    "here", "there", "now", "then", "first", "last", "again", "too", "also", "alone", "together",
+    "intact", "alive", "open", "closed", "clean", "ready", "empty", "valid", "active", "enabled",
+    "disabled", "unchanged", "untouched", "only", "not",
+}
+# Base + 3sg English verbs that are unambiguously verbal (not ordinary noun modifiers like
+# `build`/`test`/`log`/`cache`/`check`) and mark a finite main-clause predicate after a subject
+# noun phrase or its relative clause (`Audit logs that contain tokens retain all events.`).
+_PURE_FINITE_VERBS = _PURE_VERBAL_PREDICATES | {
+    "accept", "affect", "allow", "appear", "apply", "avoid", "become", "belong", "carry", "cause",
+    "confirm", "contain", "create", "delete", "depend", "detect", "differ", "disable", "eliminate",
+    "emit", "enable", "enforce", "ensure", "exceed", "exclude", "exist", "expire", "expose",
+    "follow", "forbid", "generate", "give", "guarantee", "happen", "ignore", "improve", "include",
+    "increase", "inherit", "keep", "lack", "lose", "maintain", "mean", "occur", "omit", "persist",
+    "preserve", "prevent", "produce", "protect", "prove", "provide", "receive", "reduce", "reject",
+    "remain", "remember", "remove", "replace", "require", "retain", "save", "seem", "send", "solve",
+    "succeed", "survive", "take", "validate", "verify", "work",
+}
+_OBJECT_TAKING_PREDICATES = {
+    "break", "breaks", "change", "changes", "cost", "costs", "cover", "covers", "drop", "drops",
+    "fail", "fails", "hold", "holds", "leak", "leaks", "match", "matches", "need", "needs",
+    "override", "overrides", "pass", "passes", "read", "reads", "return", "returns", "run", "runs",
+    "show", "shows", "skip", "skips", "stay", "stays", "store", "stores", "support", "supports",
+    "want", "wants", "write", "writes",
+}
+_PREDICATE_FOLLOWERS = {
+    "all", "every", "each", "any", "no", "the", "a", "an", "both", "most", "many", "some",
+    "their", "its", "our", "this", "that", "these", "those", "fast", "cleanly", "well",
+    "automatically", "correctly", "reliably", "safely", "properly",
+}
+_NP_INTRODUCERS = {
+    "the", "a", "an", "all", "every", "each", "any", "no", "this", "that", "these", "those",
+    "my", "our", "your", "its", "their", "some", "many", "most", "few", "both", "either", "neither",
+    "in", "on", "at", "for", "with", "without", "from", "by", "of", "into", "onto", "over", "under",
+    "across", "through", "between", "among", "during", "against", "within", "about", "around",
+    "via", "per", "after", "before", "until", "to",
+}
+_CAUSATIVE_VERBS = {"make", "let", "let's", "have", "help", "watch", "see", "hear"}
 # Prepositions, focusing adverbs, and conditional/temporal subordinators that legitimately attach
 # a comma modifier to an earlier imperative clause (cannot act as a gerund subject).
 # Determiners/quantifiers that start subject NPs ("both", "either", "neither", "only", "even",
@@ -144,15 +196,11 @@ _PREP_ADV_MODIFIERS = {
     "especially", "particularly", "notably", "specifically", "such", "rather", "instead", "regardless",
     "if", "unless", "when", "whenever", "while", "before", "after", "until", "whether",
 }
-# Participial modifiers that can also double as gerund subjects (e.g. `including all unit tests`
-# vs `including all unit tests passes`); arbitrary gerunds (`caching`, `running`) are excluded.
-_PARTICIPLE_MODIFIERS = {
-    "including", "excluding", "covering", "regarding", "concerning", "considering", "barring",
-    "pending", "following", "spanning", "using", "keeping", "preserving", "avoiding", "skipping",
-    "omitting", "ignoring", "leaving", "ensuring", "verifying", "checking", "matching", "filtering",
-    "targeting", "setting", "enabling", "disabling", "starting", "ending",
+# Non-verbal `-ing` words (pronouns and pure nouns) that cannot start an imperative participial modifier.
+_NOT_PARTICIPLE = {
+    "everything", "something", "nothing", "anything", "thing", "string", "ring", "king", "wing",
+    "spring", "ceiling", "morning", "evening", "meaning", "tooling", "billing", "pricing",
 }
-_MODIFIER_STARTERS = _PREP_ADV_MODIFIERS | _PARTICIPLE_MODIFIERS
 _DISCOURSE_FILLERS = {"please", "then", "first", "again", "too", "however", "though", "also", "now"}
 _REQUIREMENT = re.compile(r"(?<![A-Za-z])(?:must|should|shall|need(?:s|ed)?\s+to|needs?|wants?|wanted|would\s+like"
                           r"|ha(?:ve|s)\s+to|make\s+sure|required|requires?)(?![A-Za-z])", re.I)
@@ -250,49 +298,91 @@ def _is_rel_verb(word: str) -> bool:
     return False
 
 
+def _is_3sg_verb(word: str) -> bool:
+    """True when `word` is the 3rd-person singular inflection of a known verb."""
+    if word in _MODIFIER_PREDICATES:
+        return True
+    if len(word) < 4 or not word.endswith("s"):
+        return False
+    verbs = _VERBS | _REL_VERBS
+    if word.endswith("ies") and (word[:-3] + "y") in verbs:
+        return True
+    if word.endswith("es") and word[:-2] in verbs:
+        return True
+    return word[:-1] in verbs
+
+
 def _has_post_relative_predicate(rel_words: List[str]) -> bool:
     """True when a subject-modifying relative clause (`that ...`) has already completed its own verb
-    and is followed by a main-clause finite auxiliary or non-coordinated/non-infinitive always/never
-    (e.g. `Audit logs that contain tokens never expire.`, `Audit logs that are old are always retained.`).
-    False when always/never/aux belongs to the relative clause itself (`Audit logs that never expire.`,
-    `Audit records that are always old.`, `Keep records that users always need.`)."""
+    and is followed by a main-clause finite predicate (`Audit logs that contain tokens never expire.`,
+    `Audit logs that contain tokens retain all events.`, `Audit logs that are old are always retained.`).
+    False when coordinated auxiliaries/verbs (`Audit logs that are archived and have never expired.`),
+    infinitives (`Audit logs that fail to retain all events.`), or internal adverbs (`Audit logs that
+    never expire.`, `Audit records that are not always clean.`) stay inside the relative clause."""
     seen_rel_verb = False
     in_rel_aux = False
     after_coord = False
+    in_infinitive = False
     for idx, word in enumerate(rel_words):
         prev = rel_words[idx - 1] if idx > 0 else ""
+        nxt = rel_words[idx + 1] if idx + 1 < len(rel_words) else ""
         if word in _CLAUSE_SUBORDINATORS:
             break
+        if word == "to":
+            in_infinitive = True
+            after_coord = False
+            in_rel_aux = False
+            continue
+        if in_infinitive:
+            if word in ("not", "always", "never", "only", "just"):
+                continue
+            in_infinitive = False
+            if word not in _NP_INTRODUCERS:
+                continue  # infinitive verb (`to retain`, `to never expire`) is not a finite main verb
         if word in _COORD:
             after_coord = True
             in_rel_aux = False
             continue
-        if after_coord and word in _LEAD_ADVERBS:
-            continue
-        if after_coord and word in _CLAUSE_TAKING_VERBS:
-            break
-        if after_coord and word in _DO_AUX:
+        if after_coord:
+            if word in _LEAD_ADVERBS:
+                continue  # e.g. `and never expire`, `and then drop`
+            if word in _CLAUSE_TAKING_VERBS:
+                break
+            if word in _FINITE_AUX or word in _DO_AUX:
+                # Coordinated auxiliary inside the relative clause (`that are archived and have never expired`).
+                seen_rel_verb = True
+                in_rel_aux = True
+                after_coord = False
+                continue
+            if _is_rel_verb(word) or word in _PURE_FINITE_VERBS:
+                # Coordinated verb inside the relative clause (`that are archived and retain all tags`).
+                seen_rel_verb = True
+                in_rel_aux = False
+                after_coord = False
+                continue
             after_coord = False
-            continue
-        after_coord = False
         if not seen_rel_verb:
             if _is_rel_verb(word):
                 seen_rel_verb = True
                 in_rel_aux = word in _FINITE_AUX or word in _DO_AUX
             continue
         # Still inside the relative clause's own auxiliary phrase (`are always old`, `are not always clean`,
-        # `do not always match`, `have never expired`).
+        # `do not always match`, `have never expired`, `have been archived`).
         if in_rel_aux:
-            if word == "not":
-                continue
-            if word in ("always", "never"):
-                in_rel_aux = False
+            if word in ("not", "been", "being", "always", "never", "only", "just", "still", "already", "also"):
                 continue
             in_rel_aux = False
-        if word in _FINITE_AUX or (word in _DO_AUX and prev != "to"):
+            continue  # participle / complement completing the relative clause's auxiliary
+        if word in _FINITE_AUX or word in _DO_AUX:
             return True
-        if word in ("always", "never") and prev != "to":
+        if word in ("always", "never"):
             return True
+        if prev not in _NP_INTRODUCERS:
+            if word in _PURE_FINITE_VERBS:
+                return True
+            if (word in _OBJECT_TAKING_PREDICATES or _is_imperative_verb(word) or word in _REL_VERBS
+                    or _is_3sg_verb(word)) and nxt in _PREDICATE_FOLLOWERS:
+                return True
     return False
 
 
@@ -307,13 +397,16 @@ def _is_imperative_clause(text: str) -> bool:
         return True
     if words[0] in _CLAUSE_TAKING_VERBS:
         return True
+    causative = words[0] in _CAUSATIVE_VERBS
     # Multi-word noun subjects ("Audit logs from failed runs are always retained.", "Audit logs and metrics
-    # never expire.", "Audit logs that contain tokens never expire.") carry a finite auxiliary/copula or
-    # non-coordinated/non-infinitive always/never in the main clause.
+    # never expire.", "Audit logs that contain tokens retain all events.") carry a finite predicate in the
+    # main clause.
     after_coord = False
+    in_infinitive = False
     for idx in range(1, len(words)):
         word = words[idx]
         prev = words[idx - 1]
+        nxt = words[idx + 1] if idx + 1 < len(words) else ""
         if word in _CLAUSE_SUBORDINATORS:
             # A relative clause after a multi-word noun phrase (`Audit logs that ...`) may still be
             # followed by the main-clause predicate; a complement clause right after the verb
@@ -321,6 +414,16 @@ def _is_imperative_clause(text: str) -> bool:
             if idx >= 2 and word in _RELATIVE_PRONOUNS and _has_post_relative_predicate(words[idx + 1:]):
                 return False
             break
+        if word == "to":
+            in_infinitive = True
+            after_coord = False
+            continue
+        if in_infinitive:
+            if word in ("not", "always", "never", "only", "just"):
+                continue
+            in_infinitive = False
+            if word not in _NP_INTRODUCERS:
+                continue
         if word in _COORD:
             after_coord = True
             continue
@@ -328,14 +431,19 @@ def _is_imperative_clause(text: str) -> bool:
             continue
         if after_coord and word in _CLAUSE_TAKING_VERBS:
             break
-        if after_coord and word in _DO_AUX:
+        if after_coord and (word in _DO_AUX or _is_imperative_verb(word) or word in _PURE_FINITE_VERBS):
             after_coord = False
             continue
         after_coord = False
-        if word in _FINITE_AUX or (word in _DO_AUX and prev != "to"):
+        if word in _FINITE_AUX or word in _DO_AUX:
             return False
-        if word in ("always", "never") and prev != "to":
+        if word in ("always", "never"):
             return False
+        if not causative and idx >= 2 and prev not in _NP_INTRODUCERS:
+            if word in _PURE_FINITE_VERBS:
+                return False
+            if word in _OBJECT_TAKING_PREDICATES and nxt in _PREDICATE_FOLLOWERS:
+                return False
     return True
 
 
@@ -346,22 +454,27 @@ def _is_discourse_filler(text: str) -> bool:
     return bool(words) and all(w in _DISCOURSE_FILLERS for w in words)
 
 
+def _is_participle_starter(word: str) -> bool:
+    return len(word) >= 5 and word.endswith("ing") and word not in _NOT_PARTICIPLE
+
+
 def _is_imperative_modifier(text: str) -> bool:
     """True for a comma-attached non-finite, prepositional, adverbial, or conditional modifier phrase
-    (e.g. `, including all unit tests.`) that inherits imperative mood from an earlier clause, without
-    introducing its own main-clause finite predicate."""
+    (e.g. `, including all unit tests.`, `, passing all options explicitly.`) that inherits imperative
+    mood from an earlier clause, without introducing its own main-clause finite predicate."""
     words = _clause_words(text)
     if not words:
         return False
     first = words[0]
-    if first not in _MODIFIER_STARTERS:
+    is_participle = _is_participle_starter(first)
+    if not is_participle and first not in _PREP_ADV_MODIFIERS:
         return False
     if first in _CLAUSE_SUBORDINATORS:
         return True
-    is_participle = first in _PARTICIPLE_MODIFIERS
     for idx in range(1, len(words)):
         word = words[idx]
         prev = words[idx - 1]
+        nxt = words[idx + 1] if idx + 1 < len(words) else ""
         if word in _CLAUSE_SUBORDINATORS:
             break
         if word in _FINITE_AUX or (word in _DO_AUX and prev != "to"):
@@ -371,8 +484,11 @@ def _is_imperative_modifier(text: str) -> bool:
         if is_participle and prev != "to":
             if word in _PURE_VERBAL_PREDICATES:
                 return False
-            if word in _AFTER_PLURAL_PREDICATES and prev.endswith("s"):
-                return False
+            if prev not in _NP_INTRODUCERS and _is_3sg_verb(word):
+                if prev.endswith("s"):
+                    return False
+                if nxt and nxt not in _POST_NOUN_PREPS and nxt not in _POST_NOUN_ADVERBS and not nxt.endswith("ly"):
+                    return False
     return True
 
 
@@ -424,33 +540,39 @@ def _indent(line: str) -> int:
 
 def skipped_lines(lines: List[str]) -> Set[int]:
     """Indexes of the owner's need (owner page item 1) and of the stop conditions (v0.8.6): not the agent's
-    judgement, never scanned. Uses the Markdown block recognizer so headings or labels inside code blocks or
-    quotes never start or terminate a skipped region. An item runs to the next list item that is not deeper,
-    the next heading, a top-level code block or quote, or a line that is not indented after a blank line; a
-    heading with 停手条件 runs to the next real heading of its level or higher. A label line that is not a
-    list item (`停手条件：` then a list) runs over the list under it."""
+    judgement, never scanned. Uses the Markdown block recognizer so headings (both ATX and Setext) or labels
+    inside code blocks or quotes never start or terminate a skipped region. An item runs to the next list
+    item that is not deeper, the next heading, a top-level code block or quote, or a line that is not
+    indented after a blank line; a heading with 停手条件 runs to the next real heading of its level or
+    higher. A label line that is not a list item (`停手条件：` then a list) runs over the list under it."""
     flags = block_flags(lines)
+    headings = heading_blocks(lines)
+    heading_by_start = {start: (start, end, level, text) for start, end, level, text in headings}
+    heading_lines = {idx for start, end, _, _ in headings for idx in range(start, end + 1)}
     skipped: Set[int] = set()
     index = 0
     while index < len(lines):
         if not flags[index]:
             index += 1
             continue
-        line = lines[index]
-        heading = _HEADING.match(line)
-        if heading and "停手条件" in line:
-            level = len(heading.group(1))
-            end = index + 1
-            while end < len(lines):
-                if flags[end]:
-                    other = _HEADING.match(lines[end])
-                    if other and len(other.group(1)) <= level:
+        if index in heading_by_start:
+            start, h_end, level, h_text = heading_by_start[index]
+            if "停手条件" in h_text:
+                end = h_end + 1
+                while end < len(lines):
+                    if end in heading_by_start and heading_by_start[end][2] <= level:
                         break
-                end += 1
-            skipped.update(range(index, end))
-            index = end
+                    end += 1
+                skipped.update(range(start, end))
+                index = end
+                continue
+            index = h_end + 1
             continue
-        match = None if heading else (_NEED_ITEM.match(line) or _STOP_ITEM.match(line))
+        if index in heading_lines:
+            index += 1
+            continue
+        line = lines[index]
+        match = _NEED_ITEM.match(line) or _STOP_ITEM.match(line)
         if match is None:
             index += 1
             continue
@@ -469,7 +591,7 @@ def skipped_lines(lines: List[str]) -> Set[int]:
                 previous_blank = True
                 end += 1
                 continue
-            if _HEADING.match(other):
+            if end in heading_lines:
                 break
             deeper = _indent(other) > base
             other_item = bool(_LIST_MARK.match(other))
@@ -492,11 +614,12 @@ def unsourced_claims(content: str, root: Optional[Path] = None) -> List[dict]:
     that resolves in the repository, count as a source."""
     lines = approved_part(content).splitlines()
     skipped = skipped_lines(lines)
+    heading_lines = {idx for start, end, _, _ in heading_blocks(lines) for idx in range(start, end + 1)}
     commit_cache: Dict[str, bool] = {}
     found: List[dict] = []
     for index, line, plain in plain_lines("\n".join(lines)):
         stripped = line.strip()
-        if not plain or not stripped or index in skipped or _HEADING.match(line) or _TABLE_RULE.match(stripped) \
+        if not plain or not stripped or index in skipped or index in heading_lines or _TABLE_RULE.match(stripped) \
                 or stripped.startswith(("主人批准", "补充批准")):
             continue
         text = _COMMENT.sub("", line)
