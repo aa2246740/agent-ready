@@ -133,21 +133,60 @@ class A3SourcesTest(unittest.TestCase):
         ("Audit logs from failed runs never expire.", True),
         ("Audit logs that contain tokens never expire.", True),
         ("Audit logs that contain tokens retain all events.", True),
+        ("Audit logs that contain tokens retained all events.", True),
+        ("Audit logs that contain tokens passed all checks.", True),
+        ("Audit logs that contain tokens kept all fields.", True),
+        ("Audit logs that contain tokens copied all files.", True),
+        ("Audit logs that contain tokens dropped all frames.", True),
         ("Audit logs that contain tokens capture all events.", True),
         ("Audit logs that contain tokens pass all checks.", True),
+        ("Audit logs that contain all entries summarize them.", True),
+        ("Audit logs that contain all entries summarized them.", True),
+        ("Audit logs that contain all entries summarize it.", True),
+        ("Audit logs that contain all entries pass them.", True),
+        ("Audit logs that contain all entries kept them.", True),
+        ("Audit logs that contain all entries expired.", True),
+        ("Audit logs that contain all entries broke.", True),
+        ("Audit logs that contain all entries retained metadata.", True),
         ("Audit logs that are archived have never expired.", True),
         ("Audit logs that are archived and have expired are always retained.", True),
         ("Audit logs that are archived and contain tokens retain all events.", True),
+        ("Audit logs that were archived retained all events.", True),
         ("Audit logs that are old are always retained.", True),
         ("Audit logs that are archived and have never expired.", False),
         ("Audit logs that are archived and retain all events.", False),
+        ("Audit logs that were archived and retained all events.", False),
+        ("Audit logs that were archived and kept all tags.", False),
         ("Audit logs that fail to retain all events.", False),
         ("Audit logs that contain all build caches.", False),
+        ("Audit logs that contain all archived entries.", False),
+        ("Audit logs that contain all entries archived in storage.", False),
+        ("Audit logs that contain all entries retained for review.", False),
+        ("Audit logs that contain all build files it always reads.", False),
+        ("Audit logs that contain all build files it always reads never expire.", True),
         ("Audit logs that never expire.", False),
         ("Audit records that are not always clean.", False),
         ("Keep records that users always need.", False),
+        ("Keep files reviewers always request.", False),
+        ("Keep files that reviewers always request.", False),
+        ("Keep files reviewers never delete.", False),
+        ("Keep files reviewers have always requested.", False),
+        ("Keep files the reviewer always requests.", False),
+        ("Keep files you always need.", False),
+        ("Keep files all reviewers retain.", False),
+        ("Keep data CI always needs.", False),
+        ("Audit records reviewers always request.", False),
+        ("Audit records reviewers always request never expire.", True),
+        ("Audit records the team always checks never expire.", True),
+        ("Audit records you always keep retained all fields.", True),
+        ("Audit log owners always approve.", True),
+        ("Build cache entries never expire.", True),
         ("Audit logs retain all events.", True),
+        ("Audit logs retained all events.", True),
+        ("Audit logs kept all fields.", True),
         ("Audit logs pass all checks.", True),
+        ("Audit logs passed all checks.", True),
+        ("Audit logs retained in all runs.", False),
         ("Make logs retain all events.", False),
         ("Cache entries in memory never expire.", True),
         ("Build artifacts are always reproducible.", True),
@@ -514,6 +553,61 @@ class A3CountTest(StatusTestCase):
         self.assertIn("口径：数的是账上 1 份非 inline 任务的对齐单", out)
         _, rep, _ = self.cli("status", "--report")
         self.assertIn("对齐单里没写出处的定论（1 条", rep)
+
+    def test_a3_6_unreadable_parent_traversal_does_not_shadow_readable_record(self):
+        self.write_profile(commit=True)
+        (self.root / "records" / "sub").mkdir(parents=True, exist_ok=True)
+        self.write("records/A.md", COUNT_DOC.format(task="T2", case=ADD_NEG))
+        self.record("align", "--task", "T1", "--components", "app", "--difficulty", "standard", "--risk",
+                    "reversible", "--owner-minutes", "1", "--outcome", "started", "--at", "2026-11-20T12:00:00Z")
+        self.record("start", "--task", "T1", "--alignment-ref", "records/sub/../A.md", "--base-ref", "HEAD",
+                    "--at", "2026-11-20T12:05:00Z")
+        self.record("align", "--task", "T2", "--components", "app", "--difficulty", "standard", "--risk",
+                    "reversible", "--owner-minutes", "1", "--outcome", "started", "--at", "2026-11-20T12:10:00Z")
+        self.record("start", "--task", "T2", "--alignment-ref", "records/A.md", "--base-ref", "HEAD",
+                    "--at", "2026-11-20T12:15:00Z")
+        (self.root / "records" / "sub").rmdir()
+        data = self.cli_json("status", expect=None)
+        self.assertEqual(data["alignment_claims_scanned"], ["records/A.md"])
+        self.assertEqual([(c["task"], c["file"]) for c in data["alignment_claims"]], [("T2", "records/A.md")])
+        _, out, _ = self.cli("status")
+        self.assertIn("对齐单里没写出处的定论（1 条", out)
+        self.assertIn("口径：数的是账上 1 份非 inline 任务的对齐单", out)
+        _, rep, _ = self.cli("status", "--report")
+        self.assertIn("对齐单里没写出处的定论（1 条", rep)
+
+    def test_a3_6_english_past_pronoun_and_zero_relative_pairs_through_cli(self):
+        self.write_profile(commit=True)
+        doc = """# 对齐单：T1　（任务号 T1，难度 standard，风险 reversible）
+
+## 主人页
+1. 我理解的需求：保留审计记录。
+2. 我的判断：
+   - Audit logs that contain tokens retained all events.
+   - Audit logs that contain all entries summarize them.
+   - Keep files reviewers always request.
+   - Keep files that reviewers always request.
+   - Audit records reviewers always request never expire.
+
+## 技术附页
+- 验收表：| # | 条目 | 组件 | 判法 |
+| 1 | 负数加法 | app | 机器：`{case}` |
+
+主人批准：同意（2026-11-20T09:00:00Z，records/approvals.md#T1）
+────────── 批准线（线下只追加交付说明）──────────
+""".format(case=ADD_NEG)
+        self.task("T1", doc=doc)
+        data = self.cli_json("status", expect=None)
+        texts = [c["text"] for c in data["alignment_claims"]]
+        self.assertEqual(texts, [
+            "- Audit logs that contain tokens retained all events.",
+            "- Audit logs that contain all entries summarize them.",
+            "- Audit records reviewers always request never expire.",
+        ])
+        _, out, _ = self.cli("status")
+        self.assertIn("对齐单里没写出处的定论（3 条", out)
+        _, rep, _ = self.cli("status", "--report")
+        self.assertIn("对齐单里没写出处的定论（3 条", rep)
 
 
 class A3InputsHintTest(Base):

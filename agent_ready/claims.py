@@ -150,19 +150,32 @@ _POST_NOUN_ADVERBS = {
     "here", "there", "now", "then", "first", "last", "again", "too", "also", "alone", "together",
     "intact", "alive", "open", "closed", "clean", "ready", "empty", "valid", "active", "enabled",
     "disabled", "unchanged", "untouched", "only", "not",
+    "yesterday", "today", "earlier", "later", "once", "twice",
 }
 # Base + 3sg English verbs that are unambiguously verbal (not ordinary noun modifiers like
 # `build`/`test`/`log`/`cache`/`check`) and mark a finite main-clause predicate after a subject
 # noun phrase or its relative clause (`Audit logs that contain tokens retain all events.`).
 _PURE_FINITE_VERBS = _PURE_VERBAL_PREDICATES | {
-    "accept", "affect", "allow", "appear", "apply", "avoid", "become", "belong", "carry", "cause",
-    "confirm", "contain", "create", "delete", "depend", "detect", "differ", "disable", "eliminate",
-    "emit", "enable", "enforce", "ensure", "exceed", "exclude", "exist", "expire", "expose",
-    "follow", "forbid", "generate", "give", "guarantee", "happen", "ignore", "improve", "include",
-    "increase", "inherit", "keep", "lack", "lose", "maintain", "mean", "occur", "omit", "persist",
-    "preserve", "prevent", "produce", "protect", "prove", "provide", "receive", "reduce", "reject",
-    "remain", "remember", "remove", "replace", "require", "retain", "save", "seem", "send", "solve",
-    "succeed", "survive", "take", "validate", "verify", "work",
+    "accept", "affect", "allow", "appear", "apply", "avoid", "become", "belong", "capture",
+    "captures", "carry", "cause", "collect", "collects", "confirm", "contain", "create", "delete",
+    "depend", "describe", "describes", "detect", "differ", "disable", "discard", "discards",
+    "eliminate", "emit", "enable", "encode", "encodes", "encrypt", "encrypts", "enforce", "ensure",
+    "evaluate", "evaluates", "exceed", "exclude", "execute", "executes", "exist", "expire",
+    "explain", "explains", "expose", "extract", "extracts", "follow", "forbid", "gather", "gathers",
+    "generate", "give", "guarantee", "happen", "identify", "identifies", "ignore", "improve",
+    "include", "increase", "inherit", "inspect", "inspects", "invoke", "invokes", "keep", "lack",
+    "lose", "maintain", "mean", "modify", "modifies", "notify", "notifies", "observe", "observes",
+    "occur", "omit", "parse", "parses", "perform", "performs", "persist", "preserve", "prevent",
+    "produce", "protect", "prove", "provide", "publish", "publishes", "receive", "recover",
+    "recovers", "redact", "redacts", "reduce", "register", "registers", "reject", "remain",
+    "remember", "remove", "render", "renders", "replace", "require", "resolve", "resolves",
+    "restore", "restores", "restrict", "restricts", "retain", "retry", "retries", "revert",
+    "reverts", "revoke", "revokes", "rewrite", "rewrites", "rotate", "rotates", "sanitize",
+    "sanitizes", "save", "seem", "send", "serialize", "serializes", "simplify", "simplifies",
+    "solve", "specify", "specifies", "submit", "submits", "succeed", "summarize", "summarizes",
+    "suppress", "suppresses", "survive", "suspend", "suspends", "take", "terminate", "terminates",
+    "transform", "transforms", "truncate", "truncates", "validate", "verify", "violate", "violates",
+    "work",
 }
 _OBJECT_TAKING_PREDICATES = {
     "break", "breaks", "change", "changes", "cost", "costs", "cover", "covers", "drop", "drops",
@@ -171,10 +184,55 @@ _OBJECT_TAKING_PREDICATES = {
     "show", "shows", "skip", "skips", "stay", "stays", "store", "stores", "support", "supports",
     "want", "wants", "write", "writes",
 }
-_PREDICATE_FOLLOWERS = {
+_OBJECT_FOLLOWERS = {
     "all", "every", "each", "any", "no", "the", "a", "an", "both", "most", "many", "some",
-    "their", "its", "our", "this", "that", "these", "those", "fast", "cleanly", "well",
-    "automatically", "correctly", "reliably", "safely", "properly",
+    "my", "your", "their", "its", "our", "this", "that", "these", "those",
+    "them", "us", "him", "her", "me", "themselves", "itself", "ourselves", "yourselves",
+    "myself", "himself", "herself", "everything", "nothing", "something", "anything",
+    "everyone", "someone", "anyone", "nobody", "none", "others", "another",
+}
+_MANNER_ADVERBS = {
+    "fast", "cleanly", "well", "automatically", "correctly", "reliably", "safely", "properly",
+}
+_PREDICATE_FOLLOWERS = _OBJECT_FOLLOWERS | _MANNER_ADVERBS
+# Irregular English past forms that are strictly simple past (never passive past participles).
+_SIMPLE_PAST_ONLY = {
+    "became", "began", "blew", "broke", "came", "chose", "drew", "drove", "fell", "flew",
+    "forgot", "froze", "gave", "grew", "hid", "knew", "ran", "rang", "rose", "sang", "sank",
+    "saw", "shrank", "spoke", "stole", "swam", "threw", "took", "went", "woke", "wore", "wrote",
+}
+# Irregular past/participle verb forms beyond regular `-ed`.
+_IRREGULAR_PAST = _SIMPLE_PAST_ONLY | {
+    "bent", "bound", "bought", "brought", "built", "burnt", "caught", "cost", "cut", "dealt",
+    "dug", "fed", "felt", "fought", "found", "heard", "held", "hit", "hung", "hurt", "kept",
+    "learnt", "led", "left", "lent", "let", "lost", "made", "meant", "met", "paid", "put",
+    "read", "said", "sat", "sent", "set", "shed", "shut", "slept", "slid", "sold", "sought",
+    "spent", "split", "spread", "stood", "stuck", "struck", "swept", "taught", "thought", "told",
+    "understood", "won", "wound",
+}
+# Strictly intransitive regular past forms (cannot act as a passive participle after a noun).
+_INTRANSITIVE_PAST = {
+    "belonged", "crashed", "depended", "differed", "disappeared", "existed", "expired", "failed",
+    "happened", "mattered", "occurred", "persisted", "remained", "stayed", "succeeded", "survived",
+    "vanished", "worked",
+}
+# Pronouns and determiners that introduce a contact (zero-)relative clause after an object NP
+# (`Keep files you always need.`, `Keep files the reviewer always requests.`,
+# `Audit records reviewers always request.`).
+_CONTACT_REL_PRONOUNS = {
+    "i", "you", "we", "they", "he", "she", "it", "everyone", "someone", "anyone", "nobody",
+}
+_CONTACT_REL_DETS = {
+    "the", "a", "an", "this", "these", "those", "my", "our", "your", "its", "their",
+    "every", "each", "all", "some", "most", "many", "both", "any", "no",
+}
+# Imperative verbs that are not used as noun-phrase modifiers (`Keep files reviewers always request.`,
+# `Keep data CI always needs.`).
+_STRICT_IMPERATIVE_VERBS = {
+    "ask", "avoid", "choose", "cite", "clarify", "describe", "do", "don't", "dont", "enforce",
+    "ensure", "explain", "forbid", "forget", "honor", "ignore", "inform", "keep", "leave", "let",
+    "let's", "obey", "omit", "prefer", "preserve", "prevent", "prohibit", "protect", "remember",
+    "remind", "respect", "retain", "summarize", "tell", "warn",
 }
 _NP_INTRODUCERS = {
     "the", "a", "an", "all", "every", "each", "any", "no", "this", "that", "these", "those",
@@ -283,11 +341,53 @@ def _clause_words(text: str) -> List[str]:
     return [w.lower().replace("’", "'") for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)]
 
 
+_NON_PLURAL_S = {
+    "always", "afterwards", "backwards", "besides", "does", "downwards", "forwards", "has",
+    "hers", "his", "its", "minus", "nowadays", "ours", "perhaps", "plus", "regardless",
+    "sometimes", "theirs", "this", "thus", "towards", "unless", "upwards", "was", "whereas",
+    "yes", "yours",
+}
+
+
+def _is_plural_noun(word: str) -> bool:
+    return (len(word) >= 4 and word.endswith("s")
+            and not word.endswith(("ss", "us", "is"))
+            and word not in _NON_PLURAL_S)
+
+
+def _past_stem_in(word: str, verbs: Set[str]) -> bool:
+    if len(word) < 4 or not word.endswith("ed"):
+        return False
+    if word.endswith("ied") and len(word) >= 5 and (word[:-3] + "y") in verbs:
+        return True
+    if word[:-2] in verbs or word[:-1] in verbs:
+        return True
+    if len(word) >= 6 and word[-3] == word[-4] and word[:-3] in verbs:
+        return True
+    return False
+
+
+def _is_past_verb(word: str) -> bool:
+    if word in _IRREGULAR_PAST:
+        return True
+    verbs = _VERBS | _REL_VERBS | _PURE_FINITE_VERBS
+    if _past_stem_in(word, verbs):
+        return True
+    for prefix in _VERB_PREFIXES:
+        if word.startswith(prefix) and _past_stem_in(word[len(prefix):], verbs):
+            return True
+    return False
+
+
+def _is_pure_finite_past(word: str) -> bool:
+    return word in _SIMPLE_PAST_ONLY or _past_stem_in(word, _PURE_FINITE_VERBS)
+
+
 def _is_rel_verb(word: str) -> bool:
     """True for a finite verb that can head a relative clause inside a noun-phrase subject."""
     if word in _FINITE_AUX or word in _DO_AUX or word in _REL_VERBS or _is_imperative_verb(word):
         return True
-    if word in _MODIFIER_PREDICATES:
+    if word in _MODIFIER_PREDICATES or _is_past_verb(word):
         return True
     if len(word) >= 5 and word.endswith("ed"):
         return True
@@ -312,13 +412,92 @@ def _is_3sg_verb(word: str) -> bool:
     return word[:-1] in verbs
 
 
-def _has_post_relative_predicate(rel_words: List[str]) -> bool:
-    """True when a subject-modifying relative clause (`that ...`) has already completed its own verb
-    and is followed by a main-clause finite predicate (`Audit logs that contain tokens never expire.`,
-    `Audit logs that contain tokens retain all events.`, `Audit logs that are old are always retained.`).
-    False when coordinated auxiliaries/verbs (`Audit logs that are archived and have never expired.`),
-    infinitives (`Audit logs that fail to retain all events.`), or internal adverbs (`Audit logs that
-    never expire.`, `Audit records that are not always clean.`) stay inside the relative clause."""
+def _has_object_follower(words: List[str], idx: int) -> bool:
+    nxt = words[idx + 1] if idx + 1 < len(words) else ""
+    if not nxt:
+        return False
+    if nxt in _OBJECT_FOLLOWERS:
+        return True
+    if nxt in ("it", "you"):
+        nxt2 = words[idx + 2] if idx + 2 < len(words) else ""
+        # Avoid reading a contact-relative subject (`all build files it needs`) as a direct object.
+        return not nxt2 or not (_is_rel_verb(nxt2) or _is_3sg_verb(nxt2) or nxt2 in ("always", "never"))
+    return False
+
+
+def _has_predicate_follower(words: List[str], idx: int) -> bool:
+    nxt = words[idx + 1] if idx + 1 < len(words) else ""
+    return _has_object_follower(words, idx) or nxt in _MANNER_ADVERBS
+
+
+def _is_finite_past_predicate(words: List[str], idx: int) -> bool:
+    """True when `words[idx]` is an active or intransitive finite past-tense verb rather than a
+    prenominal or reduced-passive past participle (`archived entries`, `entries retained for review`)."""
+    word = words[idx]
+    prev = words[idx - 1] if idx > 0 else ""
+    nxt = words[idx + 1] if idx + 1 < len(words) else ""
+    if prev in _NP_INTRODUCERS:
+        return False
+    if word in _SIMPLE_PAST_ONLY:
+        return True
+    if word in _INTRANSITIVE_PAST:
+        return (not nxt or nxt in _MANNER_ADVERBS or nxt in _POST_NOUN_PREPS
+                or _has_object_follower(words, idx))
+    if not _is_past_verb(word):
+        return False
+    if _has_object_follower(words, idx):
+        return True
+    if _is_pure_finite_past(word) and _is_plural_noun(prev) and nxt:
+        if nxt not in _POST_NOUN_PREPS and nxt not in _POST_NOUN_ADVERBS and not nxt.endswith("ly"):
+            return True
+    return False
+
+
+def _has_rel_verb_later(tail: List[str], min_idx: int = 1) -> bool:
+    for j in range(min_idx, len(tail)):
+        w = tail[j]
+        if w in _CLAUSE_SUBORDINATORS:
+            break
+        if tail[j - 1] in _NP_INTRODUCERS:
+            continue
+        if _is_rel_verb(w) or _is_3sg_verb(w):
+            return True
+    return False
+
+
+def _starts_contact_relative(words: List[str], idx: int) -> bool:
+    """True when `words[idx:]` starts a zero-relative clause (`Keep files reviewers always request.`,
+    `Keep files you always need.`, `Keep files the reviewer always requests.`,
+    `Audit records reviewers always request never expire.`)."""
+    word = words[idx]
+    prev = words[idx - 1]
+    nxt = words[idx + 1] if idx + 1 < len(words) else ""
+    if word in _FINITE_AUX or word in _DO_AUX or word in ("always", "never", "not"):
+        return False
+    if word in _CONTACT_REL_PRONOUNS:
+        return _has_rel_verb_later(words[idx:], min_idx=1)
+    if word in _CONTACT_REL_DETS:
+        if nxt in (_FINITE_AUX | _DO_AUX | {"always", "never", "not"}):
+            return False
+        return _has_rel_verb_later(words[idx:], min_idx=2)
+    if (_is_plural_noun(prev) and _is_plural_noun(word)
+            and word not in _PURE_VERBAL_PREDICATES
+            and not (_is_3sg_verb(word) and _has_object_follower(words, idx))):
+        return _has_rel_verb_later(words[idx:], min_idx=1)
+    if (words[0] in _STRICT_IMPERATIVE_VERBS
+            and word not in (_PURE_FINITE_VERBS | _POST_NOUN_PREPS | _POST_NOUN_ADVERBS)
+            and not _is_past_verb(word)):
+        return _has_rel_verb_later(words[idx:], min_idx=1)
+    return False
+
+
+def _has_post_relative_predicate(rel_words: List[str], has_subject: bool = False) -> bool:
+    """True when a subject-modifying relative clause (`that ...` or a zero-relative clause when
+    `has_subject=True`) has already completed its own verb and is followed by a main-clause finite
+    predicate (`Audit logs that contain tokens never expire.`, `Audit logs that contain tokens
+    retained all events.`, `Audit logs that contain all entries summarize them.`, `Audit records
+    reviewers always request never expire.`). False when coordinated auxiliaries/verbs, infinitives,
+    or internal adverbs stay inside the relative clause."""
     seen_rel_verb = False
     in_rel_aux = False
     after_coord = False
@@ -354,7 +533,7 @@ def _has_post_relative_predicate(rel_words: List[str]) -> bool:
                 in_rel_aux = True
                 after_coord = False
                 continue
-            if _is_rel_verb(word) or word in _PURE_FINITE_VERBS:
+            if _is_rel_verb(word) or word in _PURE_FINITE_VERBS or _is_3sg_verb(word):
                 # Coordinated verb inside the relative clause (`that are archived and retain all tags`).
                 seen_rel_verb = True
                 in_rel_aux = False
@@ -362,9 +541,10 @@ def _has_post_relative_predicate(rel_words: List[str]) -> bool:
                 continue
             after_coord = False
         if not seen_rel_verb:
-            if _is_rel_verb(word):
-                seen_rel_verb = True
-                in_rel_aux = word in _FINITE_AUX or word in _DO_AUX
+            if (not has_subject or idx > 0) and prev not in _NP_INTRODUCERS:
+                if _is_rel_verb(word) or _is_3sg_verb(word):
+                    seen_rel_verb = True
+                    in_rel_aux = word in _FINITE_AUX or word in _DO_AUX
             continue
         # Still inside the relative clause's own auxiliary phrase (`are always old`, `are not always clean`,
         # `do not always match`, `have never expired`, `have been archived`).
@@ -373,15 +553,20 @@ def _has_post_relative_predicate(rel_words: List[str]) -> bool:
                 continue
             in_rel_aux = False
             continue  # participle / complement completing the relative clause's auxiliary
+        if (prev not in _NP_INTRODUCERS and word in _CONTACT_REL_PRONOUNS
+                and _has_rel_verb_later(rel_words[idx:], min_idx=1)):
+            return _has_post_relative_predicate(rel_words[idx:], has_subject=True)
         if word in _FINITE_AUX or word in _DO_AUX:
             return True
-        if word in ("always", "never"):
+        if word in ("always", "never") and nxt:
             return True
         if prev not in _NP_INTRODUCERS:
             if word in _PURE_FINITE_VERBS:
                 return True
+            if _is_finite_past_predicate(rel_words, idx):
+                return True
             if (word in _OBJECT_TAKING_PREDICATES or _is_imperative_verb(word) or word in _REL_VERBS
-                    or _is_3sg_verb(word)) and nxt in _PREDICATE_FOLLOWERS:
+                    or _is_3sg_verb(word)) and _has_predicate_follower(rel_words, idx):
                 return True
     return False
 
@@ -431,18 +616,25 @@ def _is_imperative_clause(text: str) -> bool:
             continue
         if after_coord and word in _CLAUSE_TAKING_VERBS:
             break
-        if after_coord and (word in _DO_AUX or _is_imperative_verb(word) or word in _PURE_FINITE_VERBS):
+        if after_coord and (word in _DO_AUX or _is_imperative_verb(word) or word in _PURE_FINITE_VERBS
+                            or _is_past_verb(word)):
             after_coord = False
             continue
         after_coord = False
+        if not causative and idx >= 2 and prev not in _NP_INTRODUCERS and _starts_contact_relative(words, idx):
+            if _has_post_relative_predicate(words[idx:], has_subject=True):
+                return False
+            break
         if word in _FINITE_AUX or word in _DO_AUX:
             return False
-        if word in ("always", "never"):
+        if word in ("always", "never") and nxt:
             return False
         if not causative and idx >= 2 and prev not in _NP_INTRODUCERS:
             if word in _PURE_FINITE_VERBS:
                 return False
-            if word in _OBJECT_TAKING_PREDICATES and nxt in _PREDICATE_FOLLOWERS:
+            if _is_finite_past_predicate(words, idx):
+                return False
+            if word in _OBJECT_TAKING_PREDICATES and _has_predicate_follower(words, idx):
                 return False
     return True
 
@@ -484,8 +676,10 @@ def _is_imperative_modifier(text: str) -> bool:
         if is_participle and prev != "to":
             if word in _PURE_VERBAL_PREDICATES:
                 return False
+            if _is_finite_past_predicate(words, idx):
+                return False
             if prev not in _NP_INTRODUCERS and _is_3sg_verb(word):
-                if prev.endswith("s"):
+                if _is_plural_noun(prev):
                     return False
                 if nxt and nxt not in _POST_NOUN_PREPS and nxt not in _POST_NOUN_ADVERBS and not nxt.endswith("ly"):
                     return False

@@ -1289,10 +1289,10 @@ def alignment_scan(root: Path, tasks: dict) -> Tuple[List[dict], List[str]]:
         dedup_key, display_path = _canonical_alignment_path(root, path_part)
         if dedup_key in seen:
             continue
-        seen.add(dedup_key)
         content = read_pointer(root, task.alignment_ref)
         if content is None:
             continue
+        seen.add(dedup_key)
         scanned.append(display_path)
         for hit in unsourced_claims(content, root):
             found.append({"task": task.id, "file": display_path, "line": hit["line"], "text": hit["text"],
