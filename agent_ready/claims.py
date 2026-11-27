@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set
 
-from .docs import approved_part, plain_lines
+from . import gitio
+from .docs import approved_part, block_flags, plain_lines
 
 _CONCLUSION = re.compile(
     r"兼容|可行|可逆|稳定(?:低于|高于|小于|大于|不超过|在)|覆盖(?:了)?(?:全部|所有)|全部覆盖|全覆盖"
@@ -28,7 +29,9 @@ _CONCLUSION = re.compile(
 _HEDGE = re.compile(r"估计|预计|假设|(?<!不)可能|(?<![A-Za-z0-9_-])(?:estimated?|estimates|expected|expect|assumed?"
                     r"|assuming|assumption|may|might|likely|probably|possibly|perhaps)(?![A-Za-z0-9_-])", re.I)
 _PENDING = re.compile(r"待证|未证|(?<![A-Za-z0-9_-])(?:TBD|unverified|to be verified)(?![A-Za-z0-9_-])", re.I)
-_HEAD_HEDGE = re.compile(r"^\s*(?:待证|估计|预计|假设|可能)\s*[：:]")
+_HEAD_HEDGE = re.compile(
+    r"^\s*(?:(?:[-*+]|\d{1,3}[.、)）])\s*)?(?:\*\*|__)?\s*"
+    r"(?:估计|预计|假设|可能|estimated?|expected|assumed?|assumption)\s*(?:\*\*|__)?\s*[：:]\s*$", re.I)
 _BACKTICK = re.compile(r"`([^`\n]+)`")
 _EXTENSION = re.compile(r"[^/\s<>`]\.[A-Za-z][A-Za-z0-9]{0,7}$")
 _LINE_SUFFIX = re.compile(r":\d+(?:[-–]\d+)?$")
@@ -36,6 +39,7 @@ _GLOB_SUFFIX = re.compile(r"(?:/\*\*?)+/?$|/+$")
 _LINK = re.compile(r"\]\([^)\s]+\)")
 _URL = re.compile(r"https?://\S+", re.I)
 _COMMIT = re.compile(r"(?<![0-9A-Za-z])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![0-9A-Za-z])")
+_HEX_TOKEN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])")
 _RECEIPT = re.compile(r"(?<![0-9A-Za-z])[a-z]{1,4}-\d{8}T\d{6}Z-[0-9a-f]{8}(?![0-9A-Za-z])")
 _SENTENCE = re.compile(r"[。！？；!?;|]|(?<![0-9])\.(?=\s|$)")  # `3. ` is a list number, not an end
 _CLAUSE = re.compile(r"[，：,:]")
@@ -52,17 +56,59 @@ _SOFT_WORDS = {"all", "always", "never"}
 _LEAD = re.compile(r"^[\s>*_|+\-–—•]*(?:\d{1,3}[.、)）]\s*)?[\s*_]*")
 _LEAD_ADVERBS = {"always", "never", "please", "just", "also", "then", "first", "now", "so", "and"}
 _VERBS = set("""
-add adjust allow apply approve ask avoid back block build bump call change check clean clear close collect commit
-compare configure confirm convert copy count cover create delete deploy describe disable do don't dont drop enable
-ensure exclude explain export fetch fill finish fix follow format generate give handle import include install keep
-label leave let let's limit link list load lock log make mark measure merge move name note open pass pick pin
-prefer prepare print publish pull push put read rebuild record reduce re-run rerun refresh register reject release
-remove rename repeat replace report request reset restart restore retry return review rewrite run save scan
-select send set ship show sign skip sort split start stop store submit switch take tell test track treat trim try
-turn update upgrade upload use validate verify wait watch wrap write
+accept activate add adjust aggregate align allocate allow amend annotate append apply approve archive ask assess
+assert assign attach audit avoid back backup batch be bench benchmark bind bisect block bootstrap build bump bundle
+cache calculate call cancel capture cat catalog check checkout cherry-pick chmod cite clarify classify clean clear
+clone close collect combine commit compact compare compile compress compute confirm connect consolidate constrain
+continue convert copy count cover create deactivate debug decode decompress dedup deduplicate defer define delegate
+delete deliver demand deny deploy deprecate derive describe deserialize destroy detach detect diff disable discard
+disconnect discover display do document don't dont download draft drain drop dump edit emit enable encode encrypt
+enforce ensure enumerate erase escape evaluate evict examine exclude execute expand expire explain export extract
+fetch fill filter find finish fix flag flatten flip flush fold follow forbid force fork format forward freeze
+gather generate get give grant grep group guard halt handle hash hide hold identify ignore implement import include
+index infer inform init initialize inline inspect install interrupt invalidate investigate invoke isolate keep kill
+label launch leave let let's limit link lint list listen load locate lock log maintain make manage map mark mask
+match measure merge migrate minimize mirror mock modify monitor mount move mute name negate normalize note notify
+observe omit open operate optimize order output override overwrite pack package pad parse pass patch pause perform
+persist pick pin ping pipe plan polish poll post postpone prefer prepare preserve prevent print prioritize probe
+process profile prohibit promote prompt protect prove provide provision proxy prune publish pull purge push put
+query queue quit quote read rebalance rebase rebuild recheck reconcile record recover redact redirect redo reduce
+refactor reference refresh refuse register reject release reload remember remove rename render reopen repair repeat
+replace replay replicate report reproduce request require re-run rerun reserve reset resize resolve restart restore
+restrict resume retain retire retry return reverse revert review revoke rewrite rollback rotate route run sample
+sanitize save scale scan schedule scrub seal search seed select send separate serialize serve set share ship show
+shrink shutdown sign silence simplify simulate skip sort specify split squash stage stamp start stash state stop
+store strip stub submit subscribe summarize suppress suspend swap sweep switch sync synchronize tag take teardown
+tee tell terminate test thaw throttle tidy time toggle touch trace track transfer transform translate treat triage
+trigger trim truncate try tune turn unbind undo unescape unfreeze unify unlink unload unlock unmount unpack
+unpublish unregister unseal unset unsubscribe unzip update upgrade upload use validate verify wait warn watch wipe
+wrap write zero zip
 """.split())
+_VERB_PREFIXES = ("re-", "re", "un-", "de-", "pre-", "cross-", "auto-", "over-")
+_SUBJECT_FOLLOWERS = {
+    "is", "are", "was", "were", "am", "has", "have", "had", "does", "did",
+    "will", "would", "can", "could", "may", "might", "always", "never",
+}
 _REQUIREMENT = re.compile(r"(?<![A-Za-z])(?:must|should|shall|need(?:s|ed)?\s+to|needs?|wants?|wanted|would\s+like"
                           r"|ha(?:ve|s)\s+to|make\s+sure|required|requires?)(?![A-Za-z])", re.I)
+
+
+def _is_commit(token: str, root: Optional[Path], cache: Optional[Dict[str, bool]] = None) -> bool:
+    """7-40 lowercase hex: mixed digits+letters match statically; pure-digit (e.g. `5924947`) or pure-letter
+    tokens count only when they resolve to an actual commit whose SHA starts with `token` in `root`."""
+    if _COMMIT.fullmatch(token):
+        return True
+    if root is None or not _HEX_TOKEN.fullmatch(token):
+        return False
+    if cache is not None and token in cache:
+        return cache[token]
+    found = False
+    if (root / ".git").exists():
+        resolved = gitio.resolve_commit(root, token)
+        found = bool(resolved and resolved.startswith(token))
+    if cache is not None:
+        cache[token] = found
+    return found
 
 
 def _path_like(text: str, root: Optional[Path]) -> bool:
@@ -81,11 +127,11 @@ def _path_like(text: str, root: Optional[Path]) -> bool:
         return False
 
 
-def _backtick_source(span: str, root: Optional[Path]) -> bool:
+def _backtick_source(span: str, root: Optional[Path], commit_cache: Optional[Dict[str, bool]] = None) -> bool:
     text = span.strip()
     if not text or text.startswith("-"):
         return False  # a command-line option such as `--json/--text` is not a source
-    if _URL.match(text) or _COMMIT.fullmatch(text) or _RECEIPT.fullmatch(text):
+    if _URL.match(text) or _RECEIPT.fullmatch(text) or _is_commit(text, root, commit_cache):
         return True
     if "#" in text:
         head = text.split("#", 1)[0]
@@ -93,12 +139,27 @@ def _backtick_source(span: str, root: Optional[Path]) -> bool:
     return _path_like(text, root)
 
 
-def _has_source(sentence: str, root: Optional[Path] = None) -> bool:
-    if any(_backtick_source(span, root) for span in _BACKTICK.findall(sentence)):
+def _has_source(sentence: str, root: Optional[Path] = None,
+                commit_cache: Optional[Dict[str, bool]] = None) -> bool:
+    if any(_backtick_source(span, root, commit_cache) for span in _BACKTICK.findall(sentence)):
         return True
     outside = _BACKTICK.sub(" ", sentence)
-    return bool(_LINK.search(outside) or _URL.search(outside) or _COMMIT.search(outside)
-                or _RECEIPT.search(outside))
+    if _LINK.search(outside) or _URL.search(outside) or _COMMIT.search(outside) or _RECEIPT.search(outside):
+        return True
+    if root is not None:
+        return any(_is_commit(token, root, commit_cache) for token in _HEX_TOKEN.findall(outside))
+    return False
+
+
+def _is_imperative_verb(word: str) -> bool:
+    if word in _VERBS:
+        return True
+    if len(word) >= 6 and word.endswith(("ize", "ify")):
+        return True
+    for prefix in _VERB_PREFIXES:
+        if word.startswith(prefix) and word[len(prefix):] in _VERBS:
+            return True
+    return False
 
 
 def _statement(sentence: str) -> bool:
@@ -112,7 +173,14 @@ def _statement(sentence: str) -> bool:
     words = re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)
     while words and words[0].lower() in _LEAD_ADVERBS:
         words = words[1:]
-    return not (words and words[0].lower().replace("’", "'") in _VERBS)
+    if not words:
+        return True
+    first = words[0].lower().replace("’", "'")
+    if not _is_imperative_verb(first):
+        return True
+    if len(words) >= 2 and words[1].lower() in _SUBJECT_FOLLOWERS:
+        return True
+    return False
 
 
 def _sentences(line: str) -> List[str]:
@@ -149,21 +217,28 @@ def _indent(line: str) -> int:
 
 def skipped_lines(lines: List[str]) -> Set[int]:
     """Indexes of the owner's need (owner page item 1) and of the stop conditions (v0.8.6): not the agent's
-    judgement, never scanned. An item runs to the next list item that is not deeper, the next heading, or a line
-    that is not indented after a blank line; a heading with 停手条件 runs to the next heading of its level or
-    higher. A label line that is not a list item (`停手条件：` then a list) runs over the list under it."""
+    judgement, never scanned. Uses the Markdown block recognizer so headings or labels inside code blocks or
+    quotes never start or terminate a skipped region. An item runs to the next list item that is not deeper,
+    the next heading, a top-level code block or quote, or a line that is not indented after a blank line; a
+    heading with 停手条件 runs to the next real heading of its level or higher. A label line that is not a
+    list item (`停手条件：` then a list) runs over the list under it."""
+    flags = block_flags(lines)
     skipped: Set[int] = set()
     index = 0
     while index < len(lines):
+        if not flags[index]:
+            index += 1
+            continue
         line = lines[index]
         heading = _HEADING.match(line)
         if heading and "停手条件" in line:
             level = len(heading.group(1))
             end = index + 1
             while end < len(lines):
-                other = _HEADING.match(lines[end])
-                if other and len(other.group(1)) <= level:
-                    break
+                if flags[end]:
+                    other = _HEADING.match(lines[end])
+                    if other and len(other.group(1)) <= level:
+                        break
                 end += 1
             skipped.update(range(index, end))
             index = end
@@ -178,6 +253,11 @@ def skipped_lines(lines: List[str]) -> Set[int]:
         previous_blank = False
         while end < len(lines):
             other = lines[end]
+            if not flags[end]:
+                if flags[end - 1] and _indent(other) <= base:
+                    break  # a top-level code block or quote ends the item
+                end += 1
+                continue
             if not other.strip():
                 previous_blank = True
                 end += 1
@@ -201,9 +281,11 @@ def skipped_lines(lines: List[str]) -> Set[int]:
 
 def unsourced_claims(content: str, root: Optional[Path] = None) -> List[dict]:
     """[{line, text, words}] for the approved body of one alignment record; line numbers are 1-based. `root`
-    (the repository) lets a backtick span that names an existing directory count as a source."""
+    (the repository) lets a backtick span naming an existing directory, or an all-digit/all-letter commit SHA
+    that resolves in the repository, count as a source."""
     lines = approved_part(content).splitlines()
     skipped = skipped_lines(lines)
+    commit_cache: Dict[str, bool] = {}
     found: List[dict] = []
     for index, line, plain in plain_lines("\n".join(lines)):
         stripped = line.strip()
@@ -214,15 +296,19 @@ def unsourced_claims(content: str, root: Optional[Path] = None) -> List[dict]:
         words: List[str] = []
         sentences: List[str] = []
         for sentence in _sentences(text):
-            if _PENDING.search(sentence) or _has_source(sentence, root):
+            if _PENDING.search(sentence) or _has_source(sentence, root, commit_cache):
                 continue
             statement = None
             hit = []
-            covered = False
+            cover_next = False
             for clause in _clauses(sentence):
                 if _HEAD_HEDGE.match(clause):
-                    covered = True  # `待证：…` / `预计：…` covers the rest of the sentence
-                if covered or _HEDGE.search(_BACKTICK.sub("", clause)):
+                    cover_next = True  # `预计：…` covers only the immediately following clause
+                    continue
+                if cover_next:
+                    cover_next = False
+                    continue
+                if _HEDGE.search(_BACKTICK.sub("", clause)):
                     continue
                 for match in _CONCLUSION.finditer(_BACKTICK.sub("", clause)):
                     word = match.group(0)

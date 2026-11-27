@@ -1223,7 +1223,7 @@ def inputs_hint(root: Path, profile: Profile, cid: str, receipt: Optional[dict],
     example = json.dumps({"inputs": shown}, ensure_ascii=False)[1:-1]
     where = "judge" if tier == DEFAULT_TIER else f"judge.tiers.{tier}"
     return (f"{INPUTS_HINT}。写法：在组件 {cid} 的 {where} 里加上 {example}（裁判还读组件外的文件，就一并列上），"
-            f"再跑一次 verify；之后只有这些路径变了才作废")
+            f"再跑一次 verify；之后只改这些路径以外的文件并提交不再让收据作废")
 
 
 # ---------------------------------------------------------------- injection (manual flow)

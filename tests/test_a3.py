@@ -44,6 +44,13 @@ class A3HedgeClauseTest(unittest.TestCase):
     def test_a3_1_example_is_reminded_and_the_hedged_form_is_not(self):
         self.assertTrue(reminded(HEDGE_EXAMPLE + "。"))
         self.assertTrue(reminded("预计 8 分钟，默认层稳定低于 900 秒。"))
+        self.assertTrue(reminded("预计：3 秒，稳定低于 900 秒。"))
+        self.assertTrue(reminded("估计：3 秒，稳定低于 900 秒。"))
+        self.assertTrue(reminded("1. 预计：3 秒，稳定低于 900 秒。"))
+        self.assertTrue(reminded("预计：接口兼容，模块相互独立。"))
+        self.assertFalse(reminded("预计：稳定低于 900 秒。"))
+        self.assertFalse(reminded("1. 预计：稳定低于 900 秒。"))
+        self.assertFalse(reminded("待证：3 秒，稳定低于 900 秒。"))
         self.assertFalse(reminded("稳定低于 900 秒（估计）。"))
         self.assertFalse(reminded("估计稳定低于 900 秒。"))
 
@@ -102,12 +109,17 @@ class A3SourcesTest(unittest.TestCase):
         ("计算完全兼容，见 `a#b`。", True),
         ("计算完全兼容，用 `merge-tool` 合并。", True),
         ("Run all tests before merging.", False),
+        ("Audit all records before archiving.", False),
+        ("Re-audit all records before archiving.", False),
+        ("Scrutinize all entries before release.", False),
         ("Always run the linter first.", False),
         ("Please never push on Fridays.", False),
         ("Users must always see the banner.", False),
         ("We want all exports in one folder.", False),
         ("All modules are independent.", True),
         ("The cache is always warm.", True),
+        ("Build always passes.", True),
+        ("Unclear specs always cause rework.", True),
         ("Run the tests; the modules are independent.", True),
         ("Run all tests, the loader is fully compatible.", True),
     )
@@ -120,6 +132,47 @@ class A3SourcesTest(unittest.TestCase):
     def test_a3_3_directory_needs_the_repository(self):
         self.assertFalse(reminded("计算完全兼容，见 `tools/`。", self.root))
         self.assertTrue(reminded("计算完全兼容，见 `tools/`。", None))
+
+    def test_a3_3_all_digit_commit_resolves_in_repository_and_plain_numbers_do_not(self):
+        import hashlib
+        import subprocess
+        # Build a self-contained git repo containing a real all-digit commit and a real all-letter commit.
+        repo = self.root / "gitrepo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        empty_tree = subprocess.run(["git", "-C", str(repo), "mktree"], input=b"",
+                                    stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+
+        def make_commit(predicate):
+            nonce = 0
+            while True:
+                body = (f"tree {empty_tree}\nauthor T <t@example.invalid> 1700000000 +0000\n"
+                        f"committer T <t@example.invalid> 1700000000 +0000\n\ncase {nonce}\n").encode()
+                sha = hashlib.sha1(f"commit {len(body)}\0".encode() + body).hexdigest()
+                if predicate(sha[:7]):
+                    got = subprocess.run(["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+                                         input=body, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+                    self.assertEqual(got, sha)
+                    return sha[:7], sha
+                nonce += 1
+
+        all_digits, _ = make_commit(lambda s: s.isdigit())
+        all_letters, all_letters_full = make_commit(lambda s: s.isalpha())
+        # A tag named like a date pointing to a commit must not pass as a commit SHA.
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/tags/20261120", all_letters_full], check=True)
+        self.assertFalse(reminded(f"纸张格式完全兼容，见 `{all_digits}`。", repo))
+        self.assertFalse(reminded(f"纸张格式完全兼容，见 {all_digits}。", repo))
+        self.assertFalse(reminded(f"纸张格式完全兼容，见 `{all_letters}`。", repo))
+        self.assertTrue(reminded("纸张格式完全兼容，见 `1234567`。", repo))
+        self.assertTrue(reminded("日期 20261120，纸张格式完全兼容。", repo))
+        self.assertTrue(reminded("日期 `20261120`，纸张格式完全兼容。", repo))
+        self.assertTrue(reminded("体积稳定低于 1000000 字节。", repo))
+        self.assertTrue(reminded("The build is always defaced.", repo))
+        self.assertTrue(reminded(f"纸张格式完全兼容，见 `{all_digits}`。", self.root))
+        self.assertTrue(reminded(f"纸张格式完全兼容，见 `{all_digits}`。", None))
+        if (ROOT / ".git").exists():
+            # `5924947` is the real all-digit commit of v2.0.0a2 in this repository.
+            self.assertFalse(reminded("纸张格式完全兼容，见 `5924947`。", ROOT))
 
 
 # ---------------------------------------------------------------- 4. unittest hint
@@ -252,6 +305,10 @@ class A3SkipPartsTest(unittest.TestCase):
                 ("## 停手条件\n\n- 一定先停。\n\n## 其他\n\n- 一定能做。\n", ["一定"]),
                 ("停手条件：\n- 一定先停。\n\n这件事一定能做。\n", ["一定"]),
                 ("1. 停手条件：碰到远端一定停。\n2. 判断：一定能做。\n", ["一定"]),
+                ("```markdown\n### 停手条件\n```\n两个布局都能做完。\n", ["都能"]),
+                ("> ### 停手条件\n> 一定先停。\n\n两个布局都能做完。\n", ["都能"]),
+                ("### 停手条件\n\n```markdown\n### 示例标题\n```\n\n- 一定先停。\n\n### 预算\n\n- 一定能做。\n", ["一定"]),
+                ("1. 我理解的需求：永远指向最新版。\n```\n示例\n```\n两个布局都能做完。\n", ["都能"]),
         ):
             with self.subTest(text=text):
                 self.assertEqual([w for hit in unsourced_claims(text) for w in hit["words"]], expected,
@@ -321,6 +378,8 @@ class A3InputsHintTest(Base):
         hint = next(note for note in notes if INPUTS_HINT in note)
         self.assertIn('"inputs": ["app/"]', hint)
         self.assertIn("judge", hint)
+        self.assertNotIn("只有这些路径变了才作废", hint)
+        self.assertIn("以外的文件并提交不再让收据作废", hint)
         self.assertEqual(self.q3()["level"], "有")
 
     def test_a3_7_component_change_or_dirty_edit_gives_no_hint(self):
