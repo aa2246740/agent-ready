@@ -85,10 +85,23 @@ unpublish unregister unseal unset unsubscribe unzip update upgrade upload use va
 wrap write zero zip
 """.split())
 _VERB_PREFIXES = ("re-", "re", "un-", "de-", "pre-", "cross-", "auto-", "over-")
-_SUBJECT_FOLLOWERS = {
-    "is", "are", "was", "were", "am", "has", "have", "had", "does", "did",
-    "will", "would", "can", "could", "may", "might", "always", "never",
+_IMPERATIVE_OBJECTS = {
+    "all", "every", "each", "any", "the", "a", "an", "this", "that", "these", "those",
+    "both", "no", "not", "our", "your", "my", "its", "their", "only", "just",
+    "up", "out", "off", "down", "back", "away",
 }
+_CLAUSE_TAKING_VERBS = {"ensure", "verify", "confirm", "prove", "assume", "expect", "guarantee", "remember"}
+_CLAUSE_BREAKERS = {
+    "that", "which", "who", "whom", "whose", "when", "where", "while", "before", "after",
+    "until", "unless", "because", "since", "if", "whether", "although", "though", "as", "so",
+    "for", "with", "without", "in", "on", "at", "to", "from", "by", "into", "onto", "over",
+    "under", "through", "across", "between", "during", "against",
+}
+_FINITE_AUX = {
+    "is", "are", "was", "were", "am", "has", "have", "had", "does", "did",
+    "will", "would", "can", "could", "may", "might",
+}
+_COORD = {"and", "or", "but"}
 _REQUIREMENT = re.compile(r"(?<![A-Za-z])(?:must|should|shall|need(?:s|ed)?\s+to|needs?|wants?|wanted|would\s+like"
                           r"|ha(?:ve|s)\s+to|make\s+sure|required|requires?)(?![A-Za-z])", re.I)
 
@@ -162,24 +175,39 @@ def _is_imperative_verb(word: str) -> bool:
     return False
 
 
-def _statement(sentence: str) -> bool:
+def _statement(sentence: str, clause: Optional[str] = None) -> bool:
     """False for an English imperative or requirement, where all / always / never are not conclusions."""
-    plain = _BACKTICK.sub(" x ", sentence)
-    if _REQUIREMENT.search(plain):
+    plain_sentence = _BACKTICK.sub(" x ", sentence)
+    if _REQUIREMENT.search(plain_sentence):
         return False
+    plain = _BACKTICK.sub(" x ", clause if clause is not None else sentence)
     lead = _LEAD.sub("", plain)
     if not lead[:1].isascii() or not lead[:1].isalpha():
         return True
-    words = re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)
-    while words and words[0].lower() in _LEAD_ADVERBS:
+    words = [w.lower().replace("’", "'") for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)]
+    while words and words[0] in _LEAD_ADVERBS:
         words = words[1:]
     if not words:
         return True
-    first = words[0].lower().replace("’", "'")
-    if not _is_imperative_verb(first):
+    if not _is_imperative_verb(words[0]):
         return True
-    if len(words) >= 2 and words[1].lower() in _SUBJECT_FOLLOWERS:
-        return True
+    if len(words) >= 2 and words[1] in _IMPERATIVE_OBJECTS:
+        return False
+    if words[0] in _CLAUSE_TAKING_VERBS:
+        return False
+    # Multi-word noun subjects ("Audit logs are always retained.", "Cache entries never expire.") carry a finite
+    # auxiliary/copula or uncoordinated always/never before any subordinate clause, unlike imperatives.
+    seen_coord = False
+    for word in words[1:]:
+        if word in _CLAUSE_BREAKERS:
+            break
+        if word in _COORD:
+            seen_coord = True
+            continue
+        if word in _FINITE_AUX:
+            return True
+        if not seen_coord and word in ("always", "never"):
+            return True
     return False
 
 
@@ -298,7 +326,6 @@ def unsourced_claims(content: str, root: Optional[Path] = None) -> List[dict]:
         for sentence in _sentences(text):
             if _PENDING.search(sentence) or _has_source(sentence, root, commit_cache):
                 continue
-            statement = None
             hit = []
             cover_next = False
             for clause in _clauses(sentence):
@@ -310,11 +337,12 @@ def unsourced_claims(content: str, root: Optional[Path] = None) -> List[dict]:
                     continue
                 if _HEDGE.search(_BACKTICK.sub("", clause)):
                     continue
+                statement = None
                 for match in _CONCLUSION.finditer(_BACKTICK.sub("", clause)):
                     word = match.group(0)
                     if word.lower() in _SOFT_WORDS:
                         if statement is None:
-                            statement = _statement(sentence)
+                            statement = _statement(sentence, clause)
                         if not statement:
                             continue
                     hit.append(word)

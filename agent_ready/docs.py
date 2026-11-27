@@ -62,16 +62,30 @@ def _same_anchor(a: str, b: str) -> bool:
 _FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
 _QUOTE = re.compile(r"^ {0,3}>")
+_QUOTE_PREFIX = re.compile(r"^ {0,3}> ?")
+_THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_SETEXT_EQ = re.compile(r"^ {0,3}=+[ \t]*$")
 _LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 _BLOCK_START = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|>|[-*+][ \t]|\d{1,9}[.)][ \t]|\|)")
 
 
+def _strip_quote(line: str) -> str:
+    """Strip one or more CommonMark blockquote markers (`^ {0,3}> ?`)."""
+    inner = line
+    while _QUOTE.match(inner):
+        inner = _QUOTE_PREFIX.sub("", inner, count=1)
+    return inner
+
+
 def block_flags(lines: List[str]) -> List[bool]:
     """One Markdown block recognizer (r7 ruling 4): True for a line that is ordinary text, False for a line
-    in a fenced code block (fences included), an indented code block, or a block quote (lazy continuation
-    lines included). List-item continuation lines indented by 4 spaces are not code."""
+    in a fenced code block (fences included), an indented code block, or a block quote (CommonMark lazy
+    continuation lines included only when the open block inside the quote is a paragraph, not after a quoted
+    heading, blank line, thematic break or code block). List-item continuation lines indented by 4 spaces are
+    not code."""
     flags: List[bool] = []
     fence = None
+    quote_fence = None
     quote = indented = in_list = False
     previous_blank = True
     for line in lines:
@@ -87,11 +101,36 @@ def block_flags(lines: List[str]) -> List[bool]:
         if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
             fence = opening.group(1)
             quote = indented = False
+            quote_fence = None
             flags.append(False)
             previous_blank = False
             continue
-        if _QUOTE.match(line) or (quote and not blank and not _BLOCK_START.match(line)):
-            quote = True
+        if _QUOTE.match(line):
+            inner = _strip_quote(line)
+            if quote_fence is not None:
+                closing = _FENCE_CLOSE.match(inner)
+                if closing and closing.group(1)[0] == quote_fence[0] and len(closing.group(1)) >= len(quote_fence):
+                    quote_fence = None
+                quote = False
+            elif not inner.strip():
+                quote = False
+            else:
+                qopen = _FENCE_OPEN.match(inner)
+                if qopen and not (qopen.group(1)[0] == "`" and "`" in qopen.group(2)):
+                    quote_fence = qopen.group(1)
+                    quote = False
+                elif _HEADING.match(inner) or _THEMATIC_BREAK.match(inner) or (quote and _SETEXT_EQ.match(inner)):
+                    quote = False
+                elif inner.startswith(("    ", "\t")) and not quote:
+                    quote = False
+                else:
+                    quote = True
+            indented = False
+            flags.append(False)
+            previous_blank = False
+            continue
+        quote_fence = None
+        if quote and not blank and not _BLOCK_START.match(line) and not _THEMATIC_BREAK.match(line):
             flags.append(False)
             previous_blank = False
             continue
