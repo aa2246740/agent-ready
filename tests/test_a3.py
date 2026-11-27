@@ -219,6 +219,12 @@ class A3SourcesTest(unittest.TestCase):
         ("Audit records you always keep retained all fields.", True),
         ("Audit log owners always approve.", True),
         ("Build cache entries never expire.", True),
+        ("Build files all pass validation.", True),
+        ("Audit logs from all regions fail.", True),
+        ("Audit logs that contain all entries ceased responding.", True),
+        ("Audit logs that prove that all entries passed are retained.", True),
+        ("Build workers that developers support but administrators never contact always finish.", True),
+        ("Keep files always updated by reviewers.", False),
         ("Audit logs retain all events.", True),
         ("Audit logs retained all events.", True),
         ("Audit logs kept all fields.", True),
@@ -660,6 +666,31 @@ class A3CountTest(StatusTestCase):
         self.assertIn("对齐单里没写出处的定论（8 条", out)
         _, rep, _ = self.cli("status", "--report")
         self.assertIn("对齐单里没写出处的定论（8 条", rep)
+
+    def test_a3_6_deeply_nested_relative_clause_never_hits_recursion_error(self):
+        self.write_profile(commit=True)
+        deep_chain = "Audit logs" + (" that contain entries" * 1000) + " that contain all entries are archived."
+        doc = """# 对齐单：T1　（任务号 T1，难度 standard，风险 reversible）
+
+## 主人页
+1. 我理解的需求：保留审计记录。
+2. 我的判断：
+   - {deep_chain}
+
+## 技术附页
+- 验收表：| # | 条目 | 组件 | 判法 |
+| 1 | 负数加法 | app | 机器：`{case}` |
+
+主人批准：同意（2026-11-20T09:00:00Z，records/approvals.md#T1）
+────────── 批准线（线下只追加交付说明）──────────
+""".format(deep_chain=deep_chain, case=ADD_NEG)
+        self.task("T1", doc=doc)
+        data = self.cli_json("status", expect=None)
+        self.assertEqual(len(data["alignment_claims"]), 1)
+        code, out, err = self.cli("status", expect=None)
+        self.assertIn("对齐单里没写出处的定论（1 条", out, err)
+        _, rep, _ = self.cli("status", "--report")
+        self.assertIn("对齐单里没写出处的定论（1 条", rep)
 
 
 class A3InputsHintTest(Base):
