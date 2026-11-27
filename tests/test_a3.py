@@ -22,7 +22,7 @@ from spec_guard import PINNED_LINES, line_hash, spec_versions
 from support import PY, ROOT, base_profile, judge
 from test_a2 import UT_CALC
 from test_pilot_fixes import ADD_NEG, Base, profile_with
-from test_status import StatusTestCase
+from test_status import ALIGNMENT, StatusTestCase
 
 from agent_ready.claims import skipped_lines, unsourced_claims
 from agent_ready.verify import INPUTS_HINT, unittest_hint
@@ -131,6 +131,11 @@ class A3SourcesTest(unittest.TestCase):
         ("Audit logs of failed runs are always retained.", True),
         ("Audit logs from failed runs are always retained.", True),
         ("Audit logs from failed runs never expire.", True),
+        ("Audit logs that contain tokens never expire.", True),
+        ("Audit logs that are old are always retained.", True),
+        ("Audit logs that never expire.", False),
+        ("Audit records that are not always clean.", False),
+        ("Keep records that users always need.", False),
         ("Cache entries in memory never expire.", True),
         ("Build artifacts are always reproducible.", True),
         ("Cache entries never expire.", True),
@@ -140,17 +145,30 @@ class A3SourcesTest(unittest.TestCase):
         ("Check logs and ensure metrics never drop.", False),
         ("Run the suite, including all unit tests.", False),
         ("Run the suite, for all targets.", False),
+        ("Run the suite, for all nightly runs.", False),
+        ("Run the suite, including all file changes.", False),
+        ("Run the suite, including all hash matches.", False),
+        ("Run the suite, avoiding all line breaks.", False),
         ("Run the suite, especially all smoke tests.", False),
         ("Run the suite, covering all edge cases that are slow.", False),
         ("Run the suite, and never skip smoke tests.", False),
+        ("Run the suite, please, including all unit tests.", False),
+        ("Run the suite, please, for all targets.", False),
         ("Before merging, run the suite, including all unit tests.", False),
         ("Run the suite, all unit tests pass.", True),
+        ("Run the suite, both smoke tests pass all checks.", True),
+        ("Run the suite, please, both smoke tests pass all checks.", True),
         ("Run the suite, and all unit tests pass.", True),
+        ("Run the suite, caching all builds works.", True),
         ("Run the suite, caching all builds is always safe.", True),
+        ("Run the suite, using all cores works.", True),
+        ("Run the suite, using all cores breaks CI.", True),
+        ("Run the suite, including all unit tests passes.", True),
         ("Run the suite, everything passes all checks.", True),
         ("Run the suite, which always passes.", True),
         ("Run the suite: all unit tests pass.", True),
         ("All suites pass, including all unit tests.", True),
+        ("All suites pass, please, including all unit tests.", True),
         ("Run the tests; the modules are independent.", True),
         ("Run all tests, the loader is fully compatible.", True),
         ("Run all tests, the cache is always warm.", True),
@@ -355,6 +373,16 @@ class A3SkipPartsTest(unittest.TestCase):
                 ("> - <!-- comment -->\n两个布局都能做完。\n", ["都能"]),
                 ("> 标题\n> --\n两个布局都能做完。\n", ["都能"]),
                 ("> [ref]: https://example.invalid\n两个布局都能做完。\n", ["都能"]),
+                ("> [ref]:\n> https://example.invalid\n两个布局都能做完。\n", ["都能"]),
+                ("> [ref]: https://example.invalid\n> \"title\"\n两个布局都能做完。\n", ["都能"]),
+                ("> [a\\]b]: https://example.invalid\n两个布局都能做完。\n", ["都能"]),
+                ("> [ref]: /url\n\"title\"\n两个布局都能做完。\n", ["都能"]),
+                ("> [ref]: /url\n\"multi-line\ntitle\"\n两个布局都能做完。\n", ["都能"]),
+                ("> > [ref]: /url\n> \"multi-line\n> title\"\n两个布局都能做完。\n", ["都能"]),
+                ("> 1. a\n> 2. # 停手条件\n两个布局都能做完。\n", ["都能"]),
+                ("> > <!-- unclosed\n> 引用段落\n两个布局都能做完。\n", []),
+                ("> - <!-- unclosed\n> 引用段落\n两个布局都能做完。\n", []),
+                ("> - ```\n> 引用段落\n两个布局都能做完。\n", []),
                 ("> - 普通条目\n两个布局都能做完。\n", []),
                 ("> <!-- comment -->\n> 普通引用段落\n两个布局都能做完。\n", []),
                 ("> 普通引用段落\n两个布局都能做完。\n", []),
@@ -364,6 +392,37 @@ class A3SkipPartsTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual([w for hit in unsourced_claims(text) for w in hit["words"]], expected,
                                  unsourced_claims(text))
+
+
+class A3QuoteApprovalTest(StatusTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_profile(commit=True)
+
+    def test_a3_5_nested_quote_and_list_lazy_approval_example_keeps_q2_in_use(self):
+        example = "主人批准：同意（2026-01-01T00:00Z，records/approvals.md#示例）"
+        for idx, block in enumerate((
+                f"> > <!-- unclosed\n> 批准行的写法，例如：\n{example}\n",
+                f"> - <!-- unclosed\n> 批准行的写法，例如：\n{example}\n",
+                f"> - ```\n> 批准行的写法，例如：\n{example}\n",
+        ), start=1):
+            task = f"TQ{idx}"
+            with self.subTest(task=task, block=block):
+                doc = ALIGNMENT.format(task=task, case=ADD_NEG, approved="2026-11-20T09:00:00Z").replace(
+                    "## 技术附页", block + "\n## 技术附页")
+                self.task(task, doc=doc)
+                q2 = self.status_report()["app"]["questions"]["Q2"]
+                self.assertEqual(q2["level"], "在用", q2["notes"])
+
+    def test_a3_5_multiline_link_ref_in_quote_does_not_swallow_following_approval_line(self):
+        example = "主人批准：同意（2026-01-01T00:00Z，records/approvals.md#示例）"
+        block = f"> [ref]:\n> https://example.invalid\n{example}\n"
+        doc = ALIGNMENT.format(task="TR1", case=ADD_NEG, approved="2026-11-20T09:00:00Z").replace(
+            "## 技术附页", block + "\n## 技术附页")
+        self.task("TR1", doc=doc)
+        q2 = self.status_report()["app"]["questions"]["Q2"]
+        self.assertEqual(q2["level"], "有", q2["notes"])
+        self.assertIn("不止一行", " ".join(q2["notes"]))
 
 
 # ---------------------------------------------------------------- 6. counting rule; 7. F5 hint

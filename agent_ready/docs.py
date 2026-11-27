@@ -60,15 +60,10 @@ def _same_anchor(a: str, b: str) -> bool:
 
 
 _FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
-_QUOTE = re.compile(r"^ {0,3}>")
-_QUOTE_PREFIX = re.compile(r"^ {0,3}> ?")
+_FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 _THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-_LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
-_LIST_MARKER = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
-_BLOCK_START = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|>|[-*+][ \t]|\d{1,9}[.)][ \t]|\|)")
-_LINK_REF_DEF = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]*\S+")
+_LIST_MARKER = re.compile(r"^( {0,3})([-*+]|\d{1,9}[.)])([ \t]+|$)")
 _HTML_TYPE1_START = re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?:[\s>]|$)", re.I)
 _HTML_TYPE1_END = re.compile(r"</(?:pre|script|style|textarea)>", re.I)
 _HTML_TYPE2_START = re.compile(r"^ {0,3}<!--")
@@ -112,134 +107,517 @@ def _html_block_ends(kind: str, line: str) -> bool:
     return kind in line
 
 
-def _strip_quote(line: str) -> str:
-    """Strip one or more CommonMark blockquote markers (`^ {0,3}> ?`)."""
-    inner = line
-    while _QUOTE.match(inner):
-        inner = _QUOTE_PREFIX.sub("", inner, count=1)
-    return inner
+def _measure_indent(text: str, col: int = 0) -> Tuple[int, int]:
+    """Return (indent_columns, index_of_first_non_ws) expanding tabs to 4-column stops (CommonMark §2.2)."""
+    start_col = col
+    idx = 0
+    while idx < len(text):
+        ch = text[idx]
+        if ch == " ":
+            col += 1
+            idx += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+            idx += 1
+        else:
+            break
+    return col - start_col, idx
 
 
-def _strip_quote_containers(inner: str, open_para: bool) -> Tuple[str, bool]:
-    """Unwrap nested blockquote and list-item markers inside a blockquote line.
+def _consume_cols(text: str, col: int, count: int) -> Tuple[str, int]:
+    """Consume `count` leading whitespace columns, splitting a partial tab into spaces (CommonMark §2.2)."""
+    idx = 0
+    remaining = count
+    while idx < len(text) and remaining > 0:
+        ch = text[idx]
+        if ch == " ":
+            col += 1
+            remaining -= 1
+            idx += 1
+        elif ch == "\t":
+            tab_w = 4 - (col % 4)
+            if tab_w <= remaining:
+                col += tab_w
+                remaining -= tab_w
+                idx += 1
+            else:
+                col += remaining
+                return " " * (tab_w - remaining) + text[idx + 1:], col
+        else:
+            break
+    return text[idx:], col
 
-    Returns (leaf_text, stripped_container). An empty list item cannot interrupt an open paragraph
-    (CommonMark §5.2), so when `open_para` is True we leave a bare list marker untouched unless
-    the line is already handled as a Setext underline or thematic break.
-    """
-    stripped = False
-    while True:
-        if _THEMATIC_BREAK.match(inner):
-            return inner, stripped
-        if _QUOTE.match(inner):
-            inner = _QUOTE_PREFIX.sub("", inner, count=1)
-            stripped = True
-            open_para = False
-            continue
-        match = _LIST_MARKER.match(inner)
-        if match:
-            rest = inner[match.end():]
-            marker = inner[:match.end()].strip()
-            if open_para and (not rest.strip() or (marker[0].isdigit() and marker[:-1] != "1")):
-                return inner, stripped
-            inner = rest
-            stripped = True
-            open_para = False
-            continue
-        return inner, stripped
+
+def _match_quote_marker(text: str, col: int) -> Optional[Tuple[str, int]]:
+    """Match CommonMark §5.1 blockquote marker `^ {0,3}> ?` with tab-stop awareness."""
+    indent, idx = _measure_indent(text, col)
+    if indent > 3 or idx >= len(text) or text[idx] != ">":
+        return None
+    col += indent + 1
+    rest = text[idx + 1:]
+    if rest.startswith(" "):
+        return rest[1:], col + 1
+    if rest.startswith("\t"):
+        tab_w = 4 - (col % 4)
+        return " " * (tab_w - 1) + rest[1:], col + 1
+    return rest, col
+
+
+def _match_list_marker(
+    text: str, col: int, interrupting_para: bool, allow_ordered_delim: Optional[str] = None
+) -> Optional[Tuple[str, int, int, bool, Tuple[str, str]]]:
+    """Match CommonMark §5.2 list item marker; returns (rest, new_col, content_indent, is_empty, kind)."""
+    indent, idx = _measure_indent(text, col)
+    if indent > 3 or idx >= len(text):
+        return None
+    if _THEMATIC_BREAK.match(" " * indent + text[idx:]):
+        return None
+    tail = text[idx:]
+    match = _LIST_MARKER.match(tail)
+    if not match or match.group(1):
+        return None
+    marker = match.group(2)
+    is_ordered = marker[0].isdigit()
+    delim = marker[-1]
+    kind = ("ordered", delim) if is_ordered else ("bullet", marker)
+    after_marker = tail[len(marker):]
+    marker_col = col + indent + len(marker)
+    if not after_marker.strip():
+        if interrupting_para and not (is_ordered and allow_ordered_delim == delim):
+            return None  # empty list item cannot interrupt a paragraph (CommonMark §5.2)
+        return "", marker_col + 1, indent + len(marker) + 1, True, kind
+    if interrupting_para and is_ordered and marker[:-1] != "1" and allow_ordered_delim != delim:
+        return None  # only ordered lists starting at 1 (or sibling items) can interrupt a paragraph
+    sp_cols, _ = _measure_indent(after_marker, marker_col)
+    if sp_cols == 0:
+        return None
+    if sp_cols >= 5:
+        # Indented code block starts inside the list item: only 1 column separates marker from content.
+        rest, new_col = _consume_cols(after_marker, marker_col, 1)
+        return rest, new_col, indent + len(marker) + 1, False, kind
+    rest, new_col = _consume_cols(after_marker, marker_col, sp_cols)
+    return rest, new_col, indent + len(marker) + sp_cols, False, kind
+
+
+def _parse_one_link_ref_def(text: str, pos: int) -> Optional[int]:
+    """Parse one CommonMark §4.7 link reference definition starting at `pos`; return end offset or None."""
+    n = len(text)
+    i = pos
+    spaces = 0
+    while i < n and text[i] == " " and spaces < 3:
+        i += 1
+        spaces += 1
+    if i >= n or text[i] != "[":
+        return None
+    i += 1
+    label_start = i
+    label_chars = 0
+    has_non_ws = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] != "\n":
+            has_non_ws = True
+            label_chars += 2
+            i += 2
+        elif ch == "]":
+            break
+        elif ch == "[":
+            return None
+        else:
+            if ch not in " \t\n":
+                has_non_ws = True
+            label_chars += 1
+            i += 1
+        if label_chars > 999:
+            return None
+    if i >= n or text[i] != "]" or not has_non_ws or i == label_start:
+        return None
+    i += 1
+    if i >= n or text[i] != ":":
+        return None
+    i += 1
+    # Optional spaces/tabs and at most one newline before destination.
+    while i < n and text[i] in " \t":
+        i += 1
+    if i < n and text[i] == "\n":
+        i += 1
+        while i < n and text[i] in " \t":
+            i += 1
+    if i >= n:
+        return None
+    # Link destination.
+    if text[i] == "<":
+        i += 1
+        while i < n and text[i] != ">":
+            ch = text[i]
+            if ch in ("\n", "<"):
+                return None
+            if ch == "\\" and i + 1 < n and text[i + 1] != "\n":
+                i += 2
+            else:
+                i += 1
+        if i >= n or text[i] != ">":
+            return None
+        i += 1
+    else:
+        dest_start = i
+        parens = 0
+        while i < n:
+            ch = text[i]
+            if ord(ch) <= 0x20 or ord(ch) == 0x7F:
+                break
+            if ch == "\\" and i + 1 < n and ord(text[i + 1]) > 0x20 and ord(text[i + 1]) != 0x7F:
+                i += 2
+                continue
+            if ch == "(":
+                parens += 1
+                if parens > 32:
+                    return None
+            elif ch == ")":
+                if parens == 0:
+                    return None
+                parens -= 1
+            i += 1
+        if i == dest_start or parens != 0:
+            return None
+    dest_end = i
+    # Check if destination ends its line cleanly (for rollback if a next-line title fails).
+    j = dest_end
+    while j < n and text[j] in " \t":
+        j += 1
+    dest_eol = (j + 1 if j < n and text[j] == "\n" else j) if (j == n or text[j] == "\n") else None
+    # Optional title.
+    ws_start = dest_end
+    k = dest_end
+    saw_nl = False
+    while k < n and text[k] in " \t":
+        k += 1
+    if k < n and text[k] == "\n":
+        saw_nl = True
+        k += 1
+        while k < n and text[k] in " \t":
+            k += 1
+    if k > ws_start and k < n and text[k] in ('"', "'", "("):
+        opener = text[k]
+        closer = ")" if opener == "(" else opener
+        k += 1
+        title_ok = False
+        while k < n:
+            ch = text[k]
+            if ch == "\\" and k + 1 < n and text[k + 1] != "\n":
+                k += 2
+                continue
+            if ch == closer:
+                k += 1
+                title_ok = True
+                break
+            if opener == "(" and ch == "(":
+                break
+            k += 1
+        if title_ok:
+            while k < n and text[k] in " \t":
+                k += 1
+            if k == n or text[k] == "\n":
+                return k + 1 if k < n else k
+        if saw_nl and dest_eol is not None:
+            return dest_eol
+        return None
+    return dest_eol
+
+
+def _strip_link_ref_defs(para_lines: List[str]) -> List[str]:
+    """Strip any leading CommonMark §4.7 link reference definitions from accumulated paragraph lines."""
+    if not para_lines:
+        return []
+    text = "\n".join(para_lines)
+    pos = 0
+    while pos < len(text):
+        end = _parse_one_link_ref_def(text, pos)
+        if end is None:
+            break
+        pos = end
+    if pos == 0:
+        return para_lines
+    if pos >= len(text):
+        return []
+    return text[pos:].split("\n")
+
+
+def _can_start_interrupting_block(
+    rest: str, col: int, has_open_para: bool, allow_ordered_delim: Optional[str] = None
+) -> bool:
+    """True when `rest` starts a CommonMark block that interrupts an open paragraph (preventing lazy
+    continuation)."""
+    indent, idx = _measure_indent(rest, col)
+    if indent > 3:
+        return False
+    norm = " " * indent + rest[idx:]
+    if _HEADING.match(norm) or _THEMATIC_BREAK.match(norm):
+        return True
+    f_open = _FENCE_OPEN.match(norm)
+    if f_open and not (f_open.group(1)[0] == "`" and "`" in f_open.group(2)):
+        return True
+    if _html_block_start(norm, allow_type7=False) is not None:
+        return True
+    if _match_quote_marker(rest, col) is not None:
+        return True
+    if _match_list_marker(rest, col, interrupting_para=has_open_para,
+                          allow_ordered_delim=allow_ordered_delim) is not None:
+        return True
+    return False
+
+
+def _strip_prefix_containers(raw: str, prefix_stack: List[Tuple[str, dict]]) -> Tuple[str, int]:
+    """Strip as many matching outer containers from `prefix_stack` as `raw` carries."""
+    rest = raw
+    col = 0
+    for kind, st in prefix_stack:
+        if kind == "quote":
+            got = _match_quote_marker(rest, col)
+            if got is None:
+                break
+            rest, col = got
+        elif kind == "list":
+            if not rest.strip():
+                if st.get("empty_first"):
+                    break
+                continue
+            indent, _ = _measure_indent(rest, col)
+            if indent >= st["indent"]:
+                rest, col = _consume_cols(rest, col, st["indent"])
+            else:
+                break
+        else:
+            break
+    return rest, col
+
+
+def _starts_lazy_ref_title(
+    para_lines: List[str], lines: List[str], line_idx: int, prefix_stack: List[Tuple[str, dict]]
+) -> bool:
+    """True when `lines[line_idx]` begins a single- or multi-line link reference title that closes
+    cleanly on some subsequent non-blank line before any interrupting block."""
+    first_rest, _ = _strip_prefix_containers(lines[line_idx], prefix_stack)
+    first = first_rest.lstrip(" \t")
+    if not first or first[0] not in ('"', "'", "("):
+        return False
+    acc = list(para_lines)
+    for j in range(line_idx, len(lines)):
+        rest_j, col_j = _strip_prefix_containers(lines[j], prefix_stack)
+        if not rest_j.strip():
+            return False
+        if j > line_idx and _can_start_interrupting_block(rest_j, col_j, has_open_para=True):
+            return False
+        acc.append(rest_j)
+        if not _strip_link_ref_defs(acc):
+            return True
+    return False
 
 
 def block_flags(lines: List[str]) -> List[bool]:
-    """One Markdown block recognizer (r7 ruling 4): True for a line that is ordinary text, False for a line
-    in a fenced code block (fences included), an indented code block, or a block quote (CommonMark lazy
-    continuation lines included only when the open block inside the quote is a paragraph, not after a quoted
-    heading, blank line, empty list item, thematic break, HTML block, link reference definition, or code block).
-    List-item continuation lines indented by 4 spaces are not code."""
+    """One Markdown block recognizer (r7 ruling 4), following CommonMark §3.1/§4/§5 container structure:
+    True for a line that is ordinary text, False for a line in a fenced code block (fences included), an
+    indented code block, or a block quote (CommonMark lazy continuation lines included only when the open
+    block inside the quote is a paragraph, not after a quoted heading, blank line, empty list item, thematic
+    break, HTML block, link reference definition, or code block). List-item continuation lines indented by
+    4 spaces are not code."""
     flags: List[bool] = []
-    fence = None
-    quote_fence = None
-    quote_html = None
-    quote = indented = in_list = False
-    previous_blank = True
-    for line in lines:
-        blank = not line.strip()
-        if fence is not None:
-            closing = _FENCE_CLOSE.match(line)
-            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= len(fence):
-                fence = None
-            flags.append(False)
-            previous_blank = False
-            continue
-        opening = _FENCE_OPEN.match(line)
-        if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
-            fence = opening.group(1)
-            quote = indented = False
-            quote_fence = quote_html = None
-            flags.append(False)
-            previous_blank = False
-            continue
-        if _QUOTE.match(line):
-            inner = _strip_quote(line)
-            if quote_fence is not None:
-                closing = _FENCE_CLOSE.match(inner)
-                if closing and closing.group(1)[0] == quote_fence[0] and len(closing.group(1)) >= len(quote_fence):
-                    quote_fence = None
-                quote = False
-            elif quote_html is not None:
-                if _html_block_ends(quote_html, inner):
-                    quote_html = None
-                quote = False
-            elif not inner.strip():
-                quote = False
-            elif quote and _SETEXT_UNDERLINE.match(inner):
-                quote = False
-            else:
-                leaf, stripped_container = _strip_quote_containers(inner, quote)
-                leaf_open_para = False if stripped_container else quote
-                if not leaf.strip():
-                    quote = False
+    # Open block stack: each item is [kind, state_dict]. stack[0] is always ["doc", {}].
+    stack: List[Tuple[str, dict]] = [("doc", {})]
+
+    def in_quote() -> bool:
+        return any(kind == "quote" for kind, _ in stack)
+
+    def in_code() -> bool:
+        return stack[-1][0] in ("fence", "indented")
+
+    for line_idx, line in enumerate(lines):
+        # Phase 1, step 1: match existing open containers / leaf blocks from root downward.
+        rest = line
+        col = 0
+        matched = 1  # stack[0] ("doc") always matches
+        all_matched = True
+        close_after = False
+        while matched < len(stack):
+            kind, st = stack[matched]
+            if kind == "quote":
+                got = _match_quote_marker(rest, col)
+                if got is None:
+                    all_matched = False
+                    break
+                rest, col = got
+                matched += 1
+            elif kind == "list":
+                if not rest.strip():
+                    if st["empty_first"]:
+                        all_matched = False
+                        break
+                    matched += 1
                 else:
-                    qopen = _FENCE_OPEN.match(leaf)
-                    qhtml = _html_block_start(leaf, allow_type7=not leaf_open_para)
-                    if qopen and not (qopen.group(1)[0] == "`" and "`" in qopen.group(2)):
-                        quote_fence = qopen.group(1)
-                        quote = False
-                    elif qhtml is not None:
-                        quote_html = None if _html_block_ends(qhtml, leaf) else qhtml
-                        quote = False
-                    elif _HEADING.match(leaf) or _THEMATIC_BREAK.match(leaf):
-                        quote = False
-                    elif (leaf.startswith(("    ", "\t")) or _LINK_REF_DEF.match(leaf)) and not leaf_open_para:
-                        quote = False
+                    indent, _ = _measure_indent(rest, col)
+                    if indent >= st["indent"]:
+                        rest, col = _consume_cols(rest, col, st["indent"])
+                        st["empty_first"] = False
+                        matched += 1
                     else:
-                        quote = True
-            indented = False
-            flags.append(False)
-            previous_blank = False
+                        all_matched = False
+                        break
+            elif kind == "fence":
+                indent, idx = _measure_indent(rest, col)
+                norm = " " * indent + rest[idx:]
+                closing = indent <= 3 and _FENCE_CLOSE.match(norm)
+                if closing and closing.group(1)[0] == st["char"] and len(closing.group(1)) >= st["len"]:
+                    close_after = True
+                matched += 1
+                break
+            elif kind == "html":
+                if st["kind"] == "blank" and not rest.strip():
+                    all_matched = False
+                    break
+                if st["kind"] != "blank" and _html_block_ends(st["kind"], rest):
+                    close_after = True
+                matched += 1
+                break
+            elif kind == "indented":
+                if not rest.strip():
+                    matched += 1
+                    break
+                indent, _ = _measure_indent(rest, col)
+                if indent >= 4:
+                    rest, col = _consume_cols(rest, col, 4)
+                    matched += 1
+                    break
+                all_matched = False
+                break
+            elif kind == "para":
+                if not rest.strip():
+                    all_matched = False
+                    break
+                matched += 1
+                break
+            else:
+                break
+
+        # If a fence, html block, or indented code block matched all the way down, this line belongs to it.
+        if all_matched and stack[-1][0] in ("fence", "html", "indented"):
+            is_blank_top = not line.strip() and not in_quote() and stack[-1][0] == "indented"
+            flags.append(True if is_blank_top else (not in_quote() and not in_code()))
+            if close_after:
+                stack.pop()
             continue
-        quote_fence = quote_html = None
-        if quote and not blank and not _BLOCK_START.match(line) and not _THEMATIC_BREAK.match(line) \
-                and _html_block_start(line, allow_type7=False) is None:
-            flags.append(False)
-            previous_blank = False
+
+        # Check CommonMark §5.1 lazy continuation when an open paragraph sits at the tip of unmatched containers.
+        unmatched_list_delim = None
+        if not all_matched and matched < len(stack) and stack[matched][0] == "list":
+            lkind = stack[matched][1].get("kind")
+            if lkind and lkind[0] == "ordered":
+                unmatched_list_delim = lkind[1]
+        if not all_matched and stack[-1][0] == "para" and rest.strip():
+            para_lines = stack[-1][1]["lines"]
+            rem_before = _strip_link_ref_defs(para_lines)
+            # Either there is real open paragraph text, or this line begins/completes a link ref title.
+            lazy_ref_title = (
+                not rem_before
+                and not _can_start_interrupting_block(rest, col, has_open_para=True,
+                                                      allow_ordered_delim=unmatched_list_delim)
+                and (not _strip_link_ref_defs(para_lines + [rest])
+                     or _starts_lazy_ref_title(para_lines, lines, line_idx, stack[1:matched]))
+            )
+            if (rem_before or lazy_ref_title) and not _can_start_interrupting_block(
+                rest, col, has_open_para=True, allow_ordered_delim=unmatched_list_delim
+            ):
+                para_lines.append(rest)
+                flags.append(not in_quote())
+                continue
+
+        # Close all unmatched open blocks (and any open paragraph if a blank line arrived).
+        if not all_matched:
+            del stack[matched:]
+
+        # Blank line after closing unmatched blocks: nothing new opens.
+        if not rest.strip():
+            if stack[-1][0] == "para":
+                stack.pop()
+            flags.append(not in_quote())
             continue
-        quote = False
-        if blank:
-            flags.append(True)
-            previous_blank = True
-            continue
-        if line.startswith(("    ", "\t")) and (indented or (previous_blank and not in_list)):
-            indented = True
-            flags.append(False)
-            previous_blank = False
-            continue
-        indented = False
-        if _LIST_ITEM.match(line):
-            in_list = True
-        elif _HEADING.match(line) or (previous_blank and not line.startswith(" ")):
-            in_list = False
-        flags.append(True)
-        previous_blank = False
+
+        # Check Setext heading underline on an existing open paragraph (only when real paragraph text exists).
+        if stack[-1][0] == "para":
+            rem_para = _strip_link_ref_defs(stack[-1][1]["lines"])
+            indent, idx = _measure_indent(rest, col)
+            if rem_para and indent <= 3 and _SETEXT_UNDERLINE.match(" " * indent + rest[idx:]):
+                flags.append(not in_quote())
+                stack.pop()
+                continue
+
+        # Phase 1, step 2: open any new containers and leaf blocks on `rest`.
+        while True:
+            has_para = stack[-1][0] == "para"
+            has_real_para = has_para and bool(_strip_link_ref_defs(stack[-1][1]["lines"]))
+            indent, idx = _measure_indent(rest, col)
+            norm = " " * indent + rest[idx:]
+            # 1. Blockquote container
+            q = _match_quote_marker(rest, col)
+            if q is not None:
+                if has_para:
+                    stack.pop()
+                stack.append(("quote", {}))
+                rest, col = q
+                if not rest.strip():
+                    break
+                continue
+            # 2. Indented code block (cannot interrupt an open paragraph with real text)
+            if indent >= 4 and not has_real_para:
+                if has_para:
+                    stack.pop()
+                stack.append(("indented", {}))
+                break
+            # 3. Fenced code block
+            f_open = indent <= 3 and _FENCE_OPEN.match(norm)
+            if f_open and not (f_open.group(1)[0] == "`" and "`" in f_open.group(2)):
+                if has_para:
+                    stack.pop()
+                stack.append(("fence", {"char": f_open.group(1)[0], "len": len(f_open.group(1)), "indent": indent}))
+                break
+            # 4. ATX heading (closes immediately)
+            if indent <= 3 and _HEADING.match(norm):
+                if has_para:
+                    stack.pop()
+                break
+            # 5. Thematic break (closes immediately)
+            if indent <= 3 and _THEMATIC_BREAK.match(norm):
+                if has_para:
+                    stack.pop()
+                break
+            # 6. HTML block (Types 1-6 interrupt paragraph; Type 7 only when no real paragraph is open)
+            html_kind = _html_block_start(norm, allow_type7=not has_real_para) if indent <= 3 else None
+            if html_kind is not None:
+                if has_para:
+                    stack.pop()
+                if not _html_block_ends(html_kind, norm):
+                    stack.append(("html", {"kind": html_kind}))
+                break
+            # 7. List item container
+            lst = _match_list_marker(rest, col, interrupting_para=has_real_para,
+                                     allow_ordered_delim=unmatched_list_delim)
+            if lst is not None:
+                if has_para:
+                    stack.pop()
+                rest, col, content_indent, is_empty, lkind = lst
+                stack.append(("list", {"indent": content_indent, "empty_first": is_empty, "kind": lkind}))
+                unmatched_list_delim = None
+                if not rest.strip():
+                    break
+                continue
+            # 8. Paragraph (or continuation of existing paragraph / multi-line link ref def)
+            if has_para:
+                stack[-1][1]["lines"].append(rest)
+            else:
+                stack.append(("para", {"lines": [rest]}))
+            break
+
+        flags.append(not in_quote() and not in_code())
+
     return flags
 
 
