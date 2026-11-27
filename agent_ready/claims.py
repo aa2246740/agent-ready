@@ -150,7 +150,30 @@ _POST_NOUN_ADVERBS = {
     "here", "there", "now", "then", "first", "last", "again", "too", "also", "alone", "together",
     "intact", "alive", "open", "closed", "clean", "ready", "empty", "valid", "active", "enabled",
     "disabled", "unchanged", "untouched", "only", "not",
-    "yesterday", "today", "earlier", "later", "once", "twice",
+    "yesterday", "today", "tonight", "tomorrow", "earlier", "later", "already", "soon",
+    "forever", "overnight", "once", "twice",
+}
+_CATENATIVE_PAST = {
+    "appeared", "attempted", "avoided", "began", "ceased", "continued", "delayed", "finished",
+    "kept", "managed", "quit", "refused", "resumed", "risked", "seemed", "started", "stopped",
+    "tended", "tried",
+}
+_CATENATIVE_PRESENT = {
+    "appear", "appears", "attempt", "attempts", "avoid", "avoids", "begin", "begins", "cease",
+    "ceases", "continue", "continues", "delay", "delays", "fail", "fails", "finish", "finishes",
+    "keep", "keeps", "manage", "manages", "quit", "quits", "refuse", "refuses", "resume",
+    "resumes", "risk", "risks", "seem", "seems", "start", "starts", "stop", "stops", "tend",
+    "tends", "try", "tries",
+}
+# Pure adjectives (never finite verbs) that can form postnominal modifiers after `always`/`never`
+# (`entries always available for triage`, `entries always visible in UI`).
+_POSTNOMINAL_ADJS = {
+    "able", "absent", "accessible", "accurate", "active", "alive", "applicable", "available",
+    "busy", "capable", "consistent", "current", "dead", "due", "eligible", "equal", "equivalent",
+    "false", "fresh", "full", "identical", "intact", "local", "mandatory", "new", "old",
+    "optional", "portable", "private", "prone", "public", "readable", "ready", "relevant",
+    "remote", "safe", "stable", "true", "unable", "unchanged", "untouched", "valid", "visible",
+    "vulnerable", "writable",
 }
 # Base + 3sg English verbs that are unambiguously verbal (not ordinary noun modifiers like
 # `build`/`test`/`log`/`cache`/`check`) and mark a finite main-clause predicate after a subject
@@ -333,12 +356,17 @@ def _is_imperative_verb(word: str) -> bool:
     return False
 
 
-def _clause_words(text: str) -> List[str]:
+def _clause_tokens(text: str) -> tuple:
     plain = _BACKTICK.sub(" x ", text)
     lead = _LEAD.sub("", plain)
     if not lead[:1].isascii() or not lead[:1].isalpha():
-        return []
-    return [w.lower().replace("’", "'") for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)]
+        return [], []
+    raw_words = [w.replace("’", "'") for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)]
+    return [w.lower() for w in raw_words], raw_words
+
+
+def _clause_words(text: str) -> List[str]:
+    return _clause_tokens(text)[0]
 
 
 _NON_PLURAL_S = {
@@ -347,6 +375,11 @@ _NON_PLURAL_S = {
     "sometimes", "theirs", "this", "thus", "towards", "unless", "upwards", "was", "whereas",
     "yes", "yours",
 }
+_REL_SKIP_WORDS = (
+    _NP_INTRODUCERS | _POST_NOUN_PREPS | _POST_NOUN_ADVERBS | _COORD
+    | {"not", "always", "never", "only", "just", "still", "already", "also", "really", "very",
+       "too", "almost", "ever", "often", "seldom", "sometimes", "even", "rather", "quite"}
+)
 
 
 def _is_plural_noun(word: str) -> bool:
@@ -412,6 +445,27 @@ def _is_3sg_verb(word: str) -> bool:
     return word[:-1] in verbs
 
 
+def _is_positional_rel_verb(words: List[str], idx: int, raw_words: Optional[List[str]] = None) -> bool:
+    """True when `words[idx]` occupies the finite-verb position of a relative clause even if the
+    verb is not in the built-in vocabulary (`supervisors always contact`, `supervisors contact`,
+    `Alice contacts`)."""
+    if idx <= 0:
+        return False
+    word = words[idx]
+    prev = words[idx - 1]
+    if word in _REL_SKIP_WORDS or word.endswith("ly"):
+        return False
+    if prev in ("always", "never"):
+        return True
+    if (_is_plural_noun(prev) or prev in _CONTACT_REL_PRONOUNS) and not _is_plural_noun(word):
+        return True
+    if (raw_words is not None and raw_words[idx - 1][:1].isupper() and not raw_words[idx - 1].isupper()
+            and ((len(word) >= 4 and word.endswith("s") and not word.endswith(("ss", "us", "is")))
+                 or (len(word) >= 5 and word.endswith("ed")))):
+        return True
+    return False
+
+
 def _has_object_follower(words: List[str], idx: int) -> bool:
     nxt = words[idx + 1] if idx + 1 < len(words) else ""
     if not nxt:
@@ -442,62 +496,94 @@ def _is_finite_past_predicate(words: List[str], idx: int) -> bool:
         return True
     if word in _INTRANSITIVE_PAST:
         return (not nxt or nxt in _MANNER_ADVERBS or nxt in _POST_NOUN_PREPS
-                or _has_object_follower(words, idx))
+                or nxt in _POST_NOUN_ADVERBS or nxt.endswith("ly")
+                or _has_object_follower(words, idx) or _is_participle_starter(nxt))
+    if word in _CATENATIVE_PAST and (_is_participle_starter(nxt) or nxt == "to"):
+        return True
     if not _is_past_verb(word):
         return False
     if _has_object_follower(words, idx):
         return True
-    if _is_pure_finite_past(word) and _is_plural_noun(prev) and nxt:
+    subj_prev = words[idx - 2] if prev in ("always", "never") and idx >= 2 else prev
+    if _is_pure_finite_past(word) and _is_plural_noun(subj_prev) and nxt:
         if nxt not in _POST_NOUN_PREPS and nxt not in _POST_NOUN_ADVERBS and not nxt.endswith("ly"):
             return True
     return False
 
 
-def _has_rel_verb_later(tail: List[str], min_idx: int = 1) -> bool:
+def _is_postnominal_adverb_modifier(words: List[str], idx: int) -> bool:
+    """True when `always`/`never` at `idx` modifies a postnominal passive participle, present
+    participle, or pure adjective (`entries always needed for triage`, `entries always archived
+    in S3`, `entries always matching legacy formats`, `entries always available for triage`)
+    rather than introducing a finite main-clause verb."""
+    target_idx = idx + 1
+    if target_idx < len(words) and words[target_idx].endswith("ly") and target_idx + 1 < len(words):
+        target_idx += 1
+    nxt = words[target_idx] if target_idx < len(words) else ""
+    if not nxt:
+        return True
+    if nxt in _POSTNOMINAL_ADJS or _is_participle_starter(nxt):
+        return True
+    if _is_past_verb(nxt) and not _is_finite_past_predicate(words, target_idx):
+        return True
+    if len(nxt) >= 5 and nxt.endswith("ed") and nxt not in _INTRANSITIVE_PAST:
+        nxt2 = words[target_idx + 1] if target_idx + 1 < len(words) else ""
+        if not nxt2 or nxt2 in _POST_NOUN_PREPS or nxt2 in _POST_NOUN_ADVERBS or nxt2.endswith("ly"):
+            return True
+    return False
+
+
+def _has_rel_verb_later(tail: List[str], min_idx: int = 1, raw_tail: Optional[List[str]] = None) -> bool:
     for j in range(min_idx, len(tail)):
         w = tail[j]
         if w in _CLAUSE_SUBORDINATORS:
             break
         if tail[j - 1] in _NP_INTRODUCERS:
             continue
-        if _is_rel_verb(w) or _is_3sg_verb(w):
+        if _is_rel_verb(w) or _is_3sg_verb(w) or _is_positional_rel_verb(tail, j, raw_tail):
             return True
     return False
 
 
-def _starts_contact_relative(words: List[str], idx: int) -> bool:
+def _starts_contact_relative(words: List[str], idx: int, raw_words: Optional[List[str]] = None,
+                             allow_strict_starter: bool = True, allow_dets: bool = True) -> bool:
     """True when `words[idx:]` starts a zero-relative clause (`Keep files reviewers always request.`,
     `Keep files you always need.`, `Keep files the reviewer always requests.`,
-    `Audit records reviewers always request never expire.`)."""
+    `Audit records CI always checks.`, `Audit records reviewers always request never expire.`)."""
     word = words[idx]
     prev = words[idx - 1]
     nxt = words[idx + 1] if idx + 1 < len(words) else ""
+    raw_tail = raw_words[idx:] if raw_words is not None else None
     if word in _FINITE_AUX or word in _DO_AUX or word in ("always", "never", "not"):
         return False
     if word in _CONTACT_REL_PRONOUNS:
-        return _has_rel_verb_later(words[idx:], min_idx=1)
-    if word in _CONTACT_REL_DETS:
+        return _has_rel_verb_later(words[idx:], min_idx=1, raw_tail=raw_tail)
+    if allow_dets and word in _CONTACT_REL_DETS:
         if nxt in (_FINITE_AUX | _DO_AUX | {"always", "never", "not"}):
             return False
-        return _has_rel_verb_later(words[idx:], min_idx=2)
+        return _has_rel_verb_later(words[idx:], min_idx=2, raw_tail=raw_tail)
     if (_is_plural_noun(prev) and _is_plural_noun(word)
             and word not in _PURE_VERBAL_PREDICATES
             and not (_is_3sg_verb(word) and _has_object_follower(words, idx))):
-        return _has_rel_verb_later(words[idx:], min_idx=1)
-    if (words[0] in _STRICT_IMPERATIVE_VERBS
+        return _has_rel_verb_later(words[idx:], min_idx=1, raw_tail=raw_tail)
+    if (_is_plural_noun(prev) and raw_words is not None and raw_words[idx][:1].isupper()
+            and word not in _PURE_VERBAL_PREDICATES):
+        return _has_rel_verb_later(words[idx:], min_idx=1, raw_tail=raw_tail)
+    if (allow_strict_starter and words[0] in _STRICT_IMPERATIVE_VERBS
             and word not in (_PURE_FINITE_VERBS | _POST_NOUN_PREPS | _POST_NOUN_ADVERBS)
             and not _is_past_verb(word)):
-        return _has_rel_verb_later(words[idx:], min_idx=1)
+        return _has_rel_verb_later(words[idx:], min_idx=1, raw_tail=raw_tail)
     return False
 
 
-def _has_post_relative_predicate(rel_words: List[str], has_subject: bool = False) -> bool:
+def _has_post_relative_predicate(rel_words: List[str], has_subject: bool = False,
+                                 raw_words: Optional[List[str]] = None) -> bool:
     """True when a subject-modifying relative clause (`that ...` or a zero-relative clause when
     `has_subject=True`) has already completed its own verb and is followed by a main-clause finite
     predicate (`Audit logs that contain tokens never expire.`, `Audit logs that contain tokens
     retained all events.`, `Audit logs that contain all entries summarize them.`, `Audit records
     reviewers always request never expire.`). False when coordinated auxiliaries/verbs, infinitives,
-    or internal adverbs stay inside the relative clause."""
+    postnominal participle modifiers, or internal adverbs stay inside the relative clause."""
     seen_rel_verb = False
     in_rel_aux = False
     after_coord = False
@@ -505,6 +591,9 @@ def _has_post_relative_predicate(rel_words: List[str], has_subject: bool = False
     for idx, word in enumerate(rel_words):
         prev = rel_words[idx - 1] if idx > 0 else ""
         nxt = rel_words[idx + 1] if idx + 1 < len(rel_words) else ""
+        if word in _RELATIVE_PRONOUNS and seen_rel_verb and not in_rel_aux:
+            sub_raw = raw_words[idx + 1:] if raw_words is not None else None
+            return _has_post_relative_predicate(rel_words[idx + 1:], raw_words=sub_raw)
         if word in _CLAUSE_SUBORDINATORS:
             break
         if word == "to":
@@ -542,7 +631,8 @@ def _has_post_relative_predicate(rel_words: List[str], has_subject: bool = False
             after_coord = False
         if not seen_rel_verb:
             if (not has_subject or idx > 0) and prev not in _NP_INTRODUCERS:
-                if _is_rel_verb(word) or _is_3sg_verb(word):
+                if (_is_rel_verb(word) or _is_3sg_verb(word)
+                        or _is_positional_rel_verb(rel_words, idx, raw_words)):
                     seen_rel_verb = True
                     in_rel_aux = word in _FINITE_AUX or word in _DO_AUX
             continue
@@ -553,17 +643,23 @@ def _has_post_relative_predicate(rel_words: List[str], has_subject: bool = False
                 continue
             in_rel_aux = False
             continue  # participle / complement completing the relative clause's auxiliary
-        if (prev not in _NP_INTRODUCERS and word in _CONTACT_REL_PRONOUNS
-                and _has_rel_verb_later(rel_words[idx:], min_idx=1)):
-            return _has_post_relative_predicate(rel_words[idx:], has_subject=True)
+        if (idx >= 1 and prev not in _NP_INTRODUCERS
+                and _starts_contact_relative(rel_words, idx, raw_words,
+                                             allow_strict_starter=False, allow_dets=False)):
+            sub_raw = raw_words[idx:] if raw_words is not None else None
+            return _has_post_relative_predicate(rel_words[idx:], has_subject=True, raw_words=sub_raw)
         if word in _FINITE_AUX or word in _DO_AUX:
             return True
-        if word in ("always", "never") and nxt:
+        if word in ("always", "never"):
+            if _is_postnominal_adverb_modifier(rel_words, idx):
+                continue
             return True
         if prev not in _NP_INTRODUCERS:
             if word in _PURE_FINITE_VERBS:
                 return True
             if _is_finite_past_predicate(rel_words, idx):
+                return True
+            if word in _CATENATIVE_PRESENT and (_is_participle_starter(nxt) or nxt == "to"):
                 return True
             if (word in _OBJECT_TAKING_PREDICATES or _is_imperative_verb(word) or word in _REL_VERBS
                     or _is_3sg_verb(word)) and _has_predicate_follower(rel_words, idx):
@@ -573,9 +669,10 @@ def _has_post_relative_predicate(rel_words: List[str], has_subject: bool = False
 
 def _is_imperative_clause(text: str) -> bool:
     """True when `text` itself begins with an English imperative verb rather than a noun-phrase subject."""
-    words = _clause_words(text)
+    words, raw_words = _clause_tokens(text)
     while words and words[0] in _LEAD_ADVERBS:
         words = words[1:]
+        raw_words = raw_words[1:]
     if not words or not _is_imperative_verb(words[0]):
         return False
     if len(words) >= 2 and words[1] in _IMPERATIVE_OBJECTS:
@@ -596,7 +693,8 @@ def _is_imperative_clause(text: str) -> bool:
             # A relative clause after a multi-word noun phrase (`Audit logs that ...`) may still be
             # followed by the main-clause predicate; a complement clause right after the verb
             # (`Check that ...`) is part of the imperative.
-            if idx >= 2 and word in _RELATIVE_PRONOUNS and _has_post_relative_predicate(words[idx + 1:]):
+            if (idx >= 2 and word in _RELATIVE_PRONOUNS
+                    and _has_post_relative_predicate(words[idx + 1:], raw_words=raw_words[idx + 1:])):
                 return False
             break
         if word == "to":
@@ -621,18 +719,23 @@ def _is_imperative_clause(text: str) -> bool:
             after_coord = False
             continue
         after_coord = False
-        if not causative and idx >= 2 and prev not in _NP_INTRODUCERS and _starts_contact_relative(words, idx):
-            if _has_post_relative_predicate(words[idx:], has_subject=True):
+        if (not causative and idx >= 2 and prev not in _NP_INTRODUCERS
+                and _starts_contact_relative(words, idx, raw_words)):
+            if _has_post_relative_predicate(words[idx:], has_subject=True, raw_words=raw_words[idx:]):
                 return False
             break
         if word in _FINITE_AUX or word in _DO_AUX:
             return False
-        if word in ("always", "never") and nxt:
+        if word in ("always", "never"):
+            if _is_postnominal_adverb_modifier(words, idx):
+                continue
             return False
         if not causative and idx >= 2 and prev not in _NP_INTRODUCERS:
             if word in _PURE_FINITE_VERBS:
                 return False
             if _is_finite_past_predicate(words, idx):
+                return False
+            if word in _CATENATIVE_PRESENT and (_is_participle_starter(nxt) or nxt == "to"):
                 return False
             if word in _OBJECT_TAKING_PREDICATES and _has_predicate_follower(words, idx):
                 return False
@@ -671,7 +774,7 @@ def _is_imperative_modifier(text: str) -> bool:
             break
         if word in _FINITE_AUX or (word in _DO_AUX and prev != "to"):
             return False
-        if word in ("always", "never") and prev != "to":
+        if word in ("always", "never") and prev != "to" and not _is_postnominal_adverb_modifier(words, idx):
             return False
         if is_participle and prev != "to":
             if word in _PURE_VERBAL_PREDICATES:

@@ -146,7 +146,35 @@ class A3SourcesTest(unittest.TestCase):
         ("Audit logs that contain all entries pass them.", True),
         ("Audit logs that contain all entries kept them.", True),
         ("Audit logs that contain all entries expired.", True),
+        ("Audit logs that contain all entries expired yesterday.", True),
+        ("Audit logs that contain all entries failed recently.", True),
         ("Audit logs that contain all entries broke.", True),
+        ("Build jobs that process all entries stopped responding.", True),
+        ("Build jobs that process all entries stop responding.", True),
+        ("Build jobs that process all entries started failing.", True),
+        ("Build jobs that process all entries failed to finish.", True),
+        ("Audit logs that contain all entries that failed validation are archived.", True),
+        ("Audit logs that contain all entries that failed validation never expire.", True),
+        ("Audit logs that contain all entries that failed validation.", False),
+        ("Audit logs that contain all entries that never passed validation.", False),
+        ("Audit logs that contain all entries reviewers rejected are archived.", True),
+        ("Audit logs that contain all entries reviewers always reject.", False),
+        ("Audit logs that keep entries always needed for triage.", False),
+        ("Audit logs that keep entries always archived in S3.", False),
+        ("Audit logs that keep entries always consulted for triage.", False),
+        ("Audit logs that keep entries always available for triage.", False),
+        ("Audit logs that keep entries always matching legacy formats.", False),
+        ("Audit logs that keep entries always strictly archived for triage.", False),
+        ("Audit logs that keep entries always needed for triage never expire.", True),
+        ("Audit logs that keep entries always matching legacy formats never expire.", True),
+        ("Keep files reviewers almost never touch.", False),
+        ("Audit records CI servers always check.", False),
+        ("Audit records CI servers always check never expire.", True),
+        ("Keep files Alice and Bob always review.", False),
+        ("Audit records Alice and Bob always review never expire.", True),
+        ("Audit logs that contain tokens always retained all events.", True),
+        ("Audit logs always needed for triage.", False),
+        ("Audit logs always needed for triage never expire.", True),
         ("Audit logs that contain all entries retained metadata.", True),
         ("Audit logs that are archived have never expired.", True),
         ("Audit logs that are archived and have expired are always retained.", True),
@@ -177,6 +205,16 @@ class A3SourcesTest(unittest.TestCase):
         ("Keep data CI always needs.", False),
         ("Audit records reviewers always request.", False),
         ("Audit records reviewers always request never expire.", True),
+        ("Build workers supervisors always contact never fail.", True),
+        ("Build workers supervisors contact never fail.", True),
+        ("Keep files supervisors always contact.", False),
+        ("Audit records CI always checks.", False),
+        ("Audit records Alice always checks.", False),
+        ("Audit records that CI always checks.", False),
+        ("Audit records CI always checks never expire.", True),
+        ("Audit records Alice always checks never expire.", True),
+        ("Audit records Alice contacts never fail.", True),
+        ("Audit log CI always passes.", True),
         ("Audit records the team always checks never expire.", True),
         ("Audit records you always keep retained all fields.", True),
         ("Audit log owners always approve.", True),
@@ -588,6 +626,15 @@ class A3CountTest(StatusTestCase):
    - Keep files reviewers always request.
    - Keep files that reviewers always request.
    - Audit records reviewers always request never expire.
+   - Build workers supervisors always contact never fail.
+   - Audit records CI always checks.
+   - Audit records Alice always checks.
+   - Audit logs that contain all entries expired yesterday.
+   - Build jobs that process all entries stopped responding.
+   - Audit logs that contain all entries that failed validation are archived.
+   - Audit logs that contain all entries that failed validation.
+   - Audit logs that keep entries always needed for triage.
+   - Audit logs that keep entries always needed for triage never expire.
 
 ## 技术附页
 - 验收表：| # | 条目 | 组件 | 判法 |
@@ -603,11 +650,16 @@ class A3CountTest(StatusTestCase):
             "- Audit logs that contain tokens retained all events.",
             "- Audit logs that contain all entries summarize them.",
             "- Audit records reviewers always request never expire.",
+            "- Build workers supervisors always contact never fail.",
+            "- Audit logs that contain all entries expired yesterday.",
+            "- Build jobs that process all entries stopped responding.",
+            "- Audit logs that contain all entries that failed validation are archived.",
+            "- Audit logs that keep entries always needed for triage never expire.",
         ])
         _, out, _ = self.cli("status")
-        self.assertIn("对齐单里没写出处的定论（3 条", out)
+        self.assertIn("对齐单里没写出处的定论（8 条", out)
         _, rep, _ = self.cli("status", "--report")
-        self.assertIn("对齐单里没写出处的定论（3 条", rep)
+        self.assertIn("对齐单里没写出处的定论（8 条", rep)
 
 
 class A3InputsHintTest(Base):
