@@ -56,33 +56,35 @@ _SOFT_WORDS = {"all", "always", "never"}
 _LEAD = re.compile(r"^[\s>*_|+\-–—•]*(?:\d{1,3}[.、)）]\s*)?[\s*_]*")
 _LEAD_ADVERBS = {"always", "never", "please", "just", "also", "then", "first", "now", "so", "and"}
 _VERBS = set("""
-accept activate add adjust aggregate align allocate allow amend annotate append apply approve archive ask assess
-assert assign attach audit avoid back backup batch be bench benchmark bind bisect block bootstrap build bump bundle
-cache calculate call cancel capture cat catalog check checkout cherry-pick chmod cite clarify classify clean clear
-clone close collect combine commit compact compare compile compress compute confirm connect consolidate constrain
-continue convert copy count cover create deactivate debug decode decompress dedup deduplicate defer define delegate
-delete deliver demand deny deploy deprecate derive describe deserialize destroy detach detect diff disable discard
-disconnect discover display do document don't dont download draft drain drop dump edit emit enable encode encrypt
-enforce ensure enumerate erase escape evaluate evict examine exclude execute expand expire explain export extract
-fetch fill filter find finish fix flag flatten flip flush fold follow forbid force fork format forward freeze
-gather generate get give grant grep group guard halt handle hash hide hold identify ignore implement import include
-index infer inform init initialize inline inspect install interrupt invalidate investigate invoke isolate keep kill
-label launch leave let let's limit link lint list listen load locate lock log maintain make manage map mark mask
-match measure merge migrate minimize mirror mock modify monitor mount move mute name negate normalize note notify
-observe omit open operate optimize order output override overwrite pack package pad parse pass patch pause perform
-persist pick pin ping pipe plan polish poll post postpone prefer prepare preserve prevent print prioritize probe
-process profile prohibit promote prompt protect prove provide provision proxy prune publish pull purge push put
-query queue quit quote read rebalance rebase rebuild recheck reconcile record recover redact redirect redo reduce
-refactor reference refresh refuse register reject release reload remember remove rename render reopen repair repeat
-replace replay replicate report reproduce request require re-run rerun reserve reset resize resolve restart restore
-restrict resume retain retire retry return reverse revert review revoke rewrite rollback rotate route run sample
-sanitize save scale scan schedule scrub seal search seed select send separate serialize serve set share ship show
-shrink shutdown sign silence simplify simulate skip sort specify split squash stage stamp start stash state stop
-store strip stub submit subscribe summarize suppress suspend swap sweep switch sync synchronize tag take teardown
-tee tell terminate test thaw throttle tidy time toggle touch trace track transfer transform translate treat triage
-trigger trim truncate try tune turn unbind undo unescape unfreeze unify unlink unload unlock unmount unpack
-unpublish unregister unseal unset unsubscribe unzip update upgrade upload use validate verify wait warn watch wipe
-wrap write zero zip
+abort accept acquire activate add adjust aggregate align allocate allow amend analyse analyze annotate append apply
+approve archive ask assess assert assign attach audit authenticate authorize avoid back backup ban batch be bench
+benchmark bind bisect block bootstrap build bump bundle cache calculate call cancel capture cat catalog check checkout
+cherry-pick chmod choose cite clarify classify clean cleanup clear clone close collect combine commit compact compare
+compile compress compute configure confirm connect consolidate constrain continue convert copy count cover create
+deactivate debug declare decode decompress decrypt dedup deduplicate defer define delegate delete deliver demand deny
+deploy deprecate dequeue derive describe deserialize destroy detach detect diagnose diff disable discard disconnect
+discover dispatch display do document don't dont downgrade download draft drain drop dump edit emit enable encode
+encrypt enforce enqueue ensure enumerate erase escalate escape evaluate evict examine exclude execute expand expire
+explain export expose extract fetch fill filter find finish fix flag flatten flip flush fold follow forbid force fork
+format forward freeze gather generate get give grant grep group guard halt handle harden hash heal hide hold honor
+identify ignore implement import improve include index infer inform init initialize inject inline inspect install
+insert interrupt invalidate investigate invoke isolate join keep kill label launch leave let let's limit link lint
+list listen load locate lock log maintain make manage map mark mask match measure merge migrate minimize mirror
+mitigate mock modify monitor mount move mute name negate normalize note notify obey observe omit open operate
+optimize order output override overwrite pack package pad parse pass patch pause perform permit persist pick pin ping
+pipe plan polish poll post postpone prefer prepare prepend preserve prevent print prioritize probe process profile
+prohibit promote prompt protect prove provide provision proxy prune publish pull purge push put query queue quit quote
+read rebalance rebase rebuild reboot receive recheck reconcile record recover redact redirect redo reduce refactor
+reference refresh refuse register reject relax release reload remediate remember remind remove rename render reopen
+repair repeat replace replay replicate report reproduce request require re-run rerun reserve reset resize resolve
+respect restart restore restrict resume retain retire retry return reverse revert review revise revoke rewrite rollback
+rotate route run sample sanitize save scale scan schedule scrub seal search seed select send separate serialize serve
+set shard share ship show shrink shutdown sign silence simplify simulate skip sort spawn specify split squash stage
+stamp start stash state stop store strip stub submit subscribe summarize suppress suspend swap sweep switch sync
+synchronize tag take teardown tee tell terminate test thaw throttle tidy tighten time toggle touch trace track transfer
+transform translate treat triage trigger trim truncate try tune turn typecheck unbind undo unescape unfreeze unify
+unlink unload unlock unmount unpack unpublish unregister unseal unset unsubscribe unzip update upgrade upload upsert
+use validate verify vacuum wait warn watch wipe wrap write zero zip
 """.split())
 _VERB_PREFIXES = ("re-", "re", "un-", "de-", "pre-", "cross-", "auto-", "over-")
 _IMPERATIVE_OBJECTS = {
@@ -91,17 +93,32 @@ _IMPERATIVE_OBJECTS = {
     "up", "out", "off", "down", "back", "away",
 }
 _CLAUSE_TAKING_VERBS = {"ensure", "verify", "confirm", "prove", "assume", "expect", "guarantee", "remember"}
-_CLAUSE_BREAKERS = {
-    "that", "which", "who", "whom", "whose", "when", "where", "while", "before", "after",
-    "until", "unless", "because", "since", "if", "whether", "although", "though", "as", "so",
-    "for", "with", "without", "in", "on", "at", "to", "from", "by", "into", "onto", "over",
-    "under", "through", "across", "between", "during", "against",
+_CLAUSE_SUBORDINATORS = {
+    "that", "which", "who", "whom", "whose", "what", "whatever", "whoever",
+    "when", "whenever", "where", "wherever", "why", "how",
+    "while", "whereas", "before", "after", "until", "unless",
+    "because", "since", "if", "whether", "although", "though", "once", "as", "so",
 }
 _FINITE_AUX = {
     "is", "are", "was", "were", "am", "has", "have", "had", "does", "did",
     "will", "would", "can", "could", "may", "might",
+    "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't", "hadn't",
+    "doesn't", "didn't", "won't", "wouldn't", "can't", "couldn't",
 }
+_DO_AUX = {"do", "don't", "dont"}
 _COORD = {"and", "or", "but"}
+_MODIFIER_STARTERS = {
+    # Prepositions, non-assertive adverbial/appositive introducers, and conditional/temporal subordinators
+    # that attach a non-finite or conditional modifier after a comma to an earlier imperative clause.
+    "for", "with", "without", "in", "on", "at", "to", "from", "by", "of", "into", "onto",
+    "over", "under", "through", "across", "between", "among", "during", "against", "within",
+    "about", "around", "via", "per", "except", "besides", "plus", "minus", "beyond", "near",
+    "toward", "towards", "upon", "unlike", "like",
+    "especially", "particularly", "notably", "specifically", "mainly", "mostly", "primarily",
+    "even", "only", "not", "such", "both", "either", "neither", "rather", "instead", "regardless",
+    "if", "unless", "when", "whenever", "while", "before", "after", "until", "whether",
+}
+_NOT_PARTICIPLE = {"everything", "nothing", "something", "anything", "thing", "string", "spring"}
 _REQUIREMENT = re.compile(r"(?<![A-Za-z])(?:must|should|shall|need(?:s|ed)?\s+to|needs?|wants?|wanted|would\s+like"
                           r"|ha(?:ve|s)\s+to|make\s+sure|required|requires?)(?![A-Za-z])", re.I)
 
@@ -175,40 +192,90 @@ def _is_imperative_verb(word: str) -> bool:
     return False
 
 
-def _statement(sentence: str, clause: Optional[str] = None) -> bool:
-    """False for an English imperative or requirement, where all / always / never are not conclusions."""
+def _clause_words(text: str) -> List[str]:
+    plain = _BACKTICK.sub(" x ", text)
+    lead = _LEAD.sub("", plain)
+    if not lead[:1].isascii() or not lead[:1].isalpha():
+        return []
+    return [w.lower().replace("’", "'") for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)]
+
+
+def _is_imperative_clause(text: str) -> bool:
+    """True when `text` itself begins with an English imperative verb rather than a noun-phrase subject."""
+    words = _clause_words(text)
+    while words and words[0] in _LEAD_ADVERBS:
+        words = words[1:]
+    if not words or not _is_imperative_verb(words[0]):
+        return False
+    if len(words) >= 2 and words[1] in _IMPERATIVE_OBJECTS:
+        return True
+    if words[0] in _CLAUSE_TAKING_VERBS:
+        return True
+    # Multi-word noun subjects ("Audit logs from failed runs are always retained.", "Audit logs and metrics
+    # never expire.") carry a finite auxiliary/copula or non-coordinated/non-infinitive always/never before any
+    # clause subordinator. Pure prepositions (from/in/on/with/for/...) stay inside the noun phrase.
+    after_coord = False
+    for idx in range(1, len(words)):
+        word = words[idx]
+        prev = words[idx - 1]
+        if word in _CLAUSE_SUBORDINATORS:
+            break
+        if word in _COORD:
+            after_coord = True
+            continue
+        if after_coord and word in _LEAD_ADVERBS:
+            continue
+        if after_coord and word in _CLAUSE_TAKING_VERBS:
+            break
+        if after_coord and word in _DO_AUX:
+            after_coord = False
+            continue
+        after_coord = False
+        if word in _FINITE_AUX or (word in _DO_AUX and prev != "to"):
+            return False
+        if word in ("always", "never") and prev != "to":
+            return False
+    return True
+
+
+def _is_imperative_modifier(text: str) -> bool:
+    """True for a comma-attached non-finite, prepositional, adverbial, or conditional modifier phrase
+    (e.g. `, including all unit tests.`) that inherits imperative mood from an earlier clause, without
+    introducing its own main-clause finite predicate."""
+    words = _clause_words(text)
+    if not words:
+        return False
+    first = words[0]
+    if first not in _MODIFIER_STARTERS and not (
+        len(first) >= 5 and first.endswith("ing") and first not in _NOT_PARTICIPLE
+    ):
+        return False
+    if first in _CLAUSE_SUBORDINATORS:
+        return True
+    for idx in range(1, len(words)):
+        word = words[idx]
+        prev = words[idx - 1]
+        if word in _CLAUSE_SUBORDINATORS:
+            break
+        if word in _FINITE_AUX or (word in _DO_AUX and prev != "to"):
+            return False
+        if word in ("always", "never") and prev != "to":
+            return False
+    return True
+
+
+def _statement(sentence: str, clause: Optional[str] = None, imperative_chain: bool = False) -> bool:
+    """False for an English imperative, its comma-attached modifier, or a requirement, where all / always /
+    never are not conclusions."""
     plain_sentence = _BACKTICK.sub(" x ", sentence)
     if _REQUIREMENT.search(plain_sentence):
         return False
-    plain = _BACKTICK.sub(" x ", clause if clause is not None else sentence)
-    lead = _LEAD.sub("", plain)
-    if not lead[:1].isascii() or not lead[:1].isalpha():
-        return True
-    words = [w.lower().replace("’", "'") for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", lead)]
-    while words and words[0] in _LEAD_ADVERBS:
-        words = words[1:]
-    if not words:
-        return True
-    if not _is_imperative_verb(words[0]):
-        return True
-    if len(words) >= 2 and words[1] in _IMPERATIVE_OBJECTS:
+    target = clause if clause is not None else sentence
+    if _is_imperative_clause(target):
         return False
-    if words[0] in _CLAUSE_TAKING_VERBS:
+    if imperative_chain and _is_imperative_modifier(target):
         return False
-    # Multi-word noun subjects ("Audit logs are always retained.", "Cache entries never expire.") carry a finite
-    # auxiliary/copula or uncoordinated always/never before any subordinate clause, unlike imperatives.
-    seen_coord = False
-    for word in words[1:]:
-        if word in _CLAUSE_BREAKERS:
-            break
-        if word in _COORD:
-            seen_coord = True
-            continue
-        if word in _FINITE_AUX:
-            return True
-        if not seen_coord and word in ("always", "never"):
-            return True
-    return False
+    return True
 
 
 def _sentences(line: str) -> List[str]:
@@ -328,24 +395,36 @@ def unsourced_claims(content: str, root: Optional[Path] = None) -> List[dict]:
                 continue
             hit = []
             cover_next = False
+            imperative_chain = False
             for clause in _clauses(sentence):
+                ends_colon = clause.rstrip().endswith((":", "："))
                 if _HEAD_HEDGE.match(clause):
                     cover_next = True  # `预计：…` covers only the immediately following clause
+                    imperative_chain = False
                     continue
+                if _is_imperative_clause(clause):
+                    next_chain = not ends_colon
+                elif imperative_chain and _is_imperative_modifier(clause):
+                    next_chain = not ends_colon
+                else:
+                    next_chain = False
                 if cover_next:
                     cover_next = False
+                    imperative_chain = next_chain
                     continue
                 if _HEDGE.search(_BACKTICK.sub("", clause)):
+                    imperative_chain = next_chain
                     continue
                 statement = None
                 for match in _CONCLUSION.finditer(_BACKTICK.sub("", clause)):
                     word = match.group(0)
                     if word.lower() in _SOFT_WORDS:
                         if statement is None:
-                            statement = _statement(sentence, clause)
+                            statement = _statement(sentence, clause, imperative_chain)
                         if not statement:
                             continue
                     hit.append(word)
+                imperative_chain = next_chain
             if hit:
                 words.extend(hit)
                 sentences.append(sentence.strip(" |\t"))

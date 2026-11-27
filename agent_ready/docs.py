@@ -64,9 +64,52 @@ _FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
 _QUOTE = re.compile(r"^ {0,3}>")
 _QUOTE_PREFIX = re.compile(r"^ {0,3}> ?")
 _THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
-_SETEXT_EQ = re.compile(r"^ {0,3}=+[ \t]*$")
+_SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 _LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
+_LIST_MARKER = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 _BLOCK_START = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|>|[-*+][ \t]|\d{1,9}[.)][ \t]|\|)")
+_LINK_REF_DEF = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]*\S+")
+_HTML_TYPE1_START = re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?:[\s>]|$)", re.I)
+_HTML_TYPE1_END = re.compile(r"</(?:pre|script|style|textarea)>", re.I)
+_HTML_TYPE2_START = re.compile(r"^ {0,3}<!--")
+_HTML_TYPE3_START = re.compile(r"^ {0,3}<\?")
+_HTML_TYPE4_START = re.compile(r"^ {0,3}<![A-Za-z]")
+_HTML_TYPE5_START = re.compile(r"^ {0,3}<!\[CDATA\[")
+_HTML_TYPE6_START = re.compile(
+    r"^ {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup"
+    r"|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset"
+    r"|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol"
+    r"|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr"
+    r"|track|ul)(?:[\s>]|/>|$)", re.I)
+_HTML_TYPE7_START = re.compile(
+    r"""^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>)[ \t]*$""")
+
+
+def _html_block_start(line: str, allow_type7: bool) -> Optional[str]:
+    """CommonMark §4.6 HTML block opener; returns the end-condition token or None."""
+    if _HTML_TYPE1_START.match(line):
+        return "type1"
+    if _HTML_TYPE2_START.match(line):
+        return "-->"
+    if _HTML_TYPE3_START.match(line):
+        return "?>"
+    if _HTML_TYPE4_START.match(line):
+        return ">"
+    if _HTML_TYPE5_START.match(line):
+        return "]]>"
+    if _HTML_TYPE6_START.match(line):
+        return "blank"
+    if allow_type7 and _HTML_TYPE7_START.match(line):
+        return "blank"
+    return None
+
+
+def _html_block_ends(kind: str, line: str) -> bool:
+    if kind == "type1":
+        return bool(_HTML_TYPE1_END.search(line))
+    if kind == "blank":
+        return not line.strip()
+    return kind in line
 
 
 def _strip_quote(line: str) -> str:
@@ -77,15 +120,45 @@ def _strip_quote(line: str) -> str:
     return inner
 
 
+def _strip_quote_containers(inner: str, open_para: bool) -> Tuple[str, bool]:
+    """Unwrap nested blockquote and list-item markers inside a blockquote line.
+
+    Returns (leaf_text, stripped_container). An empty list item cannot interrupt an open paragraph
+    (CommonMark §5.2), so when `open_para` is True we leave a bare list marker untouched unless
+    the line is already handled as a Setext underline or thematic break.
+    """
+    stripped = False
+    while True:
+        if _THEMATIC_BREAK.match(inner):
+            return inner, stripped
+        if _QUOTE.match(inner):
+            inner = _QUOTE_PREFIX.sub("", inner, count=1)
+            stripped = True
+            open_para = False
+            continue
+        match = _LIST_MARKER.match(inner)
+        if match:
+            rest = inner[match.end():]
+            marker = inner[:match.end()].strip()
+            if open_para and (not rest.strip() or (marker[0].isdigit() and marker[:-1] != "1")):
+                return inner, stripped
+            inner = rest
+            stripped = True
+            open_para = False
+            continue
+        return inner, stripped
+
+
 def block_flags(lines: List[str]) -> List[bool]:
     """One Markdown block recognizer (r7 ruling 4): True for a line that is ordinary text, False for a line
     in a fenced code block (fences included), an indented code block, or a block quote (CommonMark lazy
     continuation lines included only when the open block inside the quote is a paragraph, not after a quoted
-    heading, blank line, thematic break or code block). List-item continuation lines indented by 4 spaces are
-    not code."""
+    heading, blank line, empty list item, thematic break, HTML block, link reference definition, or code block).
+    List-item continuation lines indented by 4 spaces are not code."""
     flags: List[bool] = []
     fence = None
     quote_fence = None
+    quote_html = None
     quote = indented = in_list = False
     previous_blank = True
     for line in lines:
@@ -101,7 +174,7 @@ def block_flags(lines: List[str]) -> List[bool]:
         if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
             fence = opening.group(1)
             quote = indented = False
-            quote_fence = None
+            quote_fence = quote_html = None
             flags.append(False)
             previous_blank = False
             continue
@@ -112,25 +185,41 @@ def block_flags(lines: List[str]) -> List[bool]:
                 if closing and closing.group(1)[0] == quote_fence[0] and len(closing.group(1)) >= len(quote_fence):
                     quote_fence = None
                 quote = False
+            elif quote_html is not None:
+                if _html_block_ends(quote_html, inner):
+                    quote_html = None
+                quote = False
             elif not inner.strip():
                 quote = False
+            elif quote and _SETEXT_UNDERLINE.match(inner):
+                quote = False
             else:
-                qopen = _FENCE_OPEN.match(inner)
-                if qopen and not (qopen.group(1)[0] == "`" and "`" in qopen.group(2)):
-                    quote_fence = qopen.group(1)
-                    quote = False
-                elif _HEADING.match(inner) or _THEMATIC_BREAK.match(inner) or (quote and _SETEXT_EQ.match(inner)):
-                    quote = False
-                elif inner.startswith(("    ", "\t")) and not quote:
+                leaf, stripped_container = _strip_quote_containers(inner, quote)
+                leaf_open_para = False if stripped_container else quote
+                if not leaf.strip():
                     quote = False
                 else:
-                    quote = True
+                    qopen = _FENCE_OPEN.match(leaf)
+                    qhtml = _html_block_start(leaf, allow_type7=not leaf_open_para)
+                    if qopen and not (qopen.group(1)[0] == "`" and "`" in qopen.group(2)):
+                        quote_fence = qopen.group(1)
+                        quote = False
+                    elif qhtml is not None:
+                        quote_html = None if _html_block_ends(qhtml, leaf) else qhtml
+                        quote = False
+                    elif _HEADING.match(leaf) or _THEMATIC_BREAK.match(leaf):
+                        quote = False
+                    elif (leaf.startswith(("    ", "\t")) or _LINK_REF_DEF.match(leaf)) and not leaf_open_para:
+                        quote = False
+                    else:
+                        quote = True
             indented = False
             flags.append(False)
             previous_blank = False
             continue
-        quote_fence = None
-        if quote and not blank and not _BLOCK_START.match(line) and not _THEMATIC_BREAK.match(line):
+        quote_fence = quote_html = None
+        if quote and not blank and not _BLOCK_START.match(line) and not _THEMATIC_BREAK.match(line) \
+                and _html_block_start(line, allow_type7=False) is None:
             flags.append(False)
             previous_blank = False
             continue
